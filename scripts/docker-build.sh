@@ -29,8 +29,8 @@ BR_ARGS="O=$O_DIR BR2_EXTERNAL=/work/buildroot-external BR2_DL_DIR=/work/buildro
 # 并行任务数。注意：顶层的 `-j` 到不了 WebKit 的 ninja/cmake——那由 Buildroot 的
 # BR2_JLEVEL 控制（默认 0=自动=nproc+1=9，把 12GB 的 Docker VM 打爆 OOM）。
 # 所以这里用 BR2_JLEVEL 传给 per-package 并行度。FTLLowerDFGToB3.cpp 等单文件
-# cc1plus 可占 3-4GB，默认 2 最稳；宿主提升 Docker 内存后可 JOBS= 调大。
-JOBS="${JOBS:-2}"
+# cc1plus 可占 3-4GB；-j4 更快但 12GB VM 下有 OOM 风险，内存不足应换工作站。
+JOBS="${JOBS:-4}"
 
 docker image inspect "$IMAGE" >/dev/null 2>&1 || {
     echo ">>> 构建容器镜像 $IMAGE（APT_MIRROR=${APT_MIRROR:-官方源}）"
@@ -38,7 +38,14 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || {
 }
 
 run_in_container() {
-    docker run --rm -it \
+    # --init：tini 作 PID 1 收割孤儿进程。否则 bash -c 会 exec make 成为 PID 1，
+    # 构建脚本 daemonize 的孤儿子进程被 PID 1 make 错误收割、jobserver 令牌丢失，
+    # make 表现为无子进程空转 100% CPU 的假死（wpewebkit 链接完成后实际触发过）。
+    # -it 仅在有终端时加（后台/CI 场景 stdin 非 tty，加了会直接报错退出）。
+    local it=""
+    [ -t 0 ] && it="-it"
+    # shellcheck disable=SC2086
+    docker run --rm $it --init \
         -v "$PWD":/work \
         -v xuanji-output:"$O_DIR" \
         -w /work \
