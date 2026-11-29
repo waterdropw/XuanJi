@@ -1,0 +1,19 @@
+#!/bin/sh
+# 璇玑OS post-build：只读镜像的最后修整
+set -e
+
+TARGET_DIR="$1"
+
+# 根文件系统只读：修正 fstab（根 ro，易变目录 tmpfs）
+cat > "$TARGET_DIR/etc/fstab" <<'EOF'
+/dev/root	/		ext4	ro,noatime	0 0
+tmpfs		/tmp		tmpfs	mode=1777	0 0
+tmpfs		/var		tmpfs	0 0
+tmpfs		/run		tmpfs	mode=0755	0 0
+proc		/proc		proc	defaults	0 0
+sysfs		/sys		sysfs	defaults	0 0
+devpts		/dev/pts	devpts	defaults,gid=5,mode=620	0 0
+EOF
+
+# Cog 运行需要的运行时目录（tmpfs 上，启动脚本负责创建）
+mkdir -p "$TARGET_DIR/usr/share/xuanji"

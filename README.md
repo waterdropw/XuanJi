@@ -64,22 +64,23 @@
 
 ## 🚀 快速开始
 
-> 🚧 项目处于方案阶段，以下流程为规划目标，构建脚本即将就绪。
+> M1 骨架已就绪（BR2_EXTERNAL 外部树 + defconfig + QEMU 启动脚本），尚未完成首次构建验证。
 
 ```bash
 # 克隆仓库
 git clone https://github.com/<org>/xuanji.git && cd xuanji
 
-# 获取 Buildroot 并套用璇玑 defconfig
-make xuanji_qemu_aarch64_defconfig   # QEMU 模拟器目标（开发调试）
-make xuanji_rk3568_defconfig         # RK3568 真机目标
+# 生成 QEMU 目标配置（自动克隆 Buildroot 2025.02 LTS）
+make xuanji_qemu_aarch64_defconfig
 
 # 构建镜像
-make
+make build
 
 # 在 QEMU 中启动（virtio-gpu 提供 DRM/KMS，WPE/Cog 按真机同一代码路径运行）
-./scripts/run-qemu.sh
+make run        # 等价于 ./scripts/run-qemu.sh
 ```
+
+构建完成后，宿主机浏览器打开 `http://localhost:9222` 即可调试端上页面（远程 inspector 已通过 hostfwd 映射）。
 
 **开发调试三层策略**：
 
@@ -119,15 +120,16 @@ make
 - [架构与实现方案](docs/architecture.md) —— 四层栈裁剪策略、量化预期、实时性保障、端侧闭环
 - [产品形态与场景](docs/product-scenarios.md) —— 产品形态适配、端边云协同、智能家居多终端落地场景
 - [开发调试指南](docs/development.md) —— QEMU 全链路模拟器调试、三层开发策略
+- [阶段路线图](docs/roadmap.md) —— M1–M4 里程碑、验收标准、待拍板决策
 
 ## 🗺️ Roadmap
 
-- [ ] Buildroot defconfig（QEMU / RK3568）
-- [ ] WPE WebKit + Cog 构建集成（DRM 后端、最小 GStreamer 集）
-- [ ] 只读镜像 + OTA（RAUC/swupdate）
-- [ ] 璇玑枢：边缘状态总线与内容缓存
-- [ ] 璇玑宸：fleet 管理与灰度下发
-- [ ] 真机性能验收（延迟预算 / 功耗 / 长跑稳定性）
+详见[阶段路线图](docs/roadmap.md)（M1 QEMU 点亮 → M2 端边云闭环 → M3 真机移植 → M4 多屏 Demo）。
+
+- [ ] M1：Buildroot defconfig（QEMU）+ WPE/Cog 全屏点亮
+- [ ] M2：端边云最小闭环（壳页面 + WebSocket + 乐观 UI）
+- [ ] M3：RK3568 真机移植（硬解/DMABuf、触控、性能验收）
+- [ ] M4：璇玑枢 MVP + 多屏一态 Demo + OTA
 
 ## 🤝 贡献
 

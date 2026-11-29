@@ -13,7 +13,7 @@ SoC 的 GPU/VPU 驱动（如 Mali + Rockchip MPP）和 DRM/KMS 驱动是这一�
 
 ### 第1层：显示与图形底座（DRM/KMS + EGL/GLES）
 
-这是整个栈最关键的一刀：**不安装 Wayland 合成器，也不安装 X11**。WPE 内置的 `WPEDisplayDRM` 实现直接通过 DRM/KMS 驱动屏幕，**无需任何窗口系统**。渲染进程直接持有 GPU 和显示控制器，帧从解码/光栅化到上屏的路径中，不存在合成器转发这一跳。这一层只需要 `libdrm`、`libgbm` 和 EGL/GLES2 驱动，栈的"图形底座"就完整了。
+这是整个栈最关键的一刀：**不安装 Wayland 合成器，也不安装 X11**。WPE 经 `wpebackend-fdo`（freedesktop.org 后端）渲染，由 Cog 的 **DRM 平台**（`cog-platform-drm`）通过 GBM 直接驱动 DRM/KMS，**无需任何窗口系统**。渲染进程直接持有 GPU 和显示控制器，帧从解码/光栅化到上屏的路径中，不存在合成器转发这一跳。这一层只需要 `libdrm`、`libgbm` 和 EGL/GLES2 驱动，栈的"图形底座"就完整了。
 
 ### 第2层：WPE WebKit（渲染 + 音视频）
 
@@ -27,7 +27,7 @@ Cog 是 WPE 的官方参考启动器，"小、单窗口、不提供用户界面"
 
 ### WPE 构建选项（CMake 层面，可逐项控制）
 
-- `PORT=WPE`，`ENABLE_WPE_PLATFORM_DRM=ON`：启用 DRM/KMS 直出后端。
+- `PORT=WPE`：WPE 端口。DRM/KMS 直出**不在 WPE 层配置**——由 Cog 的 DRM 平台（`cog-platform-drm`）经 `wpebackend-fdo` 的 GBM/KMS 模式实现（Buildroot 的 WPE 无 `ENABLE_WPE_PLATFORM_DRM` 选项，Wayland 客户端库仅作为编译期依赖被链接，运行时不跑合成器）。
 - `ENABLE_VIDEO=ON`，`ENABLE_WEB_AUDIO=ON`，`ENABLE_MEDIA_SOURCE=ON`：保留音视频和 MSE（流媒体播放的基础）。**这两个开关不能关**——一旦关闭，GStreamer 依赖会被整体剥离，但音视频能力也随之消失。取舍是明确的：要音视频，就必须保留 GStreamer 这层媒体基础设施。
 - `ENABLE_WEB_RTC=OFF`，`ENABLE_ENCRYPTED_MEDIA=OFF`，`ENABLE_WEBXR=OFF`，`ENABLE_GAMEPAD=OFF`：关掉 WebRTC、DRM 解密、XR 和手柄后端，去掉相应的传输与解密依赖。
 - `ENABLE_MINIBROWSER=OFF`，`ENABLE_API_TESTS=OFF`：不编译开发用的浏览器和测试程序。

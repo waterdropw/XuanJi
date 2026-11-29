@@ -13,7 +13,7 @@
 ```
 Buildroot（qemu_aarch64_virt_defconfig 基础上改）
 ├── 内核：virt 机器 + virtio-gpu 驱动（提供 DRM/KMS 设备 /dev/dri）
-├── WPE WebKit：ENABLE_WPE_PLATFORM_DRM=ON（同真机配置）
+├── WPE WebKit + wpebackend-fdo：无窗口直出由 Cog 的 DRM 平台承担（同真机配置）
 ├── Cog、GStreamer 插件集（同真机配置）
 └── 只读 rootfs + tmpfs（同真机配置）
 ```
@@ -27,7 +27,7 @@ qemu-system-aarch64 \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0
 ```
 
-**关键点：virtio-gpu 在内核里就是一个 DRM/KMS 设备**，所以 WPE 的 `WPEDisplayDRM` 直出后端、Cog 的全屏行为、只读镜像、启动脚本、网络协议栈——全部按真机同一代码路径运行，不是"另一个模拟环境"。
+**关键点：virtio-gpu 在内核里就是一个 DRM/KMS 设备**，所以 Cog 的 DRM 平台（经 wpebackend-fdo）直出后端、Cog 的全屏行为、只读镜像、启动脚本、网络协议栈——全部按真机同一代码路径运行，不是"另一个模拟环境"。
 
 ### 模拟器上能完整调试的链路
 

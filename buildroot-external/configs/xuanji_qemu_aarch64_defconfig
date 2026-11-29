@@ -1,0 +1,93 @@
+# 璇玑OS —— QEMU aarch64 virt 目标（M1：QEMU 点亮）
+#
+# 基于 Buildroot qemu_aarch64_virt_defconfig 的思路，叠加：
+#   WPE WebKit + Cog（DRM/KMS 直出，无窗口系统）+ 只读 rootfs
+#
+# 已按 Buildroot 2025.02.6 的实际 Kconfig 符号核对过（构建后用
+#   grep -E 'WPEWEBKIT|^BR2_PACKAGE_COG|^BR2_PACKAGE_MESA3D' output/.config
+# 验证）。
+
+BR2_aarch64=y
+BR2_cortex_a57=y
+
+# 工具链：glibc + C++。
+# ⚠️ C++ 必须显式开启：WebKit/Mesa 硬性依赖 libstdc++（BR2_INSTALL_LIBSTDCPP）。
+#    Buildroot 内建工具链的 C++ 默认是关闭的，不开启会导致 Mesa3D / WPE / Cog
+#    被 Kconfig 静默丢弃（defconfig 里的 =y 不生效，且不报错）。
+BR2_TOOLCHAIN_BUILDROOT_GLIBC=y
+BR2_TOOLCHAIN_BUILDROOT_CXX=y
+BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_6_6=y
+
+# 系统基础
+BR2_TARGET_GENERIC_HOSTNAME="xuanji"
+BR2_TARGET_GENERIC_ISSUE="璇玑OS (XuanJi) — QEMU"
+BR2_TARGET_GENERIC_GETTY_PORT="ttyAMA0"
+BR2_ENABLE_LOCALE_PURGE=y
+BR2_SYSTEM_DHCP="eth0"
+
+# 内核：arm64 架构默认配置 + 璇玑片段（virtio-gpu/virtio-net 内置）
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.6.58"
+BR2_LINUX_KERNEL_USE_ARCH_DEFAULT_CONFIG=y
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/qemu-aarch64/linux.config.fragment"
+BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
+
+# udev：Cog 的 DRM 后端经 libinput 依赖 udev。
+# 需把 /dev 管理从默认的 devtmpfs-only 切到 eudev（该 choice 会 select eudev）。
+BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_EUDEV=y
+
+# 图形底座：libdrm + Mesa（swrast 软件渲染兜底）。
+# 注意：
+#   * 软件 Gallium 驱动符号是 GALLIUM_DRIVER_SWRAST（本版本没有 LLVMPIPE 符号）；
+#     SWRAST 不带 LLVM 时退化为 softpipe，够 M1 冒烟用。
+#   * OPENGL_EGL 会自动 select GBM（提供 LIBGBM + DMA_BUF 特性），
+#     这正是 Cog DRM 后端与 WPE 的 EGL 依赖来源。
+BR2_PACKAGE_LIBDRM=y
+BR2_PACKAGE_MESA3D=y
+BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_SWRAST=y
+BR2_PACKAGE_MESA3D_OPENGL_EGL=y
+BR2_PACKAGE_MESA3D_OPENGL_ES=y
+
+# WPE WebKit + Cog（DRM/KMS 直出）。
+# 本版本 WPE 的 wpebackend-fdo 提供 EGL 底座；真正的"无窗口系统直出"
+# 由 Cog 的 DRM 平台（COG_PLATFORM_DRM）实现——Cog 经 libgbm/libdrm
+# 直接驱动 KMS，不需要 Wayland 合成器。故关闭 FDO(Wayland) 后端。
+BR2_PACKAGE_WPEWEBKIT=y
+BR2_PACKAGE_COG=y
+BR2_PACKAGE_COG_PROGRAMS_HOME_URI="file:///usr/share/xuanji/shell/index.html"
+BR2_PACKAGE_COG_PLATFORM_DRM=y
+# BR2_PACKAGE_COG_PLATFORM_FDO is not set
+
+# 网络与证书（HTTPS 拉取云端页面必需）
+BR2_PACKAGE_CA_CERTIFICATES=y
+BR2_PACKAGE_OPENSSL=y
+BR2_PACKAGE_LIBCURL=y
+BR2_PACKAGE_LIBCURL_CURL=y
+
+# 字体（Web 渲染必需）
+# TODO(M1 打磨)：壳页面含 CJK 字形（"璇玑"等），DejaVu 不含 CJK，会显示豆腐块。
+#   首轮冒烟以"渲染链路通"为准；正式验收前补一款中文字体（镜像体积会明显变大）。
+BR2_PACKAGE_DEJAVU=y
+BR2_PACKAGE_FONTCONFIG=y
+
+# 根文件系统：只读 ext4 + overlay（fstab 将根挂载为 ro，/tmp /var 用 tmpfs）
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/qemu-aarch64/rootfs-overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/qemu-aarch64/post-build.sh"
+BR2_TARGET_ROOTFS_EXT2=y
+BR2_TARGET_ROOTFS_EXT2_4=y
+# 不生成 tar/cpio，缩短构建时间
+# BR2_TARGET_ROOTFS_TAR is not set
+
+# ---------------------------------------------------------------------------
+# 以下为 M1 阶段二（多媒体）：WPE 音视频 + 最小 GStreamer 插件集。
+# 首轮"会走路的骨架"先验证 WPE+Cog DRM 渲染链路，故暂不启用。原因：
+#   1. 本版本 WPE 的多媒体开关 BR2_PACKAGE_WPEWEBKIT_MULTIMEDIA 会硬性
+#      select gst-plugins-bad 全集，与 architecture.md "不引入 bad 全集"的
+#      裁剪原则冲突，需单独评估（可能要对 wpewebkit 包做 override）。
+#   2. 音视频能力不是 M1 验收项（验收 = 10 秒内全屏显示壳页面）。
+# 启用方式：取消注释下列行，并补 BR2_PACKAGE_WPEWEBKIT_MULTIMEDIA=y。
+# BR2_PACKAGE_GSTREAMER1=y
+# BR2_PACKAGE_GST1_PLUGINS_BASE=y
+# BR2_PACKAGE_GST1_PLUGINS_GOOD=y
+# BR2_PACKAGE_GST1_LIBAV=y

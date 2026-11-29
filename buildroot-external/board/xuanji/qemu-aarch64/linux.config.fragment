@@ -1,0 +1,17 @@
+# 璇玑OS QEMU 内核片段：virtio 设备全部内置（=y），保证 -kernel 直启无需 initramfs
+
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_VIRTIO_NET=y
+CONFIG_VIRTIO_CONSOLE=y
+
+# DRM/KMS：virtio-gpu 提供 /dev/dri，WPE 的 DRM 后端直接驱动
+CONFIG_DRM=y
+CONFIG_DRM_VIRTIO_GPU=y
+
+# 根文件系统
+CONFIG_EXT4_FS=y
+CONFIG_TMPFS=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y

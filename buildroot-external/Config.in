@@ -1,0 +1,2 @@
+# 璇玑外部树的 Kconfig 入口。自定义包在此声明。
+# 预留：package/xuanji-shell（壳页面）、package/xuanji-agent（设备 agent，M2/M4 引入）。

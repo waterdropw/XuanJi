@@ -1,0 +1,4 @@
+# Buildroot 克隆与构建产物（由顶层 Makefile 管理，不入库）
+buildroot/
+output/
+dl/

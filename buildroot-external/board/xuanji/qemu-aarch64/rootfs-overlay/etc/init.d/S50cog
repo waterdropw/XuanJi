@@ -1,0 +1,40 @@
+#!/bin/sh
+# 璇玑OS：拉起 Cog 全屏容器（M1 验收：10 秒内全屏显示壳页面）
+#
+# 入口 URL 优先级（对应 docs/architecture.md "启动与运行时"）：
+#   1. /tmp/xuanji-url      —— 调试期临时指定
+#   2. 本地缓存壳页面        —— 默认（M2 起改为云端下发 + 本地兜底）
+
+DAEMON="cog"
+URL_FILE="/tmp/xuanji-url"
+DEFAULT_URL="file:///usr/share/xuanji/shell/index.html"
+
+start() {
+    printf 'Starting %s: ' "$DAEMON"
+
+    URL="$DEFAULT_URL"
+    [ -f "$URL_FILE" ] && URL="$(cat "$URL_FILE")"
+
+    # 调试期开启远程 inspector（宿主机浏览器访问 :9222，经 QEMU hostfwd）
+    export WPE_WEBKIT_REMOTE_INSPECTOR_SERVER=0.0.0.0:9222
+    export XDG_RUNTIME_DIR=/run
+
+    # TODO(M1 构建时核对)：所用 Cog 版本的 DRM 平台参数形式
+    # （0.18+ 为 --platform=drm；旧版本为 -P drm 或 wpebackend 选择）
+    start-stop-daemon -S -b -m -p /run/cog.pid -x /usr/bin/cog -- \
+        --platform=drm "$URL"
+    echo "OK ($URL)"
+}
+
+stop() {
+    printf 'Stopping %s: ' "$DAEMON"
+    start-stop-daemon -K -p /run/cog.pid
+    echo "OK"
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart) stop; sleep 1; start ;;
+    *) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

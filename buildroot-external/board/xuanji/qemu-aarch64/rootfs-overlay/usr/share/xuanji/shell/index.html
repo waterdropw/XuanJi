@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<!-- 璇玑OS M1 壳页面占位：验证全屏渲染链路（Skia → EGL/GLES → DRM/KMS）。
+     M2 起替换为常驻 SPA（WebSocket 长连 + 数据增量局部更新）。 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>璇玑</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #0a0e1a;
+    color: #e8e4d8;
+    font-family: "Songti SC", "Noto Serif CJK SC", "DejaVu Sans", serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+  }
+  .star {
+    font-size: 22vmin;
+    line-height: 1;
+    animation: breathe 4s ease-in-out infinite;
+  }
+  .name {
+    margin-top: 4vmin;
+    font-size: 6vmin;
+    letter-spacing: 2vmin;
+    text-indent: 2vmin;
+  }
+  .motto {
+    margin-top: 2vmin;
+    font-size: 2.4vmin;
+    opacity: 0.55;
+    letter-spacing: 0.4vmin;
+  }
+  .meta {
+    position: fixed;
+    bottom: 2vmin;
+    font-size: 1.6vmin;
+    opacity: 0.3;
+    font-family: monospace;
+  }
+  @keyframes breathe {
+    0%, 100% { opacity: 0.85; }
+    50% { opacity: 1; }
+  }
+</style>
+</head>
+<body>
+  <div class="star">璇玑</div>
+  <div class="name">XuanJi OS</div>
+  <div class="motto">众屏之枢，以齐万端</div>
+  <div class="meta" id="meta"></div>
+<script>
+  // M1 冒烟自检：JS 执行、视口尺寸、触控事件通路
+  const meta = document.getElementById('meta');
+  function report(extra) {
+    meta.textContent =
+      innerWidth + 'x' + innerHeight +
+      ' · ' + (navigator.userAgent.match(/WebKit[^ ]*/)?.[0] || 'webkit') +
+      (extra ? ' · ' + extra : '');
+  }
+  report();
+  addEventListener('pointerdown', e => report('touch ' + e.clientX + ',' + e.clientY));
+</script>
+</body>
+</html>
