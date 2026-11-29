@@ -1,6 +1,6 @@
 # 璇玑平台：产品形态与应用场景
 
-相关文档：[命名与定位](naming.md) · [架构与实现方案](architecture.md) · [开发调试指南](development.md)
+相关文档：[命名与定位](naming.md) · [架构与实现方案](architecture.md) · [开发调试指南](development.md) · [边云节点规划](edge-cloud-planning.md)
 
 ## 🎯 产品形态适配分析
 
