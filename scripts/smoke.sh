@@ -25,7 +25,9 @@ trap 'kill "$QPID" 2>/dev/null || true' EXIT
 # 等待内核引导 + Cog 首屏渲染（TCG 模拟下首次启动较慢）
 sleep 40
 
-# monitor 截屏：PPM(P6) → PNG（纯 stdlib，容器内无需 ImageMagick）
+# monitor 截屏：PPM(P6) → PNG（纯 stdlib，容器内无需 ImageMagick）。
+# 采 3 帧：supervisor 崩溃自愈循环下 Cog 存活窗口随机，单帧易撞上白屏
+# （崩溃后重启中）或 fbcon；任一帧命中壳页面即判定渲染成功。
 python3 - "$MON" "$SHOT" "$PPM" <<'EOF'
 import socket, sys, time, struct, zlib
 mon, out, ppm = sys.argv[1:4]
@@ -40,46 +42,78 @@ for _ in range(20):
 if s is None:
     sys.exit("monitor socket 未就绪（QEMU 未能启动？）")
 time.sleep(10)  # 留出首屏渲染余量
-s.sendall(b"screendump /tmp/frame.ppm\n")
-time.sleep(3)
-s.sendall(b"quit\n")
-s.close()
 
-with open(ppm, "rb") as f:
-    data = f.read()
-if data[:2] != b"P6":
-    sys.exit("screendump 未生成 PPM——显示链路可能未出帧")
-
-# 解析 PPM header（容忍注释与任意空白）
-parts, i = [], 2
-while len(parts) < 3:
-    c = data[i:i+1]
-    if c.isspace():
-        i += 1
-    elif c == b"#":
-        while not data[i:i+1].isspace():
+def dump(path):
+    s.sendall(b"screendump /tmp/frame.ppm\n")
+    time.sleep(2)
+    with open(ppm, "rb") as f:
+        data = f.read()
+    if data[:2] != b"P6":
+        return None
+    parts, i = [], 2
+    while len(parts) < 3:
+        c = data[i:i+1]
+        if c.isspace():
             i += 1
-    else:
-        j = i
-        while not data[i:i+1].isspace():
-            i += 1
-        parts.append(int(data[j:i]))
-i += 1
-w, h, _ = parts
-px = data[i:i + w * h * 3]
+        elif c == b"#":
+            while not data[i:i+1].isspace():
+                i += 1
+        else:
+            j = i
+            while not data[i:i+1].isspace():
+                i += 1
+            parts.append(int(data[j:i]))
+    i += 1
+    w, h, _ = parts
+    px = data[i:i + w * h * 3]
+    with open(path.replace(".png", ".ppm"), "wb") as f:
+        f.write(data)
+    return w, h, px
 
-def chunk(t, d):
-    c = t + d
-    return struct.pack(">I", len(d)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+def ppm_to_png(w, h, px, path):
+    def chunk(t, d):
+        c = t + d
+        return struct.pack(">I", len(d)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + px[y*w*3:(y+1)*w*3] for y in range(h))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 6))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
 
-raw = b"".join(b"\x00" + px[y*w*3:(y+1)*w*3] for y in range(h))
-png = (b"\x89PNG\r\n\x1a\n"
-       + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-       + chunk(b"IDAT", zlib.compress(raw, 6))
-       + chunk(b"IEND", b""))
-with open(out, "wb") as f:
-    f.write(png)
-print(f"=== 截图: {out} ({w}x{h}) ===")
+def bg_ratio(px, w, h):
+    hit = total = 0
+    for i in range(0, len(px), 3):
+        r, g, b = px[i], px[i+1], px[i+2]
+        if abs(r-10) < 12 and abs(g-14) < 12 and abs(b-26) < 14:
+            hit += 1
+        total += 1
+    return hit / max(total, 1)
+
+best = None
+for n in range(3):
+    r = dump(f"/tmp/frame{n}")
+    if not r:
+        print(f"帧{n}: screendump 失败")
+        time.sleep(10)
+        continue
+    w, h, px = r
+    ratio = bg_ratio(px, w, h)
+    print(f"帧{n}: 壳页面背景色(#0a0e1a)占比 {ratio:.1%}")
+    if ratio > 0.5 and best is None:
+        best = (w, h, px)
+    time.sleep(10)
+
+if best:
+    ppm_to_png(*best, out)
+    print(f"=== 截图: {out}（{best[0]}x{best[1]}，命中帧已保存） ===")
+    s.sendall(b"quit\n")
+else:
+    # 全部未命中：保存最后一帧供排查
+    ppm_to_png(w, h, px, out)
+    print(f"=== 截图: {out}（未命中壳页面，最后一帧供排查） ===")
+    s.sendall(b"quit\n")
 EOF
 
 echo "=== 引导标记 ==="

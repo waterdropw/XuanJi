@@ -78,6 +78,11 @@ BR2_PACKAGE_GDB_DEBUGGER=y
 #   首轮冒烟以"渲染链路通"为准；正式验收前补一款中文字体（镜像体积会明显变大）。
 BR2_PACKAGE_DEJAVU=y
 BR2_PACKAGE_FONTCONFIG=y
+# 中文黑体：不用完整 wqy-zenhei.ttc（16.8MB）——fontconfig 扫描大字体改变
+# 帧时序，加剧 WebKit shm pool 生命周期竞态（实测整屏无法渲染）。
+# 改用 rootfs-overlay/usr/share/fonts/xuanji/xuanji-subset.ttf：只含壳页面
+# 文案的 12KB 子集（family 名仍为 "WenQuanYi Zen Hei"，页面无需改动）。
+# M2 页面动态化后再引入完整 CJK 字体。
 # MIME 类型库：WebKit 经 GIO 依 shared-mime-info 判定 .html 的 MIME 类型；
 # 缺失时 file:// 页面会被当作 text/plain 渲染成源码文本（P0 冒烟截屏实锤过）
 BR2_PACKAGE_SHARED_MIME_INFO=y
