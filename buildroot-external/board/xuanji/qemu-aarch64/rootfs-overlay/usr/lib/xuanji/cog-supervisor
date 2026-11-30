@@ -22,11 +22,13 @@ export XDG_DATA_HOME=/tmp/data
 mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
 
 # QEMU virtio-gpu 无 GPU 加速：Mesa loader 对 virtio_gpu 设备找不到对应
-# DRI 驱动（本镜像只编 swrast/kms_swrast，不含 virtio/zink），不会自动回退，
+# DRI 驱动（本镜像只编 softpipe→swrast，不含 virtio/zink），不会自动回退，
 # 需显式强制软件渲染——否则 WebKit 在 GBM buffer 处段错误崩溃循环。
+# Mesa 26 起独立的 kms_swrast_dri 已移除，统一为 swrast（GBM 路径经
+# /usr/lib/gbm/dri_gbm.so + libgallium），MESA_LOADER_DRIVER_OVERRIDE 只认 swrast。
 # （真机 RK3568 走 Mali panfrost/lima，不需要这两个变量，由 defconfig 区分）
 export LIBGL_ALWAYS_SOFTWARE=1
-export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+export MESA_LOADER_DRIVER_OVERRIDE=swrast
 if [ -f /tmp/xuanji-debug ]; then
     # 两个变量名同时设置：WEBKIT_INSPECTOR_SERVER 是上游通用名，
     # WPE_WEBKIT_REMOTE_INSPECTOR_SERVER 为旧版 WPE 变量名（构建时以

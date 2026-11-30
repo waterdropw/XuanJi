@@ -3,7 +3,7 @@
 
 .DEFAULT_GOAL := build
 
-BUILDROOT_VERSION ?= 2025.02.6   # 2025.02 LTS 系列，构建前可到 buildroot.org 核对最新点版本
+BUILDROOT_VERSION ?= 2026.08.2  # 2026.08 系列（WPE 2.50.5 / Cog 0.18.5 / wpebackend-fdo 1.16.1；构建前可到 buildroot.org 核对最新点版本）
 BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)

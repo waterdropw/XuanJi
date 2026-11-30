@@ -70,7 +70,7 @@
 # 克隆仓库
 git clone https://github.com/<org>/xuanji.git && cd xuanji
 
-# 生成 QEMU 目标配置（自动克隆 Buildroot 2025.02 LTS）
+# 生成 QEMU 目标配置（自动克隆 Buildroot 2026.08 系列）
 make xuanji_qemu_aarch64_defconfig
 
 # 构建镜像

@@ -25,7 +25,7 @@ cd "$(dirname "$0")/.."
 
 IMAGE="xuanji-build"
 CMD="${1:-all}"
-BUILDROOT_VERSION="${BUILDROOT_VERSION:-2025.02.6}"
+BUILDROOT_VERSION="${BUILDROOT_VERSION:-2026.08.2}"
 # apt 镜像加速（默认清华 TUNA，用 http——基础镜像尚无 ca-certificates；
 # APT_MIRROR=none 可禁用）
 APT_MIRROR="${APT_MIRROR:-http://mirrors.tuna.tsinghua.edu.cn}"
