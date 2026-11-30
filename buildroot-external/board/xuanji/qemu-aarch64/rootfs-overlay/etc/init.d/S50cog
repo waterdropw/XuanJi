@@ -4,31 +4,43 @@
 # 入口 URL 优先级（对应 docs/architecture.md "启动与运行时"）：
 #   1. /tmp/xuanji-url      —— 调试期临时指定
 #   2. 本地缓存壳页面        —— 默认（M2 起改为云端下发 + 本地兜底）
+#
+# 崩溃恢复（docs/architecture.md "运行时韧性"）：
+#   Cog 由 /usr/lib/xuanji/cog-supervisor 监督循环拉起——崩溃自动重启，
+#   连续失败 5 次降级到本地壳页面，健康运行 5 分钟后自动恢复真实 URL。
+#
+# 调试开关：touch /tmp/xuanji-debug 打开远程 inspector（宿主机浏览器访问 :9222，
+#   经 QEMU hostfwd）。⚠️ 仅调试镜像使用；量产镜像不得创建该文件——
+#   inspector 是远程 JS 调试通道，量产开启等于留后门（见架构文档安全基线）。
 
 DAEMON="cog"
-URL_FILE="/tmp/xuanji-url"
-DEFAULT_URL="file:///usr/share/xuanji/shell/index.html"
+SUPERVISOR="/usr/lib/xuanji/cog-supervisor"
 
 start() {
     printf 'Starting %s: ' "$DAEMON"
 
-    URL="$DEFAULT_URL"
-    [ -f "$URL_FILE" ] && URL="$(cat "$URL_FILE")"
+    if [ ! -x "$SUPERVISOR" ]; then
+        echo "FAIL ($SUPERVISOR 不存在)"; exit 1
+    fi
 
-    # 调试期开启远程 inspector（宿主机浏览器访问 :9222，经 QEMU hostfwd）
-    export WPE_WEBKIT_REMOTE_INSPECTOR_SERVER=0.0.0.0:9222
-    export XDG_RUNTIME_DIR=/run
+    # 本 overlay 仅属于 QEMU 调试目标：默认打开 inspector，供宿主机浏览器
+    # 访问 :9222（经 QEMU hostfwd）与 CI 冒烟探活；真机量产 defconfig 不含此行
+    touch /tmp/xuanji-debug
 
     # TODO(M1 构建时核对)：所用 Cog 版本的 DRM 平台参数形式
     # （0.18+ 为 --platform=drm；旧版本为 -P drm 或 wpebackend 选择）
-    start-stop-daemon -S -b -m -p /run/cog.pid -x /usr/bin/cog -- \
-        --platform=drm "$URL"
-    echo "OK ($URL)"
+    # 监督循环在后台 (-b) 运行，pidfile 记录的是 supervisor 进程
+    start-stop-daemon -S -b -m -p /run/cog.pid -x /bin/sh -- "$SUPERVISOR"
+    echo "OK"
 }
 
 stop() {
     printf 'Stopping %s: ' "$DAEMON"
+    # 先置停止标记让监督循环自然退出，再兜底杀进程
+    touch /run/cog.stop
     start-stop-daemon -K -p /run/cog.pid
+    start-stop-daemon -K -x /usr/bin/cog
+    rm -f /run/cog.stop
     echo "OK"
 }
 

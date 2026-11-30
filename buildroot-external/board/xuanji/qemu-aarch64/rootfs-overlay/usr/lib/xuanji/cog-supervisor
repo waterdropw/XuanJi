@@ -1,0 +1,67 @@
+#!/bin/sh
+# 璇玑OS：Cog 监督循环（docs/architecture.md "端侧安全与生命周期基线 → 运行时韧性"）
+#
+# 职责：
+#   1. Cog 崩溃/异常退出后自动重启（不可变镜像消灭了"系统坏掉"，消灭不了"进程崩掉"）
+#   2. 连续失败 >= MAX_FAIL 次时降级到本地壳页面（/run/cog.degraded 置位）
+#   3. 健康运行 >= HEALTH_S 秒后清零失败计数并自动退出降级模式（自愈）
+#
+# 调试开关：/tmp/xuanji-debug 存在时才启用远程 inspector（量产镜像不得创建该文件）
+
+FALLBACK_URL="file:///usr/share/xuanji/shell/index.html"
+MAX_FAIL=5
+HEALTH_S=300
+
+export XDG_RUNTIME_DIR=/run
+# 只读 rootfs 兼容：根文件系统 ro，WebKit/Cog 必须的可写目录全部重定向到
+# tmpfs（否则写 /root/.local、/root/.cache 直接崩溃，表现为崩溃循环）
+export HOME=/tmp/home
+export XDG_CACHE_HOME=/tmp/cache
+export XDG_CONFIG_HOME=/tmp/config
+export XDG_DATA_HOME=/tmp/data
+mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
+
+# QEMU virtio-gpu 无 GPU 加速：Mesa loader 对 virtio_gpu 设备找不到对应
+# DRI 驱动（本镜像只编 swrast/kms_swrast，不含 virtio/zink），不会自动回退，
+# 需显式强制软件渲染——否则 WebKit 在 GBM buffer 处段错误崩溃循环。
+# （真机 RK3568 走 Mali panfrost/lima，不需要这两个变量，由 defconfig 区分）
+export LIBGL_ALWAYS_SOFTWARE=1
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+if [ -f /tmp/xuanji-debug ]; then
+    # 两个变量名同时设置：WEBKIT_INSPECTOR_SERVER 是上游通用名，
+    # WPE_WEBKIT_REMOTE_INSPECTOR_SERVER 为旧版 WPE 变量名（构建时以
+    # netstat -tln 实测哪个生效为准，见 docs/development.md）
+    export WEBKIT_INSPECTOR_SERVER=0.0.0.0:9222
+    export WPE_WEBKIT_REMOTE_INSPECTOR_SERVER=0.0.0.0:9222
+fi
+
+while :; do
+    # 入口 URL 优先级：降级标记 > /tmp/xuanji-url > 本地壳页面
+    URL="$FALLBACK_URL"
+    if [ ! -f /run/cog.degraded ] && [ -f /tmp/xuanji-url ]; then
+        URL="$(cat /tmp/xuanji-url)"
+    fi
+
+    START=$(date +%s)
+    cog --platform=drm "$URL"
+
+    # 主动停止：S50cog stop 会创建 /run/cog.stop，此时退出监督循环
+    [ -f /run/cog.stop ] && break
+
+    # 存活超过 HEALTH_S 视为一次健康运行：清零失败计数，退出降级模式
+    if [ $(($(date +%s) - START)) -ge "$HEALTH_S" ]; then
+        if [ -f /run/cog.degraded ]; then
+            rm -f /run/cog.degraded
+            echo "cog-supervisor: 健康运行 ${HEALTH_S}s，退出降级模式" >&2
+        fi
+        FAIL=0
+    fi
+
+    FAIL=$((FAIL + 1))
+    if [ "$FAIL" -ge "$MAX_FAIL" ] && [ ! -f /run/cog.degraded ]; then
+        touch /run/cog.degraded
+        echo "cog-supervisor: 连续 ${FAIL} 次失败，降级到本地壳页面" >&2
+    fi
+
+    sleep 1
+done

@@ -8,7 +8,7 @@ BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-.PHONY: buildroot xuanji_qemu_aarch64_defconfig build run menuconfig linux-menuconfig clean distclean
+.PHONY: buildroot xuanji_qemu_aarch64_defconfig build run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell
 
 buildroot:
 	@[ -d $(BUILDROOT_DIR)/.git ] || git clone --depth 1 --branch $(BUILDROOT_VERSION) \
@@ -25,6 +25,20 @@ $(BUILDROOT_DIR)/.config: | buildroot
 
 run: build
 	./scripts/run-qemu.sh
+
+# Docker 全量构建（macOS/Linux 双平台通用；Linux 本机可不用，见上方 build/run）
+docker:
+	./scripts/docker-build.sh
+
+docker-run:
+	./scripts/docker-build.sh run
+
+docker-shell:
+	./scripts/docker-build.sh shell
+
+# P0 冒烟验证：引导标记 + inspector 探活 + monitor 截屏渲染判定（输出 smoke-screen.png）
+smoke:
+	./scripts/docker-build.sh ./scripts/smoke.sh
 
 menuconfig: $(BUILDROOT_DIR)/.config
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) menuconfig

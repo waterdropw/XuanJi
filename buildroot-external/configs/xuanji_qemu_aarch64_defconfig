@@ -24,6 +24,8 @@ BR2_TARGET_GENERIC_ISSUE="璇玑OS (XuanJi) — QEMU"
 BR2_TARGET_GENERIC_GETTY_PORT="ttyAMA0"
 BR2_ENABLE_LOCALE_PURGE=y
 BR2_SYSTEM_DHCP="eth0"
+# 璇玑包补丁目录（见 patches/wpewebkit/2.48.3/——shm pool resize 竞态修复）
+BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_XUANJI_PATH)/patches"
 
 # 内核：arm64 架构默认配置 + 璇玑片段（virtio-gpu/virtio-net 内置）
 BR2_LINUX_KERNEL=y
@@ -64,18 +66,33 @@ BR2_PACKAGE_CA_CERTIFICATES=y
 BR2_PACKAGE_OPENSSL=y
 BR2_PACKAGE_LIBCURL=y
 BR2_PACKAGE_LIBCURL_CURL=y
+# 诊断工具（M1 调试用：串口 gdb 抓 WebKit/Cog 段错误回溯；量产镜像移除）
+BR2_PACKAGE_GDB=y
+BR2_PACKAGE_GDB_DEBUGGER=y
+# TODO(M2)：时间同步——TLS 证书校验与 fleet 管理的前提。
+#   最低配 busybox ntpd（S49 脚本拉起），真机形态叠加 RTC 电池。
+#   详见 docs/architecture.md "端侧安全与生命周期基线 → 设备身份与时间"。
 
 # 字体（Web 渲染必需）
 # TODO(M1 打磨)：壳页面含 CJK 字形（"璇玑"等），DejaVu 不含 CJK，会显示豆腐块。
 #   首轮冒烟以"渲染链路通"为准；正式验收前补一款中文字体（镜像体积会明显变大）。
 BR2_PACKAGE_DEJAVU=y
 BR2_PACKAGE_FONTCONFIG=y
+# MIME 类型库：WebKit 经 GIO 依 shared-mime-info 判定 .html 的 MIME 类型；
+# 缺失时 file:// 页面会被当作 text/plain 渲染成源码文本（P0 冒烟截屏实锤过）
+BR2_PACKAGE_SHARED_MIME_INFO=y
 
 # 根文件系统：只读 ext4 + overlay（fstab 将根挂载为 ro，/tmp /var 用 tmpfs）
 BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/qemu-aarch64/rootfs-overlay"
 BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/qemu-aarch64/post-build.sh"
 BR2_TARGET_ROOTFS_EXT2=y
 BR2_TARGET_ROOTFS_EXT2_4=y
+# 镜像容量：实测 target 目录约 263MB（WPE ~22MB + Mesa + glibc + 内核模块），
+# Buildroot 默认 60M 远远不够；400M 留出中文字体（M1 打磨）与 fleet agent 余量
+BR2_TARGET_ROOTFS_EXT2_SIZE="400M"
+# 注：Buildroot 对 ext4 仍输出文件名 rootfs.ext2（历史命名），实际内容为 ext4。
+# TODO(M3 前)：定稿 A/B 双分区（RAUC slot）+ 可写缓存分区 + GPT 布局，
+#   QEMU 目标先行按目标布局演练（docs/roadmap.md M3）。
 # 不生成 tar/cpio，缩短构建时间
 # BR2_TARGET_ROOTFS_TAR is not set
 

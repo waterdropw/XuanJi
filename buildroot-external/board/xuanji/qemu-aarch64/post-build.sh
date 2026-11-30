@@ -5,10 +5,13 @@ set -e
 TARGET_DIR="$1"
 
 # 根文件系统只读：修正 fstab（根 ro，易变目录 tmpfs）
+# 注：/var 不需要整挂 tmpfs——Buildroot 骨架已将 /var/cache、/var/log
+# 软链到 /tmp、/var/run 软链到 /run（均为 tmpfs）；实测挂 /var 会报
+# EINVAL 且遮住 /var/lib。Web 进程的 HOME/XDG 可写目录由 cog-supervisor
+# 重定向到 /tmp 下（WebKit 往只读的 /root 写数据会直接崩溃）。
 cat > "$TARGET_DIR/etc/fstab" <<'EOF'
 /dev/root	/		ext4	ro,noatime	0 0
 tmpfs		/tmp		tmpfs	mode=1777	0 0
-tmpfs		/var		tmpfs	0 0
 tmpfs		/run		tmpfs	mode=0755	0 0
 proc		/proc		proc	defaults	0 0
 sysfs		/sys		sysfs	defaults	0 0

@@ -1,0 +1,33 @@
+--- a/platform/drm/cog-drm-modeset-renderer.c
++++ b/platform/drm/cog-drm-modeset-renderer.c
+@@ -287,6 +287,21 @@
+     int32_t height = wl_shm_buffer_get_height(shm_buffer);
+     int32_t stride = wl_shm_buffer_get_stride(shm_buffer);
+ 
++    uint32_t bo_width = gbm_bo_get_width(bo);
++    uint32_t bo_height = gbm_bo_get_height(bo);
++
++    // XuanJi patch: 防御 shm buffer 元数据与 BO 尺寸不一致的情形——
++    // WPE shm pool 在 resize 竞态下服务端映射滞后于元数据，按新尺寸
++    // 拷贝会越界读段错误（libwayland-server 打印 "deferred resize
++    // pending" 警告）。超出 BO 的帧直接跳过：丢一帧好过崩溃。
++    g_message("drm: shm buffer %dx%d stride=%d, BO %ux%u",
++              width, height, stride, bo_width, bo_height);
++    if (width > (int32_t)bo_width || height > (int32_t)bo_height) {
++        g_warning("drm: shm buffer %dx%d exceeds BO %ux%u - skipping frame",
++                  width, height, bo_width, bo_height);
++        return;
++    }
++
+     uint32_t bo_stride = 0;
+     void    *map_data = NULL;
+     gbm_bo_map(bo, 0, 0, width, height, GBM_BO_TRANSFER_WRITE, &bo_stride, &map_data);
+@@ -298,8 +313,6 @@
+     uint8_t *src = wl_shm_buffer_get_data(shm_buffer);
+     uint8_t *dst = map_data;
+ 
+-    uint32_t bo_width = gbm_bo_get_width(bo);
+-    uint32_t bo_height = gbm_bo_get_height(bo);
+     if (!(width == bo_width && height == bo_height && stride == bo_stride)) {
+         for (uint32_t y = 0; y < height; ++y) {
+             for (uint32_t x = 0; x < width; ++x) {

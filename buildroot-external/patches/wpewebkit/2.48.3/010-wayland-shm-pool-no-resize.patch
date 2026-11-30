@@ -1,0 +1,24 @@
+--- a/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSHMPool.cpp
++++ b/Source/WebKit/WPEPlatform/wpe/wayland/WPEWaylandSHMPool.cpp
+@@ -122,10 +122,17 @@
+ 
+ int WaylandSHMPool::allocate(size_t size)
+ {
+-    if (m_used + size > m_size) {
+-        if (!resize(2 * m_size + size))
+-            return -1;
+-    }
++    // XuanJi patch: never grow the pool via wl_shm_pool_resize.
++    //
++    // wl_shm_pool_resize 会在服务端（合成器，如 Cog DRM 平台）因旧 buffer
++    // 仍有外部引用而处于 "deferred resize pending" 状态：服务端保持旧映射，
++    // 而随后 createBuffer 的宽高元数据已是新尺寸，合成器按新尺寸从旧映射
++    // 拷贝会越界读段错误（libwayland-server 打印 "Buffer address requested
++    // when its parent pool has an external reference and a deferred resize
++    // pending" 警告）。溢出时直接失败：帧路径由调用方创建新 pool，
++    // cursor 路径丢弃该图标（已有 offset < 0 容错）。
++    if (m_used + size > m_size)
++        return -1;
+ 
+     int offset = m_used;
+     m_used += size;

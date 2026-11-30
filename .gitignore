@@ -2,3 +2,7 @@
 buildroot/
 output/
 dl/
+
+# P0 冒烟验证产物（make smoke 输出，每次覆盖）
+smoke-screen.png
+*.core

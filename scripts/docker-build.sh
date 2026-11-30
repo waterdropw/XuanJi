@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
-# 璇玑OS：在 Docker 容器中执行构建（macOS 宿主的标准路径）
+# 璇玑OS：在 Docker 容器中执行构建（macOS / Linux 双平台通用入口）
 #
 # 用法：
 #   ./scripts/docker-build.sh              # 首次：构建容器镜像 + defconfig + 全量构建
 #   ./scripts/docker-build.sh shell        # 进入容器交互调试
 #   ./scripts/docker-build.sh run          # 构建后在容器内启动 QEMU（VNC 显示）
+#   ./scripts/docker-build.sh '<任意命令>'  # 在容器内执行任意命令
+#
+# 可调环境变量：
+#   JOBS=N                并行度（默认 auto：按 Docker VM 可用内存推导，见 detect_jobs）
+#   BASE_IMAGE=xxx        基础镜像（外网拉取受限时可用本地已有镜像，如 ubuntu:22.04）
+#   APT_MIRROR=none       禁用 apt 镜像加速（默认清华 TUNA）
+#   BR_REPO=<git url>     Buildroot 克隆源（默认 gitlab，失败自动回退 TUNA git 镜像）
 #
 # 构建采用 out-of-tree（O=/output，命名卷 xuanji-output，Linux 原生 ext4），
 # 避开 macOS Docker bind-mount (virtiofs) 的两个坑：
@@ -18,23 +25,64 @@ cd "$(dirname "$0")/.."
 
 IMAGE="xuanji-build"
 CMD="${1:-all}"
+BUILDROOT_VERSION="${BUILDROOT_VERSION:-2025.02.6}"
 # apt 镜像加速（默认清华 TUNA，用 http——基础镜像尚无 ca-certificates；
 # APT_MIRROR=none 可禁用）
 APT_MIRROR="${APT_MIRROR:-http://mirrors.tuna.tsinghua.edu.cn}"
 [ "$APT_MIRROR" = "none" ] && APT_MIRROR=""
+# 基础镜像（外网拉取受限时可用本地已有镜像：BASE_IMAGE=ubuntu:22.04 ./scripts/docker-build.sh）
+BASE_IMAGE="${BASE_IMAGE:-ubuntu:24.04}"
 
 # out-of-tree 构建目录（命名卷）、外部树与下载缓存（bind mount 上的路径）
 O_DIR="/output"
 BR_ARGS="O=$O_DIR BR2_EXTERNAL=/work/buildroot-external BR2_DL_DIR=/work/buildroot/dl"
-# 并行任务数。注意：顶层的 `-j` 到不了 WebKit 的 ninja/cmake——那由 Buildroot 的
-# BR2_JLEVEL 控制（默认 0=自动=nproc+1=9，把 12GB 的 Docker VM 打爆 OOM）。
-# 所以这里用 BR2_JLEVEL 传给 per-package 并行度。FTLLowerDFGToB3.cpp 等单文件
-# cc1plus 可占 3-4GB；-j4 更快但 12GB VM 下有 OOM 风险，内存不足应换工作站。
-JOBS="${JOBS:-4}"
+# 并行任务数（默认 auto）。注意：顶层的 `-j` 到不了 WebKit 的 ninja/cmake——
+# 那由 Buildroot 的 BR2_JLEVEL 控制。FTLLowerDFGToB3.cpp 等单文件 cc1plus
+# 可占 3-4GB；macOS 的 Docker VM 内存有限（默认 8-12GB），-j4 都可能 OOM，
+# 因此 auto 模式按 docker info 报告的 VM 内存推导（macOS/Linux 都适用），
+# 而不是按宿主机核数。
+detect_jobs() {
+    local mem_gb ncpu j
+    mem_gb=$(docker info --format '{{.MemTotal}}' 2>/dev/null | awk '{print int($1 / 1073741824)}')
+    [ -n "$mem_gb" ] && [ "$mem_gb" -gt 0 ] || mem_gb=8
+    if command -v nproc >/dev/null 2>&1; then
+        ncpu=$(nproc)
+    else
+        ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+    fi
+    # jobs ≈ 可用内存 GB / 5（WebKit 链接峰值的保守估计），受核数封顶，全局上限 16
+    j=$(( mem_gb / 5 ))
+    [ "$j" -lt 1 ] && j=1
+    [ "$j" -gt "$ncpu" ] && j=$ncpu
+    [ "$j" -gt 16 ] && j=16
+    echo "$j"
+}
+JOBS="${JOBS:-$(detect_jobs)}"
+
+echo ">>> 平台：$(uname -s) · Docker VM 内存：$(docker info --format '{{.MemTotal}}' 2>/dev/null | awk '{print int($1 / 1073741824) "GB"}' || echo '?') · 并行度 JOBS=$JOBS"
+
+command -v docker >/dev/null 2>&1 || {
+    echo "错误：未找到 docker。macOS 请先启动 Docker Desktop，Linux 请确认 daemon 运行中。" >&2
+    exit 1
+}
+docker info >/dev/null 2>&1 || {
+    echo "错误：docker daemon 不可用。macOS 请确认 Docker Desktop 已启动。" >&2
+    exit 1
+}
+
+# 前置：确保 Buildroot 源码就绪（与顶层 Makefile 的 buildroot 目标同一逻辑）。
+# gitlab 失败时回退 TUNA git 镜像（国内外网络都可用）。
+if [ ! -d buildroot/.git ]; then
+    echo ">>> 克隆 Buildroot $BUILDROOT_VERSION"
+    git clone --depth 1 --branch "$BUILDROOT_VERSION" \
+        "${BR_REPO:-https://gitlab.com/buildroot.org/buildroot.git}" buildroot \
+    || git clone --depth 1 --branch "$BUILDROOT_VERSION" \
+        https://mirrors.tuna.tsinghua.edu.cn/git/buildroot.git buildroot
+fi
 
 docker image inspect "$IMAGE" >/dev/null 2>&1 || {
-    echo ">>> 构建容器镜像 $IMAGE（APT_MIRROR=${APT_MIRROR:-官方源}）"
-    docker build --build-arg APT_MIRROR="$APT_MIRROR" -t "$IMAGE" docker/
+    echo ">>> 构建容器镜像 $IMAGE（BASE_IMAGE=$BASE_IMAGE，APT_MIRROR=${APT_MIRROR:-官方源}）"
+    docker build --build-arg BASE_IMAGE="$BASE_IMAGE" --build-arg APT_MIRROR="$APT_MIRROR" -t "$IMAGE" docker/
 }
 
 run_in_container() {
@@ -46,6 +94,7 @@ run_in_container() {
     [ -t 0 ] && it="-it"
     # shellcheck disable=SC2086
     docker run --rm $it --init \
+        -e FORCE_UNSAFE_CONFIGURE=1 \
         -v "$PWD":/work \
         -v xuanji-output:"$O_DIR" \
         -w /work \
@@ -58,7 +107,8 @@ case "$CMD" in
         run_in_container bash
         ;;
     run)
-        # QEMU 在容器内以 VNC 输出显示；macOS 上用任意 VNC 客户端连 localhost:5900
+        # QEMU 在容器内以 VNC 输出显示；macOS 用任意 VNC 客户端连 localhost:5900。
+        # Linux 无头环境可用 QEMU_SERIAL=1 看串口控制台（./scripts/run-qemu.sh 已支持）
         run_in_container bash -c \
             "QEMU_VNC=1 ./scripts/run-qemu.sh $O_DIR/images"
         ;;
