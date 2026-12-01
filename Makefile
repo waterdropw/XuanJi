@@ -8,7 +8,7 @@ BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell
+.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke mock menuconfig linux-menuconfig clean distclean docker docker-run docker-shell
 
 buildroot:
 	@[ -d $(BUILDROOT_DIR)/.git ] || git clone --depth 1 --branch $(BUILDROOT_VERSION) \
@@ -46,6 +46,12 @@ docker-shell:
 # P0 冒烟验证：引导标记 + inspector 探活 + monitor 截屏渲染判定（输出 smoke-screen.png）
 smoke:
 	./scripts/docker-build.sh ./scripts/smoke.sh
+
+# M2：璇玑宸 mock（宿主机起 HTTP+WebSocket，guest 经 10.0.2.2 直连；
+# 终端会打印建连/op 落库/cmd 回执延迟，即“指令下发 <200ms”验收实测）
+MOCK_PORT ?= 8080
+mock:
+	PORT=$(MOCK_PORT) python3 scripts/chen-mock.py
 
 menuconfig: $(BUILDROOT_DIR)/.config
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) menuconfig

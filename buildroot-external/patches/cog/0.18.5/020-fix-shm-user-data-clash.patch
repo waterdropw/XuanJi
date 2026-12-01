@@ -1,0 +1,63 @@
+diff -ruN cog-orig/cog-drm-modeset-renderer.c cog-src/cog-drm-modeset-renderer.c
+--- a/platform/drm/cog-drm-modeset-renderer.c	2026-12-01 07:24:06.348536421 +0000
++++ b/platform/drm/cog-drm-modeset-renderer.c	2026-12-01 07:24:06.364536576 +0000
+@@ -70,6 +70,7 @@
+ struct buffer_object {
+     struct wl_list     link;
+     struct wl_listener destroy_listener;
++    struct CogDrmModesetRenderer *renderer;
+ 
+     uint32_t            fb_id;
+     struct gbm_bo      *bo;
+@@ -81,7 +82,7 @@
+     } export;
+ };
+ 
+-typedef struct {
++typedef struct CogDrmModesetRenderer {
+     CogDrmRenderer base;
+ 
+     GSource *drm_source;
+@@ -137,14 +138,20 @@
+ destroy_buffer_notify(struct wl_listener *listener, void *data)
+ {
+     struct buffer_object  *buffer = wl_container_of(listener, buffer, destroy_listener);
+-    CogDrmModesetRenderer *renderer = wl_resource_get_user_data(buffer->buffer_resource);
++    // XuanJi patch: the wl_buffer resource's user_data belongs to libwayland
++    // (wl_shm_buffer_get() reads it back for every frame). Stashing the
++    // renderer pointer there corrupted that contract: once the client reuses
++    // a wl_buffer resource (double-buffered recycling), every subsequent
++    // export resolved to the renderer pointer instead of the wl_shm_buffer,
++    // and all frame metadata read as garbage. The renderer is reachable via
++    // the buffer_object instead.
++    struct CogDrmModesetRenderer *renderer = buffer->renderer;
+ 
+     if (renderer->committed_buffer == buffer)
+         renderer->committed_buffer = NULL;
+ 
+     wl_list_remove(&buffer->link);
+ 
+-    wl_resource_set_user_data(buffer->buffer_resource, NULL);
+     destroy_buffer(renderer, buffer);
+ }
+ 
+@@ -215,8 +222,8 @@
+     struct buffer_object *buffer = g_new0(struct buffer_object, 1);
+     wl_list_insert(&self->buffer_list, &buffer->link);
+     buffer->destroy_listener.notify = destroy_buffer_notify;
++    buffer->renderer = self;
+     wl_resource_add_destroy_listener(buffer_resource, &buffer->destroy_listener);
+-    wl_resource_set_user_data(buffer_resource, self);
+ 
+     buffer->fb_id = fb_id;
+     buffer->bo = bo;
+@@ -270,8 +277,8 @@
+     struct buffer_object *buffer = g_new0(struct buffer_object, 1);
+     wl_list_insert(&self->buffer_list, &buffer->link);
+     buffer->destroy_listener.notify = destroy_buffer_notify;
++    buffer->renderer = self;
+     wl_resource_add_destroy_listener(buffer_resource, &buffer->destroy_listener);
+-    wl_resource_set_user_data(buffer_resource, self);
+ 
+     buffer->fb_id = fb_id;
+     buffer->bo = bo;

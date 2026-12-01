@@ -34,6 +34,13 @@ mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
 #   * vc4/v3d（树莓派）、panfrost/lima（RK3568 等 Mali）→ 真机 GPU 加速，
 #     不做任何 loader 干预，走 EGL/GBM 硬件路径。
 # 检测不到渲染节点时同样强制软渲染兜底（镜像里 softpipe 是常备保险）。
+# 注意：renderD 的 device/driver 链接是总线层驱动名——virtio 设备为
+# "virtio-pci"（PCI 层）而非 GPU 层的 "virtio_gpu"，须一并匹配；真机的
+# vc4/v3d、panfrost 等为平台设备，driver 名即 GPU 驱动名。
+# COG_PLATFORM_DRM_CURSOR 对所有目标导出：Cog DRM 的 pointer 事件（鼠标/
+# 触控笔）派发与 cursor plane 绑定，不设则此类事件被静默丢弃。触摸屏走
+# TOUCH_* 分支不受影响；真机 GPU 自带 cursor plane，导出无副作用。
+export COG_PLATFORM_DRM_CURSOR=1
 RENDER_DRIVER=""
 for rnode in /sys/class/drm/renderD[0-9]*; do
     if [ -e "$rnode/device/driver" ]; then
@@ -42,7 +49,7 @@ for rnode in /sys/class/drm/renderD[0-9]*; do
     fi
 done
 case "$RENDER_DRIVER" in
-    virtio_gpu | "")
+    virtio_gpu | virtio-* | "")
         export LIBGL_ALWAYS_SOFTWARE=1
         export MESA_LOADER_DRIVER_OVERRIDE=swrast
         echo "cog-supervisor: 渲染模式=软渲染(swrast)，DRM 驱动='${RENDER_DRIVER:-无}'" >&2
@@ -58,6 +65,13 @@ if [ -f /tmp/xuanji-debug ]; then
     # netstat -tln 实测哪个生效为准，见 docs/development.md）
     export WEBKIT_INSPECTOR_SERVER=0.0.0.0:9222
     export WPE_WEBKIT_REMOTE_INSPECTOR_SERVER=0.0.0.0:9222
+    # 调试镜像打开 glib 全量日志：Cog DRM renderer 的逐帧上屏日志
+    # （"drm: shm buffer ..."）与 WPE/GL 错误都在这里，是诊断呈现路径
+    # 的关键探针。量产镜像不创建 /tmp/xuanji-debug，无此开销。
+    # 注：start-stop-daemon -b 会把后台进程 stdout/stderr 丢到 /dev/null，
+    # 这里显式重定向到内核 console（即串口），日志才能被冒烟/e2e 抓到。
+    export G_MESSAGES_DEBUG=all
+    exec 1>/dev/console 2>&1
 fi
 
 while :; do

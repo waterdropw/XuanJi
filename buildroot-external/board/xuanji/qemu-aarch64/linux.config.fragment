@@ -5,6 +5,13 @@ CONFIG_VIRTIO_PCI=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_VIRTIO_NET=y
 CONFIG_VIRTIO_CONSOLE=y
+# virtio-tablet（QMP 触控注入的事件源）：USB 路径（qemu-xhci + usb-tablet）
+# 在 QEMU 6.2 headless 下 input-send-event 不落 evdev（QemuConsole 绑定限制），
+# virtio-input 无 USB 栈直通 evdev，注入链路最短
+CONFIG_VIRTIO_INPUT=y
+
+# evdev：Cog DRM 的 libinput 直接消费 /dev/input/event*
+CONFIG_INPUT_EVDEV=y
 
 # DRM/KMS：virtio-gpu 提供 /dev/dri，WPE 的 DRM 后端直接驱动
 CONFIG_DRM=y

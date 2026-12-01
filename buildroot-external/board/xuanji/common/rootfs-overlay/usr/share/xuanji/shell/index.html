@@ -1,6 +1,8 @@
 <!DOCTYPE html>
-<!-- 璇玑OS M1 壳页面占位：验证全屏渲染链路（Skia → EGL/GLES → DRM/KMS）。
-     M2 起替换为常驻 SPA（WebSocket 长连 + 数据增量局部更新）。 -->
+<!-- 璇玑OS 壳页面（M2 起为常驻 SPA）。
+     原则（docs/architecture.md）：壳页面是常驻本地兜底，UI 由云端下发数据定义；
+     WebSocket 长连断开时页面照常渲染（本地兜底态），恢复后自动重连同步。
+     M1 静态占位保留：璇玑/众屏之枢，以齐万端 + 冒烟背景色 #0a0e1a 不可改。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -18,24 +20,78 @@
     align-items: center;
     justify-content: center;
     user-select: none;
+    -webkit-user-select: none;
   }
   .star {
-    font-size: 22vmin;
+    font-size: 18vmin;
     line-height: 1;
     animation: breathe 4s ease-in-out infinite;
+    transition: text-shadow .6s;
   }
+  body.theme-dim .star { text-shadow: 0 0 2vmin rgba(232,228,216,.15); }
+  body.theme-bright .star { text-shadow: 0 0 6vmin rgba(232,228,216,.5); }
   .name {
-    margin-top: 4vmin;
-    font-size: 6vmin;
-    letter-spacing: 2vmin;
-    text-indent: 2vmin;
+    margin-top: 3vmin;
+    font-size: 5vmin;
+    letter-spacing: 1.6vmin;
+    text-indent: 1.6vmin;
   }
   .motto {
-    margin-top: 2vmin;
-    font-size: 2.4vmin;
+    margin-top: 1.6vmin;
+    font-size: 2.2vmin;
     opacity: 0.55;
     letter-spacing: 0.4vmin;
   }
+
+  /* 状态栏（顶）：云端链路 + 实时性测量 */
+  .bar {
+    position: fixed;
+    top: 2vmin; left: 0; right: 0;
+    display: flex;
+    justify-content: center;
+    gap: 2vmin;
+    font-size: 1.8vmin;
+    font-family: monospace;
+    opacity: 0.75;
+  }
+  .bar .dot {
+    display: inline-block;
+    width: 1.4vmin; height: 1.4vmin;
+    border-radius: 50%;
+    margin-right: 0.8vmin;
+    background: #6a5;              /* 离线默认（本地兜底） */
+    vertical-align: middle;
+  }
+  .bar.online .dot { background: #7cf; box-shadow: 0 0 1.5vmin #7cf; }
+  .bar.pending .dot { background: #fc6; }
+
+  /* 七政星位：云端状态投影 + 乐观 UI 交互 */
+  .qizheng {
+    margin-top: 4vmin;
+    display: flex;
+    gap: 3vmin;
+  }
+  .orb { text-align: center; }
+  .orb .disk {
+    width: 7vmin; height: 7vmin;
+    border-radius: 50%;
+    border: 0.3vmin solid rgba(232,228,216,0.25);
+    background: transparent;
+    transition: background .25s, box-shadow .25s, border-color .25s;
+  }
+  .orb.on .disk {
+    background: radial-gradient(circle, rgba(240,220,160,0.9), rgba(240,180,80,0.25));
+    border-color: rgba(240,200,120,0.8);
+    box-shadow: 0 0 3vmin rgba(240,180,80,0.45);
+  }
+  .orb.pending .disk { box-shadow: 0 0 2vmin rgba(252,198,96,0.9); border-color: #fc6; }
+  .orb .label {
+    margin-top: 1vmin;
+    font-size: 2.4vmin;
+    opacity: 0.7;
+  }
+  .orb.on .label { opacity: 1; }
+
   .meta {
     position: fixed;
     bottom: 2vmin;
@@ -50,21 +106,212 @@
 </style>
 </head>
 <body>
+  <div class="bar offline" id="bar">
+    <span><span class="dot"></span><span id="link">本地兜底</span></span>
+    <span id="rtt"></span>
+    <span id="lat"></span>
+  </div>
+
   <div class="star">璇玑</div>
   <div class="name">XuanJi OS</div>
   <div class="motto">众屏之枢，以齐万端</div>
+
+  <div class="qizheng" id="qizheng"></div>
   <div class="meta" id="meta"></div>
+
 <script>
-  // M1 冒烟自检：JS 执行、视口尺寸、触控事件通路
-  const meta = document.getElementById('meta');
+'use strict';
+// ── 云端地址：?ws= 参数优先（真机由启动器下发），QEMU slirp 网关兜底 ──
+var WS_URL = new URLSearchParams(location.search).get('ws') || 'ws://10.0.2.2:8080/ws';
+var ACK_TIMEOUT_MS = 2500;   // 乐观回滚阈值
+var PING_INTERVAL_MS = 5000; // RTT 探测周期
+
+// ── 状态：服务器是单一真源，本地只是投影 ──
+var state = { qizheng: {} };
+var pending = {};            // key -> {id, value, timer, tOpt}
+var lastRttMs = null, lastInteractMs = null;
+var ws = null, wsOnline = false, retryS = 1;
+
+var ORBS = [
+  { key: 'sun',     label: '日' },
+  { key: 'moon',    label: '月' },
+  { key: 'mars',    label: '火' },
+  { key: 'mercury', label: '水' },
+  { key: 'jupiter', label: '木' },
+  { key: 'venus',   label: '金' },
+  { key: 'saturn',  label: '土' },
+];
+var orbEls = {};
+
+// ── 渲染：增量局部更新，只碰变化的星位/字段 ──
+function renderOrb(key) {
+  var el = orbEls[key];
+  if (!el) return;
+  var on = (pending[key] ? pending[key].value : state.qizheng[key]);
+  el.classList.toggle('on', !!on);
+  el.classList.toggle('pending', !!pending[key]);
+}
+function renderOrbs() { ORBS.forEach(function (o) { renderOrb(o.key); }); }
+
+function renderBar() {
+  var bar = document.getElementById('bar');
+  var link = document.getElementById('link');
+  bar.classList.toggle('online', wsOnline);
+  bar.classList.toggle('pending', !wsOnline && Object.keys(pending).length > 0);
+  link.textContent = wsOnline ? '云端' : '本地兜底';
+  document.getElementById('rtt').textContent =
+    wsOnline && lastRttMs != null ? '下行 ' + lastRttMs + 'ms' : '';
+  document.getElementById('lat').textContent =
+    lastInteractMs != null ? '交互 ' + lastInteractMs + 'ms' : '';
+}
+
+// ── 乐观 UI：点击 → 本地立即翻转（<1 帧上屏）→ 异步回传 → 服务端确认 ──
+function tap(key) {
+  var t0 = performance.now();
+  if (pending[key]) return;              // 未确认的星位不叠加操作
+  var next = !state.qizheng[key];
+  pending[key] = {
+    id: Date.now() + '-' + key,
+    value: next,
+    tOpt: t0,
+    timer: setTimeout(function () {      // 服务端超时未确认 → 回滚到服务器真源
+      delete pending[key];
+      renderOrb(key); renderBar();
+    }, ACK_TIMEOUT_MS),
+  };
+  renderOrb(key);
+  send({ type: 'op', id: pending[key].id, kind: 'toggle',
+         key: key, value: next, t: Date.now() });
+  // 交互反馈 = 点击到乐观 DOM 提交的耗时（下一帧 paint 前测量）
+  requestAnimationFrame(function () {
+    lastInteractMs = Math.round(performance.now() - t0);
+    renderBar();
+  });
+}
+
+// ── 协议分发（docs/ui-protocol.md）──
+function onMsg(ev) {
+  var m;
+  try { m = JSON.parse(ev.data); } catch (e) { return; }
+  switch (m.type) {
+    case 'welcome':                    // 建连/重同步：全量状态替换
+      state = m.state;
+      Object.keys(pending).forEach(function (k) {
+        clearTimeout(pending[k].timer); delete pending[k];
+      });
+      renderOrbs(); renderBar();
+      break;
+    case 'ack':                        // 我发起的 op 被确认
+      Object.keys(pending).forEach(function (k) {
+        if (pending[k].id !== m.id) return;
+        clearTimeout(pending[k].timer);
+        delete pending[k];
+        renderOrb(k); renderBar();
+      });
+      break;
+    case 'push':                       // 增量状态投影（含其他端变更）
+      if (m.patch && m.patch.qizheng) {
+        Object.keys(m.patch.qizheng).forEach(function (k) {
+          state.qizheng[k] = m.patch.qizheng[k];
+          renderOrb(k);                // 增量：只更新该星位 DOM
+        });
+      }
+      break;
+    case 'pong':
+      lastRttMs = Math.round(Date.now() - m.t);
+      renderBar();
+      break;
+    case 'cmd':                        // 云端下发指令（演示：主题）
+      document.body.classList.toggle('theme-dim', m.value === 'dim');
+      document.body.classList.toggle('theme-bright', m.value === 'bright');
+      send({ type: 'cmd-ack', seq: m.seq, t: m.t });
+      break;
+  }
+}
+
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+// ── 临时调试信标（定位后移除）：生命周期 + JS 错误全部回传 mock ──
+var dbgQueue = [];
+function dbg(ev, extra) {
+  var msg = { type: 'dbg', ev: ev, extra: String(extra || ''), t: Date.now() };
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
+  else dbgQueue.push(msg);       // 建连前的信标（init/WebGL 探针）缓存待 flush
+}
+window.onerror = function (msg, src, line, col) {
+  dbg('js-error', msg + ' @' + (src || '') + ':' + line + ':' + col);
+  return false;
+};
+
+// ── 长连 + 指数退避重连（页面常驻，断线自动恢复）──
+function connect() {
+  dbg('connect-attempt', WS_URL);
+  try { ws = new WebSocket(WS_URL); } catch (e) { dbg('ctor-throw', String(e)); scheduleReconnect(); return; }
+  ws.onopen = function () {
+    wsOnline = true; retryS = 1; renderBar();
+    dbg('open');
+    while (dbgQueue.length) send(dbgQueue.shift());   // 补发建连前的信标
+    send({ type: 'hello', device: 'xuanji-os', viewport: innerWidth + 'x' + innerHeight,
+           ua: navigator.userAgent.slice(0, 120) });
+    if (!pingTimer) pingTimer = setInterval(function () {
+      send({ type: 'ping', id: Date.now(), t: Date.now() });
+    }, PING_INTERVAL_MS);
+  };
+  ws.onmessage = function (ev) {
+    var t = '?';
+    try { t = JSON.parse(ev.data).type || '?'; } catch (e) { t = 'parse-fail'; }
+    dbg('recv', t);
+    onMsg(ev);
+  };
+  ws.onclose = function (e) {
+    dbg('close', 'code=' + e.code + ' clean=' + e.wasClean);
+    wsOnline = false; renderBar();
+    scheduleReconnect();
+  };
+  ws.onerror = function () { dbg('ws-error'); };
+}
+function scheduleReconnect() {
+  if (retrying) return;
+  retrying = true;
+  setTimeout(function () { retrying = false; connect(); }, retryS * 1000);
+  retryS = Math.min(retryS * 2, 10);
+}
+var retrying = false, pingTimer = null;
+
+// ── 初始化 ──
+(function init() {
+  var host = document.getElementById('qizheng');
+  ORBS.forEach(function (o) {
+    var el = document.createElement('div');
+    el.className = 'orb';
+    el.innerHTML = '<div class="disk"></div><div class="label">' + o.label + '</div>';
+    el.addEventListener('pointerdown', function () { tap(o.key); });
+    host.appendChild(el);
+    orbEls[o.key] = el;
+  });
+  renderOrbs(); renderBar();
+  dbg('init');
+  // WebGL 探针：验证 WebProcess 内 GL 合成是否可用（软渲染路径诊断）
+  try {
+    var gl = document.createElement('canvas').getContext('webgl')
+          || document.createElement('canvas').getContext('experimental-webgl');
+    dbg('webgl', gl ? (gl.getParameter(gl.VERSION) + ' / ' + gl.getParameter(gl.RENDERER))
+                    : 'null');
+  } catch (e) { dbg('webgl-err', String(e)); }
+  var meta = document.getElementById('meta');
   function report(extra) {
-    meta.textContent =
-      innerWidth + 'x' + innerHeight +
-      ' · ' + (navigator.userAgent.match(/WebKit[^ ]*/)?.[0] || 'webkit') +
+    var uaMatch = navigator.userAgent.match(/WebKit[^ ]*/);
+    meta.textContent = innerWidth + 'x' + innerHeight +
+      ' · ' + (uaMatch ? uaMatch[0] : 'webkit') +
       (extra ? ' · ' + extra : '');
   }
   report();
-  addEventListener('pointerdown', e => report('touch ' + e.clientX + ',' + e.clientY));
+  addEventListener('pointerdown', function (e) {
+    if (e.target.closest('.orb')) return;
+    report('touch ' + e.clientX + ',' + e.clientY);
+  });
+  connect();
+})();
 </script>
 </body>
 </html>

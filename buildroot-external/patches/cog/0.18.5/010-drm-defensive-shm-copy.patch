@@ -1,18 +1,20 @@
---- a/platform/drm/cog-drm-modeset-renderer.c
-+++ b/platform/drm/cog-drm-modeset-renderer.c
-@@ -287,6 +287,21 @@
+diff -ruN cog-orig/cog-drm-modeset-renderer.c cog-src/cog-drm-modeset-renderer.c
+--- a/platform/drm/cog-drm-modeset-renderer.c	2026-12-01 07:33:01.427708784 +0000
++++ b/platform/drm/cog-drm-modeset-renderer.c	2026-12-01 07:33:01.434708851 +0000
+@@ -294,6 +294,22 @@
      int32_t height = wl_shm_buffer_get_height(shm_buffer);
      int32_t stride = wl_shm_buffer_get_stride(shm_buffer);
  
 +    uint32_t bo_width = gbm_bo_get_width(bo);
 +    uint32_t bo_height = gbm_bo_get_height(bo);
 +
-+    // XuanJi patch: 防御 shm buffer 元数据与 BO 尺寸不一致的情形——
-+    // WPE shm pool 在 resize 竞态下服务端映射滞后于元数据，按新尺寸
-+    // 拷贝会越界读段错误（libwayland-server 打印 "deferred resize
-+    // pending" 警告）。超出 BO 的帧直接跳过：丢一帧好过崩溃。
-+    g_message("drm: shm buffer %dx%d stride=%d, BO %ux%u",
-+              width, height, stride, bo_width, bo_height);
++    // XuanJi patch: 防御性兜底——shm buffer 元数据与 BO 尺寸不一致时直接
++    // 跳帧而不是越界拷贝（丢一帧好过段错误）。曾以此缓解 Cog 上游
++    // wl_buffer resource user_data 冲突缺陷（见 020 修复）引发的垃圾
++    // 元数据；020 落地后此防御仅作为上游回归的探针（g_debug 级逐帧
++    // 日志在调试镜像打开 G_MESSAGES_DEBUG=all 时可见）。
++    g_debug("drm: shm buffer %dx%d stride=%d, BO %ux%u",
++            width, height, stride, bo_width, bo_height);
 +    if (width > (int32_t)bo_width || height > (int32_t)bo_height) {
 +        g_warning("drm: shm buffer %dx%d exceeds BO %ux%u - skipping frame",
 +                  width, height, bo_width, bo_height);
@@ -22,7 +24,7 @@
      uint32_t bo_stride = 0;
      void    *map_data = NULL;
      gbm_bo_map(bo, 0, 0, width, height, GBM_BO_TRANSFER_WRITE, &bo_stride, &map_data);
-@@ -298,8 +313,6 @@
+@@ -305,8 +321,6 @@
      uint8_t *src = wl_shm_buffer_get_data(shm_buffer);
      uint8_t *dst = map_data;
  
