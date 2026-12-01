@@ -93,7 +93,9 @@ BR2_PACKAGE_FONTCONFIG=y
 BR2_PACKAGE_SHARED_MIME_INFO=y
 
 # 根文件系统：只读 ext4 + overlay（fstab 将根挂载为 ro，/tmp /var 用 tmpfs）
-BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/qemu-aarch64/rootfs-overlay"
+# overlay 只放两目标共用内容（壳页面/字体）；Cog 启动脚本由 common/ 经
+# post-build.sh 复制（渲染模式自适应，见 common/cog-supervisor 头注）
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/common/rootfs-overlay"
 BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/qemu-aarch64/post-build.sh"
 BR2_TARGET_ROOTFS_EXT2=y
 BR2_TARGET_ROOTFS_EXT2_4=y

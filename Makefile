@@ -8,7 +8,7 @@ BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-.PHONY: buildroot xuanji_qemu_aarch64_defconfig build run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell
+.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell
 
 buildroot:
 	@[ -d $(BUILDROOT_DIR)/.git ] || git clone --depth 1 --branch $(BUILDROOT_VERSION) \
@@ -22,6 +22,13 @@ build: $(BUILDROOT_DIR)/.config
 
 $(BUILDROOT_DIR)/.config: | buildroot
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) xuanji_qemu_aarch64_defconfig
+
+# 树莓派 4B 目标（M2：真机点亮）——Docker 构建，独立 output 卷（与 QEMU 产物隔离）
+# 产物：镜像输出卷内 /output/images/sdcard.img（FAT32 boot + ext4 只读 rootfs，dd 到 SD 卡即用）
+# 说明：QEMU 与 rpi4 各自独立构建目录/卷，切换目标不会互相冲掉已编产物
+build-rpi4:
+	OUTPUT_VOLUME=xuanji-output-rpi4 ./scripts/docker-build.sh \
+	  'make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=16 -j16 xuanji_rpi4_defconfig all > /work/build-rpi4.log 2>&1; echo "exit=$$?"; tail -3 /work/build-rpi4.log; ls -la /output/images/'
 
 run: build
 	./scripts/run-qemu.sh

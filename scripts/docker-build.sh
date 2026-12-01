@@ -26,6 +26,9 @@ cd "$(dirname "$0")/.."
 IMAGE="xuanji-build"
 CMD="${1:-all}"
 BUILDROOT_VERSION="${BUILDROOT_VERSION:-2026.08.2}"
+# 构建输出卷：QEMU 与 rpi4 各自独立卷（产物隔离，互不冲掉）
+#   QEMU：xuanji-output（默认）；rpi4：xuanji-output-rpi4（Makefile build-rpi4 设置）
+OUTPUT_VOLUME="${OUTPUT_VOLUME:-xuanji-output}"
 # apt 镜像加速（默认清华 TUNA，用 http——基础镜像尚无 ca-certificates；
 # APT_MIRROR=none 可禁用）
 APT_MIRROR="${APT_MIRROR:-http://mirrors.tuna.tsinghua.edu.cn}"
@@ -92,13 +95,20 @@ run_in_container() {
     # -it 仅在有终端时加（后台/CI 场景 stdin 非 tty，加了会直接报错退出）。
     local it=""
     [ -t 0 ] && it="-it"
+    # 端口映射仅交互场景需要（run=VNC:5900、shell 里用浏览器连 inspector:9222）。
+    # smoke 探活在容器内直达 QEMU hostfwd（容器内 127.0.0.1:9222），无需 -p；
+    # 纯构建容器也不映射——两个构建容器（如 QEMU+rpi4 并行）会因端口冲突起不来
+    local ports=""
+    case "$CMD" in
+        shell|run) ports="-p 9222:9222 -p 5900:5900" ;;
+    esac
     # shellcheck disable=SC2086
     docker run --rm $it --init \
         -e FORCE_UNSAFE_CONFIGURE=1 \
         -v "$PWD":/work \
-        -v xuanji-output:"$O_DIR" \
+        -v "$OUTPUT_VOLUME":"$O_DIR" \
         -w /work \
-        -p 9222:9222 -p 5900:5900 \
+        $ports \
         "$IMAGE" "$@"
 }
 

@@ -7,6 +7,9 @@
 #   3. 健康运行 >= HEALTH_S 秒后清零失败计数并自动退出降级模式（自愈）
 #
 # 调试开关：/tmp/xuanji-debug 存在时才启用远程 inspector（量产镜像不得创建该文件）
+#
+# 本脚本由 board/xuanji/*/post-build.sh 复制进 target（QEMU 与 rpi4 等目标共用，
+# 渲染模式自适应，勿在 rootfs-overlay 里各留一份，避免漂移）。
 
 FALLBACK_URL="file:///usr/share/xuanji/shell/index.html"
 MAX_FAIL=5
@@ -21,14 +24,34 @@ export XDG_CONFIG_HOME=/tmp/config
 export XDG_DATA_HOME=/tmp/data
 mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
 
-# QEMU virtio-gpu 无 GPU 加速：Mesa loader 对 virtio_gpu 设备找不到对应
-# DRI 驱动（本镜像只编 softpipe→swrast，不含 virtio/zink），不会自动回退，
-# 需显式强制软件渲染——否则 WebKit 在 GBM buffer 处段错误崩溃循环。
-# Mesa 26 起独立的 kms_swrast_dri 已移除，统一为 swrast（GBM 路径经
-# /usr/lib/gbm/dri_gbm.so + libgallium），MESA_LOADER_DRIVER_OVERRIDE 只认 swrast。
-# （真机 RK3568 走 Mali panfrost/lima，不需要这两个变量，由 defconfig 区分）
-export LIBGL_ALWAYS_SOFTWARE=1
-export MESA_LOADER_DRIVER_OVERRIDE=swrast
+# 渲染模式自适应（按 DRM 渲染节点的内核驱动判断）：
+#   * virtio_gpu（QEMU 模拟 GPU，无 GPU 加速）或检测不到渲染节点 →
+#     Mesa loader 找不到对应 DRI 驱动且不会自动回退，需强制软件渲染，
+#     否则 WebKit 在 GBM buffer 处段错误崩溃循环。Mesa 26 起独立的
+#     kms_swrast_dri 已移除、统一为 swrast（GBM 经 /usr/lib/gbm/dri_gbm.so
+#     + libgallium），故 MESA_LOADER_DRIVER_OVERRIDE 只认 swrast。
+#     镜像必须编入 softpipe（QEMU defconfig 已含）。
+#   * vc4/v3d（树莓派）、panfrost/lima（RK3568 等 Mali）→ 真机 GPU 加速，
+#     不做任何 loader 干预，走 EGL/GBM 硬件路径。
+# 检测不到渲染节点时同样强制软渲染兜底（镜像里 softpipe 是常备保险）。
+RENDER_DRIVER=""
+for rnode in /sys/class/drm/renderD[0-9]*; do
+    if [ -e "$rnode/device/driver" ]; then
+        RENDER_DRIVER="$(basename "$(readlink -f "$rnode/device/driver")")"
+        break
+    fi
+done
+case "$RENDER_DRIVER" in
+    virtio_gpu | "")
+        export LIBGL_ALWAYS_SOFTWARE=1
+        export MESA_LOADER_DRIVER_OVERRIDE=swrast
+        echo "cog-supervisor: 渲染模式=软渲染(swrast)，DRM 驱动='${RENDER_DRIVER:-无}'" >&2
+        ;;
+    *)
+        echo "cog-supervisor: 渲染模式=硬件加速，DRM 驱动='$RENDER_DRIVER'" >&2
+        ;;
+esac
+
 if [ -f /tmp/xuanji-debug ]; then
     # 两个变量名同时设置：WEBKIT_INSPECTOR_SERVER 是上游通用名，
     # WPE_WEBKIT_REMOTE_INSPECTOR_SERVER 为旧版 WPE 变量名（构建时以

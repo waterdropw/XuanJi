@@ -1,0 +1,109 @@
+# 璇玑OS —— 树莓派 4B（BCM2711, Cortex-A72）目标（M2：真机点亮）
+#
+# 与 QEMU aarch64 virt 目标共用同一软件栈（WPE 2.50.5 + Cog 0.18.5 +
+# wpebackend-fdo 1.16.1 + DRM/KMS 直出 + 只读 rootfs），差异集中在：
+#   * 板级：BCM2711 固件（rpi-firmware）+ bcm2711 内核基底 + DTB + SD 卡布局
+#   * GPU：Mesa v3d 硬件加速（VideoCore VI）为主、softpipe 软渲染兜底
+#   * Cog 启动脚本由 board/xuanji/common/ 复制（渲染模式自适应，见
+#     common/cog-supervisor 头注：真机 vc4/v3d 不强制软渲染）
+#
+# 参考 Buildroot 官方 raspberrypi4_64_defconfig（固件/内核/镜像布局部分）；
+# WPE 栈与系统定制沿袭 xuanji_qemu_aarch64_defconfig（保持两目标同构）。
+# 已按 Buildroot 2026.08.2 的实际 Kconfig 符号核对过。
+
+# CPU：BCM2711 = 4x Cortex-A72 (ARMv8-A aarch64)
+BR2_aarch64=y
+BR2_cortex_a72=y
+
+# 工具链：glibc + C++，与 QEMU 目标一致（内建工具链保持两目标同构）。
+# ⚠️ C++ 必须显式开启：WebKit/Mesa 硬性依赖 libstdc++（BR2_INSTALL_LIBSTDCPP）。
+BR2_TOOLCHAIN_BUILDROOT_GLIBC=y
+BR2_TOOLCHAIN_BUILDROOT_CXX=y
+BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_6_6=y
+
+# 系统基础
+BR2_TARGET_GENERIC_HOSTNAME="xuanji"
+BR2_TARGET_GENERIC_ISSUE="璇玑OS (XuanJi) — Raspberry Pi 4B"
+# GPIO 主串口（config.txt 的 dtoverlay=miniuart-bt 将 PL011 给 console）
+BR2_TARGET_GENERIC_GETTY_PORT="ttyAMA0"
+BR2_ENABLE_LOCALE_PURGE=y
+BR2_SYSTEM_DHCP="eth0"
+# 璇玑包补丁目录（WPE shm-pool 竞态修复等，与 QEMU 目标共享同一套补丁）
+BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_XUANJI_PATH)/patches"
+
+# 内核：主线 6.6 LTS 的 arm64 架构默认配置（含 ARCH_BCM2835=BCM2711 支撑）
+# + 璇玑片段（vc4/v3d 内置）。注意：主线 arm64 没有 bcm2711_defconfig
+# （那是 raspberrypi fork 加的），主线路径 = arm64 defconfig + DTB
+# broadcom/bcm2711-rpi-4-b；版本与 QEMU 目标保持一致（6.6.58 LTS）
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.6.58"
+BR2_LINUX_KERNEL_USE_ARCH_DEFAULT_CONFIG=y
+BR2_LINUX_KERNEL_DTS_SUPPORT=y
+BR2_LINUX_KERNEL_INTREE_DTS_NAME="broadcom/bcm2711-rpi-4-b"
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/rpi4/linux.config.fragment"
+BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
+
+# 树莓派启动固件（boot 分区：start4.elf/fixup4.dat/overlays + config.txt + cmdline.txt）
+BR2_PACKAGE_RPI_FIRMWARE=y
+BR2_PACKAGE_RPI_FIRMWARE_VARIANT_PI4=y
+BR2_PACKAGE_RPI_FIRMWARE_CONFIG_FILE="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/rpi4/config.txt"
+BR2_PACKAGE_RPI_FIRMWARE_CMDLINE_FILE="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/rpi4/cmdline.txt"
+
+# udev：Cog 的 DRM 后端经 libinput 依赖 udev（与 QEMU 目标同理由切 eudev）
+BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_EUDEV=y
+
+# 图形底座：libdrm + Mesa。
+#   * V3D：VideoCore VI GPU 硬件加速（自动 select VC4 与 OPENGL_EGL），
+#     真机主渲染路径（/dev/dri/renderD128 由 v3d 提供）。
+#   * SOFTPIPE：软渲染兜底——supervisor 在 v3d 检测失败（模块未加载等）
+#     时自动回落 swrast，保证"总能出画面"（与 QEMU 目标同一路径）。
+#   * OPENGL_EGL 自动 select GBM，是 Cog DRM 后端与 WPE 的 EGL 依赖来源。
+BR2_PACKAGE_LIBDRM=y
+BR2_PACKAGE_MESA3D=y
+BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_V3D=y
+BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_SOFTPIPE=y
+BR2_PACKAGE_MESA3D_OPENGL_EGL=y
+BR2_PACKAGE_MESA3D_OPENGL_ES=y
+
+# WPE WebKit + Cog（DRM/KMS 直出，与 QEMU 目标完全一致的软件栈）
+BR2_PACKAGE_WPEWEBKIT=y
+BR2_PACKAGE_COG=y
+BR2_PACKAGE_COG_PROGRAMS_HOME_URI="file:///usr/share/xuanji/shell/index.html"
+BR2_PACKAGE_COG_PLATFORM_DRM=y
+# BR2_PACKAGE_COG_PLATFORM_FDO is not set
+
+# 网络与证书（HTTPS 拉取云端页面必需）
+BR2_PACKAGE_CA_CERTIFICATES=y
+BR2_PACKAGE_OPENSSL=y
+BR2_PACKAGE_LIBCURL=y
+BR2_PACKAGE_LIBCURL_CURL=y
+# 诊断工具（调试镜像：串口 gdb 抓 WebKit/Cog 段错误回溯；量产镜像移除）
+BR2_PACKAGE_GDB=y
+BR2_PACKAGE_GDB_DEBUGGER=y
+
+# 字体与 MIME（与 QEMU 目标同：DejaVu + 12KB 中文子集字体 + shared-mime-info）
+BR2_PACKAGE_DEJAVU=y
+BR2_PACKAGE_FONTCONFIG=y
+BR2_PACKAGE_SHARED_MIME_INFO=y
+
+# 根文件系统：只读 ext4（SD 卡第二分区）+ tmpfs 易变目录
+# overlay 只放两目标共用内容（壳页面/字体）；Cog 启动脚本由 common/ 经
+# post-build.sh 复制（渲染模式自适应，见 common/cog-supervisor 头注）
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/common/rootfs-overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/rpi4/post-build.sh"
+BR2_TARGET_ROOTFS_EXT2=y
+BR2_TARGET_ROOTFS_EXT2_4=y
+# 容量：QEMU 目标实测 target ~263MB；rpi4 另有内核模块 + 固件用户态，
+# 512M 留出中文字体与 fleet agent 余量
+BR2_TARGET_ROOTFS_EXT2_SIZE="512M"
+
+# SD 卡镜像合成（post-image.sh → images/sdcard.img：FAT32 boot + ext4 rootfs）
+BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/rpi4/post-image.sh"
+BR2_PACKAGE_HOST_DOSFSTOOLS=y
+BR2_PACKAGE_HOST_GENIMAGE=y
+BR2_PACKAGE_HOST_MTOOLS=y
+BR2_PACKAGE_HOST_KMOD_XZ=y
+
+# 不生成 tar/cpio，缩短构建时间
+# BR2_TARGET_ROOTFS_TAR is not set

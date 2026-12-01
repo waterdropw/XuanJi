@@ -20,3 +20,9 @@ EOF
 
 # Cog 运行需要的运行时目录（tmpfs 上，启动脚本负责创建）
 mkdir -p "$TARGET_DIR/usr/share/xuanji"
+
+# 共享的 Cog 启动脚本（S50cog / cog-supervisor，QEMU 与 rpi4 等目标共用，
+# 渲染模式自适应——见 common/cog-supervisor 头注）
+XUANJI_COMMON_DIR="$(dirname "$0")/../common"
+install -D -m 0755 "$XUANJI_COMMON_DIR/S50cog"          "$TARGET_DIR/etc/init.d/S50cog"
+install -D -m 0755 "$XUANJI_COMMON_DIR/cog-supervisor"  "$TARGET_DIR/usr/lib/xuanji/cog-supervisor"

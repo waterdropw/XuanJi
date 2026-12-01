@@ -1,0 +1,19 @@
+# 璇玑OS 树莓派 4B 内核片段（基底 arch/arm64/configs/bcm2711_defconfig）
+#
+# bcm2711_defconfig 已含 BCM2711 外设基座（SDHCI/USB/GIC400/PL011 等），
+# 此处只固化与璇玑渲染/根文件系统直接相关的项：
+#   * vc4 = KMS 显示（HDMI 输出，/dev/dri/card0）
+#   * v3d = GPU 渲染节点（/dev/dri/renderD128，Mesa v3d 依赖）
+#   * 内置（=y）避免 initramfs 依赖与模块加载顺序问题——与 QEMU 目标
+#     "内核直启"策略一致；驱动模块化在 rpi4 上没有收益（目标固定单板）
+
+# DRM/KMS：显示 + 渲染节点（Cog DRM 平台与 Mesa v3d 的根基）
+CONFIG_DRM=y
+CONFIG_DRM_VC4=y
+CONFIG_DRM_V3D=y
+
+# 根文件系统（SD 卡 ext4 只读根 + tmpfs 易变目录）
+CONFIG_EXT4_FS=y
+CONFIG_TMPFS=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y

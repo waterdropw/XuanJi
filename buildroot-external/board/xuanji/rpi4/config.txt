@@ -1,0 +1,23 @@
+# 璇玑OS —— 树莓派 4B（BCM2711）启动固件配置
+# 经 BR2_PACKAGE_RPI_FIRMWARE_CONFIG_FILE 挂入 boot 分区 rpi-firmware/config.txt
+# 参考：https://www.raspberrypi.com/documentation/computers/config_txt.html
+
+start_file=start4.elf
+fixup_file=fixup4.dat
+
+kernel=Image
+
+# 64 位内核镜像
+arm_64bit=1
+
+# HDMI 全幅输出（禁 overscan 黑边）
+disable_overscan=1
+
+# vc4 + v3d：主线内核 KMS 显示（/dev/dri/card0）与 GPU 渲染节点
+# （/dev/dri/renderD128）——Cog DRM 平台与 Mesa v3d 的根基。
+# overlay 自带 CMA 预留（WebKit GBM/DMA-BUF buffer 的来源）
+dtoverlay=vc4-kms-v3d
+
+# 串口调试：蓝牙挪到 mini-UART，PL011 主串口给 console（ttyAMA0，/dev/serial0）
+enable_uart=1
+dtoverlay=miniuart-bt
