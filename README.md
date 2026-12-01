@@ -64,7 +64,7 @@
 
 ## 🚀 快速开始
 
-> M1 骨架已就绪（BR2_EXTERNAL 外部树 + defconfig + QEMU 启动脚本），尚未完成首次构建验证。
+> 当前状态：**M1 已完成**——Buildroot 2026.08.2 全量构建通过（WPE 2.50.5 / Cog 0.18.5 / Mesa 26.1.8 / wpebackend-fdo 1.16.1），QEMU 冒烟验证点亮（`make smoke`）；树莓派 4B 目标镜像可产出（`make build-rpi4` → `sdcard.img`），真机验收进行中。
 
 ```bash
 # 克隆仓库
@@ -88,13 +88,13 @@ make run        # 等价于 ./scripts/run-qemu.sh
 |---|---|---|
 | 1. 页面开发 | 桌面浏览器 + WebKitGTK | UI 协议、交互、动画 |
 | 2. 全链路联调 | QEMU + virtio-gpu | 镜像合成、启动、端边云协议、OTA |
-| 3. 真机验收 | RK3568 开发板 | VPU 硬解/DMABuf、性能预算、触控、功耗 |
+| 3. 真机验收 | 树莓派 4B（后续扩展 RK3566/RK3588） | v3d 硬件加速、性能预算、触控、功耗 |
 
 端上页面支持远程 DevTools 调试：`WPE_WEBKIT_REMOTE_INSPECTOR_SERVER=0.0.0.0:9222`
 
 ## 📊 量化预期
 
-> ⚠️ 以下均为**推演值**，以 M1 首次构建与 M3 真机实测为准（详见[架构文档量化预期](docs/architecture.md#-量化预期)）。
+> ⚠️ 以下均为**推演值**，M1 构建与 QEMU 冒烟已验证镜像体积/内存量级，其余以 M3 真机实测为准（详见[架构文档量化预期](docs/architecture.md#-量化预期)）。
 
 在 Cortex-A 级 SoC（如 RK3568）上：
 
@@ -112,9 +112,22 @@ make run        # 等价于 ./scripts/run-qemu.sh
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| QEMU virt (aarch64) | 🚧 规划中 | 开发调试主力，virtio-gpu 提供 DRM/KMS |
-| Rockchip RK3568 | 🚧 规划中 | 主力真机目标，Mali GPU + MPP VPU 硬解 |
-| 其他 Cortex-A SoC | 📋 评估中 | 需 DRM/KMS 显示驱动 + VPU 解码支持 |
+| QEMU virt (aarch64) | ✅ 已验证 | 开发调试主力，virtio-gpu + swrast 软渲染，冒烟测试通过 |
+| Raspberry Pi 4B（BCM2711 / v3d） | 🚧 镜像已产出 | `xuanji_rpi4_defconfig` → `sdcard.img`（FAT32 boot + 只读 ext4），v3d 硬加速，待真机烧录验收 |
+
+**最优候选 Top 5**（完整 30 款评估见[硬件选型与适配评估](docs/hardware-compat.md)）：
+
+| 排名 | 板卡 | 阵营 | 定位 | 状态 |
+|---|---|---|---|---|
+| 1 | Raspberry Pi 4B（4G） | 国际 | 成本最低的树莓派，已验证基准机型 | ✅ 镜像产出 |
+| 2 | Orange Pi Zero 3 2G（H618 / lima） | 国产 | 成本地板，软渲染部署 | 📋 评估中 |
+| 3 | Orange Pi 3B（RK3566 / panfrost） | 国产 | ¥300 甜点档，DSI 直驱可行 | 📋 评估中 |
+| 4 | Le Potato（S905X3 / panfrost） | 国际 | 超低成本备用项 | 📋 评估中 |
+| 5 | ODROID-N2+（S922X / panfrost） | 国际 | 被动散热工业场景 | 📋 评估中 |
+
+> 排名原则：树莓派仅保留成本最低的 Pi 4B（Pi 5 受内存涨价溢价暂不入榜）；国产占两席；Orange Pi 5（RK3588S）为性能/性价比最优的顺位递补项。
+
+> 选型硬性前提：主线内核 + Mesa 开源 GPU 驱动（v3d/panfrost/panthor/lima）。跨平台由 `cog-supervisor` 依 `renderD*` 驱动自适应软/硬渲染。屏幕接入：成品 HDMI+USB 触摸屏各板即插即用；嵌入式 DSI 贴合屏仅 Pi 系/RK3566 可行，Orange Pi Zero 3 无 DSI 接口（详见[硬件选型](docs/hardware-compat.md#屏幕接入评估)）。
 
 ## 📚 文档
 
@@ -123,14 +136,15 @@ make run        # 等价于 ./scripts/run-qemu.sh
 - [产品形态与场景](docs/product-scenarios.md) —— 产品形态适配、端边云协同、智能家居多终端落地场景
 - [开发调试指南](docs/development.md) —— QEMU 全链路模拟器调试、三层开发策略
 - [阶段路线图](docs/roadmap.md) —— M1–M4 里程碑、验收标准、待拍板决策
+- [硬件选型与适配评估](docs/hardware-compat.md) —— 全量候选硬件对比（30 款，按售价排序）、厂商结论、移植工作量预估
 
 ## 🗺️ Roadmap
 
 详见[阶段路线图](docs/roadmap.md)（M1 QEMU 点亮 → M2 端边云闭环 → M3 真机移植 → M4 多屏 Demo）。
 
-- [ ] M1：Buildroot defconfig（QEMU）+ WPE/Cog 全屏点亮
+- [x] M1：Buildroot defconfig（QEMU）+ WPE/Cog 全屏点亮（2026.08.2 构建通过，冒烟验证 OK）
 - [ ] M2：端边云最小闭环（壳页面 + WebSocket + 乐观 UI）
-- [ ] M3：RK3568 真机移植（硬解/DMABuf、触控、性能验收）
+- [ ] M3：真机移植（树莓派 4B 镜像已产出，待烧录验收；后续扩展 RK3566/RK3588）
 - [ ] M4：璇玑枢 MVP + 多屏一态 Demo + OTA
 
 ## 🤝 贡献

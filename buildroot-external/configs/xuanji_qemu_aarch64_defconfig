@@ -77,6 +77,12 @@ BR2_PACKAGE_GDB_DEBUGGER=y
 # TODO(M2)：时间同步——TLS 证书校验与 fleet 管理的前提。
 #   最低配 busybox ntpd（S49 脚本拉起），真机形态叠加 RTC 电池。
 #   详见 docs/architecture.md "端侧安全与生命周期基线 → 设备身份与时间"。
+# TODO(M2)：WebGL 能力验收——WPE 2.50.5 经 ANGLE→GLES 默认启用 WebGL
+#   （EGL/GLES 前提已由上方 Mesa 选项满足），但 M1 冒烟未覆盖。
+#   验收方式：冒烟脚本加载 WebGL 探测页，softpipe 期望 WebGL1 软件跑通
+#   （rpi4 目标期望 WebGL2 走 v3d 硬件）。
+#   WebGPU 不引入：WPE 2.50 ENABLE_WEBGPU 默认关闭且 Dawn 依赖 Vulkan，
+#   与极简裁剪纪律冲突（详见 docs/hardware-compat.md "WebGL/WebGPU 能力"）。
 
 # 字体（Web 渲染必需）
 # TODO(M1 打磨)：壳页面含 CJK 字形（"璇玑"等），DejaVu 不含 CJK，会显示豆腐块。

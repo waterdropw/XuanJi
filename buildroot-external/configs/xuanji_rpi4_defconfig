@@ -96,6 +96,12 @@ BR2_PACKAGE_WPA_SUPPLICANT_CLI=y
 BR2_PACKAGE_GDB=y
 BR2_PACKAGE_GDB_DEBUGGER=y
 
+# TODO(M2 真机)：WebGL 能力验收——v3d 提供 GLES 3.1，期望 WebGL2 硬件加速
+#   （WPE 经 ANGLE→GLES 默认启用；EGL/GLES 前提已满足）。冒烟脚本加载
+#   WebGL 探测页 + 截屏判定，真机验收与 v3d 硬解核验同场进行。
+#   WebGPU 不引入（ENABLE_WEBGPU 默认关闭 + Vulkan 依赖，见
+#   docs/hardware-compat.md "WebGL/WebGPU 能力"）。
+
 # 字体与 MIME（与 QEMU 目标同：DejaVu + 12KB 中文子集字体 + shared-mime-info）
 BR2_PACKAGE_DEJAVU=y
 BR2_PACKAGE_FONTCONFIG=y
