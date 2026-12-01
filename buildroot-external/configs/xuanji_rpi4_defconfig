@@ -78,6 +78,20 @@ BR2_PACKAGE_CA_CERTIFICATES=y
 BR2_PACKAGE_OPENSSL=y
 BR2_PACKAGE_LIBCURL=y
 BR2_PACKAGE_LIBCURL_CURL=y
+
+# 无线（板载 WiFi = CYW43455，SDIO）：
+#   内核驱动 BRCMFMAC/BT_BCM 由主线 arm64 defconfig 自带（=m）；
+#   固件由 linux-firmware 提供——BCM43XXX 含 rpi4 的 NVRAM txt
+#   （brcmfmac43455-sdio.raspberrypi,4-model-b.txt），bin/clm_blob 主体
+#   在 cypress/ 目录（CYPRESS_CYW43XXX 被 select），rpi4 post-build.sh
+#   将其符号链接到 brcm/brcmfmac43455-sdio.*（brcmfmac 的搜索路径）。
+#   ⚠️ 蓝牙尚不可用：内核驱动（BT/BT_BCM）已在，但 BCM4345C0.hcd 固件
+#   Buildroot 无对应包（需 raspberrypi/firmware 单独引入），TODO(M2 真机)。
+BR2_PACKAGE_LINUX_FIRMWARE=y
+BR2_PACKAGE_LINUX_FIRMWARE_BRCM_BCM43XXX=y
+BR2_PACKAGE_WPA_SUPPLICANT=y
+BR2_PACKAGE_WPA_SUPPLICANT_CLI=y
+
 # 诊断工具（调试镜像：串口 gdb 抓 WebKit/Cog 段错误回溯；量产镜像移除）
 BR2_PACKAGE_GDB=y
 BR2_PACKAGE_GDB_DEBUGGER=y

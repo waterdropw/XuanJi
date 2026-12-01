@@ -17,3 +17,8 @@ CONFIG_EXT4_FS=y
 CONFIG_TMPFS=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
+
+# 音频：HDMI/耳机口的 bcm2835 音频驱动（arm64 defconfig 默认未开，
+# 只有 I2S SoC 接口）——多媒体（M2+）与系统提示音的底座
+CONFIG_SND_BCM2835=y
+

@@ -26,3 +26,14 @@ mkdir -p "$TARGET_DIR/usr/share/xuanji"
 XUANJI_COMMON_DIR="$(dirname "$0")/../common"
 install -D -m 0755 "$XUANJI_COMMON_DIR/S50cog"          "$TARGET_DIR/etc/init.d/S50cog"
 install -D -m 0755 "$XUANJI_COMMON_DIR/cog-supervisor"  "$TARGET_DIR/usr/lib/xuanji/cog-supervisor"
+
+# 板载 WiFi（CYW43455, SDIO）固件路径修正：brcmfmac 在 brcm/ 下搜索
+# brcmfmac43455-sdio.{bin,clm_blob}，而 linux-firmware 的 43455 主体装在
+# cypress/ 目录（NVRAM txt 已由 BCM43XXX 提供于 brcm/ 下）——补符号链接
+FIRMWARE_DIR="$TARGET_DIR/lib/firmware"
+if [ -f "$FIRMWARE_DIR/cypress/cyfmac43455-sdio.bin" ]; then
+    ln -sf ../cypress/cyfmac43455-sdio.bin       "$FIRMWARE_DIR/brcm/brcmfmac43455-sdio.bin"
+    ln -sf ../cypress/cyfmac43455-sdio.clm_blob  "$FIRMWARE_DIR/brcm/brcmfmac43455-sdio.clm_blob"
+fi
+# TODO(M2 真机)：蓝牙固件 BCM4345C0.hcd（Buildroot 无对应包，需从
+# raspberrypi/firmware 仓库引入，放 brcm/BCM4345C0.hcd）+ bluez5_utils
