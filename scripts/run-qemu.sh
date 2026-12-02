@@ -15,9 +15,12 @@ KERNEL="$IMAGES/Image"
 # Buildroot 对 ext4 仍输出文件名 rootfs.ext2（历史命名），实际内容为 ext4
 ROOTFS="$IMAGES/rootfs.ext2"
 
-for f in "$KERNEL" "$ROOTFS"; do
-    [ -f "$f" ] || { echo "缺少镜像：$f（先运行 make build）" >&2; exit 1; }
-done
+# AB 模式不依赖直启产物（其自身的产物在下方检查）
+if [ "${XUANJI_AB:-0}" != "1" ]; then
+    for f in "$KERNEL" "$ROOTFS"; do
+        [ -f "$f" ] || { echo "缺少镜像：$f（先运行 make build）" >&2; exit 1; }
+    done
+fi
 
 GPU_ARGS=(-device virtio-gpu-pci)
 # 触控输入（M2 交互闭环/e2e 触控注入需要）：virtio-tablet 为绝对指针设备。
@@ -68,15 +71,39 @@ if [ -n "${QEMU_QMP_SOCK:-}" ]; then
     MONITOR_ARGS+=(-qmp "unix:${QEMU_QMP_SOCK},server,nowait")
 fi
 
+# ---------------------------------------------------------------------------
+# A/B 分区布局模式（M3 前置演练，docs/roadmap.md "镜像分区布局已定稿"）：
+#   XUANJI_AB=1 时改用 uboot 启动 + xuanji-ab.img（GPT 多分区盘）+ pflash
+#   env 持久化——RAUC 演练（scripts/rauc-drill.sh）用此模式。
+#   默认关闭：保留 M1 的 -kernel 直启流程（冒烟/e2e 不受影响）。
+AB_ARGS=()
+if [ "${XUANJI_AB:-0}" = "1" ]; then
+    UBOOT_BIN="$IMAGES/u-boot-pflash.img"
+    AB_DISK="$IMAGES/xuanji-ab.img"
+    ENV1="$IMAGES/uboot-env.img"
+    for f in "$UBOOT_BIN" "$AB_DISK" "$ENV1"; do
+        [ -f "$f" ] || { echo "缺少 AB 模式产物：$f（先运行 make build）" >&2; exit 1; }
+    done
+    AB_ARGS=(
+        -drive if=pflash,format=raw,file="$UBOOT_BIN"
+        -drive file="$AB_DISK",format=raw,if=virtio
+        -drive if=pflash,format=raw,file="$ENV1"
+    )
+else
+    AB_ARGS=(
+        -kernel "$KERNEL"
+        -append "root=/dev/vda ro console=ttyAMA0"
+        -drive file="$ROOTFS",format=raw,if=virtio
+    )
+fi
+
 exec qemu-system-aarch64 \
     -machine virt -cpu cortex-a57 -smp 4 -m 1024 \
     "${GPU_ARGS[@]}" \
     "${INPUT_ARGS[@]}" \
     ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} \
     ${MONITOR_ARGS[@]+"${MONITOR_ARGS[@]}"} \
-    -kernel "$KERNEL" \
-    -append "root=/dev/vda ro console=ttyAMA0" \
-    -drive file="$ROOTFS",format=raw,if=virtio \
+    ${AB_ARGS[@]+"${AB_ARGS[@]}"} \
     -netdev user,id=n0,hostfwd=tcp::9222-:9222 \
     -device virtio-net-pci,netdev=n0,romfile=
 # hostfwd: 宿主机浏览器打开 http://localhost:9222 即端上页面的 DevTools。

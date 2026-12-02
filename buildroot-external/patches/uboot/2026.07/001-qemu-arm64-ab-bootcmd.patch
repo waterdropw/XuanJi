@@ -1,0 +1,34 @@
+璇玑OS uboot A/B 启动脚本（QEMU aarch64）：
+
+- BOOTCOMMAND 实现双 slot 启动，env 约定与 RAUC U-Boot 后端
+  （src/bootloaders/uboot.c，1.15.x）严格对齐：
+    BOOT_ORDER     空格分隔的 bootname 列表，首项为 primary
+                   （初始 "A B"；rauc install 后为 "B A"）
+    BOOT_A_LEFT    slot A 启动尝试计数（十六进制，RAUC 以 %x 写入）
+    BOOT_B_LEFT    slot B 启动尝试计数（同上；rauc install/mark-good 后为 3）
+- 每次启动对 primary 的 LEFT 递减并 saveenv；LEFT 归零说明升级未被
+  mark-good 确认，跳过该 slot 回退另一 slot（自动回滚）。用户态
+  `rauc mark-good` 会把当前 slot 的 LEFT 重置回 3。
+- 注意：legacy hush（CONFIG_HUSH_OLD_PARSER）不支持 ${var%% *} 等
+  bash 剥离展开，首项判定只能枚举 B 开头的合法列表（"B"/"B A"，
+  RAUC 仅以 bootname 生成列表，取值封闭）。
+- 目标 slot 内核加载失败时回退到另一 slot（首启防御）。
+- envinit 哨兵：首启时把上述变量写入 flash env 并 saveenv——
+  全零 env（Bad CRC）下 uboot 加载 default env，若不主动固化，
+  后续 fw_setenv 才能基于 default env 写回完整变量。
+- BOOTDELAY=0：串口无延迟直接 autoboot（无人值守形态）。
+- bootname/分区映射：A=PARTUUID 3a7c1e44-…（分区 2）、B=5d9e2f66-…
+  （分区 3），与 genimage.cfg、RAUC system.conf 三处一致。
+
+--- a/configs/qemu_arm64_defconfig
++++ b/configs/qemu_arm64_defconfig
+@@ -70,3 +70,9 @@
+ CONFIG_GENERATE_SMBIOS_TABLE_VERBOSE=y
+ CONFIG_UTHREAD=y
+ CONFIG_UNIT_TEST=y
++CONFIG_BOOTDELAY=0
++CONFIG_CMD_EXT4=y
++# mkeficapsule（host 工具）依赖 gnutls；演练用不到 EFI capsule，禁用以
++# 避免 host 侧 gnutls 依赖
++# CONFIG_TOOLS_MKEFICAPSULE is not set
++CONFIG_BOOTCOMMAND="if test \"${envinit}\" != \"1\"; then setenv envinit 1; setenv BOOT_ORDER \"A B\"; setenv BOOT_A_LEFT 3; setenv BOOT_B_LEFT 3; saveenv; fi; if test \"${BOOT_ORDER}\" = \"B\" -o \"${BOOT_ORDER}\" = \"B A\"; then if test \"${BOOT_B_LEFT}\" != \"0\"; then setexpr bl ${BOOT_B_LEFT} - 1; setenv BOOT_B_LEFT ${bl}; saveenv; if test \"${bl}\" != \"0\"; then if ext4load virtio 0:3 ${kernel_addr_r} boot/Image; then setenv bootargs \"console=ttyAMA0 root=PARTUUID=5d9e2f66-1c4a-4b3d-9e7f-a8b5c6d7e8f9 ro\"; booti ${kernel_addr_r} - ${fdtcontroladdr}; fi; fi; fi; fi; if test \"${BOOT_A_LEFT}\" != \"0\"; then setexpr al ${BOOT_A_LEFT} - 1; setenv BOOT_A_LEFT ${al}; saveenv; fi; if ext4load virtio 0:2 ${kernel_addr_r} boot/Image; then setenv bootargs \"console=ttyAMA0 root=PARTUUID=3a7c1e44-9b2f-4d18-8e5a-c6f1d2b3a4e5 ro\"; booti ${kernel_addr_r} - ${fdtcontroladdr}; fi"

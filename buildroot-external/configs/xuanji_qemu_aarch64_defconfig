@@ -68,6 +68,8 @@ BR2_PACKAGE_COG_PLATFORM_DRM=y
 
 # 网络与证书（HTTPS 拉取云端页面必需）
 BR2_PACKAGE_CA_CERTIFICATES=y
+# busybox 叠加片段：mount 解析 fstab 的 UUID=/LABEL=（data 分区挂载依赖，见 fragment 头注）
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/common/busybox.config.fragment"
 BR2_PACKAGE_OPENSSL=y
 BR2_PACKAGE_LIBCURL=y
 BR2_PACKAGE_LIBCURL_CURL=y
@@ -109,10 +111,35 @@ BR2_TARGET_ROOTFS_EXT2_4=y
 # Buildroot 默认 60M 远远不够；400M 留出中文字体（M1 打磨）与 fleet agent 余量
 BR2_TARGET_ROOTFS_EXT2_SIZE="400M"
 # 注：Buildroot 对 ext4 仍输出文件名 rootfs.ext2（历史命名），实际内容为 ext4。
-# TODO(M3 前)：定稿 A/B 双分区（RAUC slot）+ 可写缓存分区 + GPT 布局，
-#   QEMU 目标先行按目标布局演练（docs/roadmap.md M3）。
-# 不生成 tar/cpio，缩短构建时间
+# post-image.sh 把它扩展到 1.5GiB 并组装成定稿 A/B 分区布局磁盘镜像
+# （xuanji-ab.img，见 docs/roadmap.md "镜像分区布局已定稿"）。
 # BR2_TARGET_ROOTFS_TAR is not set
+
+# ---------------------------------------------------------------------------
+# M3 前置：分区布局 + A/B OTA 演练（docs/roadmap.md M3，已定稿布局）
+#   genimage：宿主侧按 genimage.cfg 组装 GPT 多分区镜像
+#   uboot：QEMU aarch64 启动器 + env 持久化 pflash（slot 切换/回滚）
+#   RAUC：guest 内 OTA 客户端（uboot 后端经 fw_setenv 驱动 uboot env）
+#   uboot-tools：fw_printenv/fw_setenv（RAUC uboot 后端的运行时依赖）
+BR2_PACKAGE_HOST_GENIMAGE=y
+BR2_PACKAGE_HOST_DOSFSTOOLS=y
+BR2_PACKAGE_HOST_MTOOLS=y
+BR2_PACKAGE_HOST_E2FSPROGS=y
+BR2_TARGET_UBOOT=y
+BR2_TARGET_UBOOT_BOARD_DEFCONFIG="qemu_arm64"
+BR2_TARGET_UBOOT_FORMAT_BIN=y
+# mkeficapsule（host 工具）依赖 gnutls：uboot 2026.07 强制启用该工具
+BR2_TARGET_UBOOT_NEEDS_GNUTLS=y
+BR2_PACKAGE_RAUC=y
+BR2_PACKAGE_UBOOT_TOOLS=y
+# host rauc：plain bundle 必须由 rauc bundle 生成（手工 tar 报 "Signature size is 0"）
+BR2_PACKAGE_HOST_RAUC=y
+# rauc bundle 生成需要 host mksquashfs
+BR2_PACKAGE_HOST_SQUASHFS_TOOLS=y
+# 内核 Image 装入 rootfs /boot：slot 自包含（uboot 从 active slot 加载内核，
+# 内核与 rootfs 同 bundle 整体升级——布局定稿的原子性要求）
+BR2_LINUX_KERNEL_INSTALL_TARGET=y
+BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_XUANJI_PATH)/board/xuanji/qemu-aarch64/post-image.sh"
 
 # ---------------------------------------------------------------------------
 # 以下为 M1 阶段二（多媒体）：WPE 音视频 + 最小 GStreamer 插件集。

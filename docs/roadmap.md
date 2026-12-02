@@ -37,7 +37,23 @@
 **目标：同一份 defconfig 逻辑落到真机，验掉所有"模拟器不可信"项。**
 
 - [ ] RK3568 内核/uboot 接入（**关键决策点**：主线内核 + 主线 DRM 驱动 vs Rockchip BSP 内核——硬解 MPP 目前基本绑定 BSP，建议 BSP 起步）
-- [ ] **M3 开工前定稿镜像分区布局**：A/B 双分区（RAUC slot）+ 独立可写缓存分区（离线兜底）+ GPT——M4 的 OTA 依赖此布局，晚定稿会导致 M1–M3 的 defconfig/启动脚本返工；QEMU 目标先行按目标布局演练
+- [x] **镜像分区布局已定稿**（M3 开工前完成，M4 OTA 的地基）：
+
+  ```
+  GPT（含备份 GPT）
+  ├── p1  boot      FAT32   128MiB   固件层：树莓派 BCM2711 firmware + uboot；
+  │                                  RK3568 为 uboot/idbloader（GPT 前保留扇区）+ env
+  ├── p2  rootfs-A  ext4-ro 1.5GiB   slot A（内核/DTB 放 slot 内 /boot，与 rootfs 同 bundle）
+  ├── p3  rootfs-B  ext4-ro 1.5GiB   slot B（与 A 等大）
+  └── p4  data      ext4-rw 余量       持久数据（壳页面状态、WebView 缓存、凭证）
+  ```
+
+  - **内核归属 slot**：内核与 rootfs 作为一个 bundle 整体升级（原子性关键）；boot 分区只放固件层（树莓派 firmware 升级频率极低，uboot 原生支持 ext4 load 从 active slot 取内核）
+  - **RAUC + uboot env**：slot 切换 = 一条 env 变量；`boot_attempt` 计数超限自动回滚；不做独立 recovery 分区（A/B 回滚已覆盖，少维护一套镜像）
+  - **slot 文件系统 ext4-ro 起步**：与分区布局解耦，M4 稳定后可切 squashfs（进而可叠加 dm-verity），不动分区表
+  - **已拍板**：data 分区不加密（凭证存储加密留待后续按需评估）；bundle 密钥管理不作为阶段任务——开发期本地一次性自签证书（RAUC bundle 格式强制签名，属实现细节），量产密钥体系 M4 前再定
+  - **QEMU 先行演练**（M3 开工前，✅ 已完成，`scripts/rauc-drill.sh` 全自动验收 15/15 PASS）：genimage 按此布局产镜像 → RAUC bundle 生成/安装/切换 → 重启进 slot B + mark-good 确认 → 掉电回滚演练 → data 分区挂载与 supervisor 持久化迁移。注意：RAUC uboot 后端 env 约定为 `BOOT_ORDER`（bootname 列表，如 "B A"）+ `BOOT_<bootname>_LEFT`（十六进制尝试计数），uboot BOOTCOMMAND 需按此实现切换/回滚（见 `buildroot-external/patches/uboot/`）
+  - 尺寸依据：rootfs 内容 ~300MB，slot 1.5GiB = 5 倍余量；SD 卡 16GB / eMMC 8GB 均可容纳；slot 尺寸在 genimage 中集中为共享变量
 - [ ] VPU 硬解 + `gstreamer-gl` + DMABuf 零拷贝链路调通（**本项目音视频命门**）
 - [ ] 触控 IC 接入与报点率验证
 - [ ] 硬件看门狗接入（无人值守形态的准入条件，对应架构文档"运行时韧性"）

@@ -1,0 +1,18 @@
+璇玑OS：禁用 RAUC 的 OpenSSL PKCS11 engine 支持。
+
+RAUC 1.15.2 的 pkcs11_engine 默认开启（boolean true），其实现走 OpenSSL
+ENGINE API（ENGINE_load_builtin_engines 等）——OpenSSL 3.x 下 signature.c
+编译报 implicit declaration（ENGINE API 已移出默认可见集）。璇玑按定稿
+决策不做 HSM/PKCS11 密钥管理（plain bundle + 开发期自签），直接关闭。
+
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -36,7 +36,7 @@ option(
+ option(
+   'pkcs11_engine',
+   type : 'boolean',
+-  value : true,
++  value : false,
+   description : 'Enable/Disable OpenSSL PKCS11 engine support')
+ 
+ # other options

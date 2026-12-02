@@ -22,3 +22,21 @@ CONFIG_EXT4_FS=y
 CONFIG_TMPFS=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
+
+# MTD/CFI：uboot env 所在的 QEMU pflash1 在 guest 内暴露为 mtd1，
+# fw_printenv/fw_setenv（RAUC uboot 后端）经此读写
+CONFIG_MTD=y
+CONFIG_MTD_BLOCK=y
+CONFIG_MTD_CFI=y
+CONFIG_MTD_CFI_INTELEXT=y
+CONFIG_MTD_PHYSMAP=y
+
+# 9p/virtio：演练时直挂宿主镜像目录（bundle 1.6G 超过 guest /tmp tmpfs
+# 容量，wget 下载溢出导致 RAUC 安装静默失败，历史坑）；量产形态不使用
+CONFIG_NET_9P=y
+CONFIG_NET_9P_VIRTIO=y
+CONFIG_9P_FS=y
+
+# RAUC verity bundle（rauc 1.15 生成的 plain bundle 为 squashfs+dm-verity 结构）
+CONFIG_DM_VERITY=y
+CONFIG_BLK_DEV_MD=y

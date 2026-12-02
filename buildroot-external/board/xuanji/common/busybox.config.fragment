@@ -1,0 +1,7 @@
+# 璇玑OS busybox 配置片段（叠加在 buildroot 默认 busybox.config 上）
+# qemu-aarch64 与 rpi4 共用（BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES）
+
+# fstab 挂载解析 UUID=/LABEL= 语法（依赖 volume_id）：
+# A/B 布局的 data 分区 fstab 用 UUID= 挂载（busybox mount 默认不认
+# PARTUUID=/UUID=，M3 演练踩坑：/data 一直挂不上）
+CONFIG_FEATURE_MOUNT_LABEL=y

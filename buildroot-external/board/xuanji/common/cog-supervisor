@@ -16,13 +16,22 @@ MAX_FAIL=5
 HEALTH_S=300
 
 export XDG_RUNTIME_DIR=/run
-# 只读 rootfs 兼容：根文件系统 ro，WebKit/Cog 必须的可写目录全部重定向到
-# tmpfs（否则写 /root/.local、/root/.cache 直接崩溃，表现为崩溃循环）
-export HOME=/tmp/home
+# 可写目录重定向（只读 rootfs 兼容）：
+#   * 持久层 /data：data 分区挂载时（定稿 A/B 布局，fstab 负责）Web 进程
+#     的 HOME（WebKit LocalStorage/IndexedDB 等需跨升级保留的状态）落此处；
+#     旧单分区布局无 data 分区时退回 tmpfs（易失）。
+#   * 缓存层 /tmp：WebKit 磁盘缓存等易失内容，A/B 升级无需保留。
+#     WebKit 往只读的 /root 写数据会直接崩溃，故 HOME/XDG 必须重定向。
+if [ -d /data ]; then
+    PERSIST=/data
+else
+    PERSIST=/tmp
+fi
+export HOME="$PERSIST/home"
+export XDG_DATA_HOME="$PERSIST/home/.local/share"
 export XDG_CACHE_HOME=/tmp/cache
 export XDG_CONFIG_HOME=/tmp/config
-export XDG_DATA_HOME=/tmp/data
-mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
+mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME"
 
 # 渲染模式自适应（按 DRM 渲染节点的内核驱动判断）：
 #   * virtio_gpu（QEMU 模拟 GPU，无 GPU 加速）或检测不到渲染节点 →

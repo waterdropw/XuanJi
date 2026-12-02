@@ -1,0 +1,509 @@
+# 璇玑 Session 与 Surface 协议演进设计
+
+> 状态：2026-12-02 设计确认稿。本文描述 v0.1 之后的演进方向，不改变现有《璇玑 UI 协议 v0.1》的消息定义，也不代表功能已经实现。
+>
+> 核心约束：**v0.1 保持极简冻结；端侧只负责显示、输入和电源执行，不保存 Session/UI/业务缓存；Session、路由、状态和动作由边云统一管理。**
+
+相关文档：[UI 协议 v0.1 与业界参考](ui-protocol.md) · [架构与实现方案](architecture.md) · [边云节点规划](edge-cloud-planning.md) · [内存模型与基线优化](memory-optimization.md) · [Mac mini M4 璇玑枢参考部署架构](shu-macmini-reference.md)
+
+## 1. 目标
+
+后续协议需要支持：
+
+1. 设备启动后自动注册并进入就绪状态。
+2. 端侧在不同事件、应用和 Agent Session 之间实时切换。
+3. 根据输入内容、输入来源设备、Session 需要、设备角色和逻辑位置，由边云决定展示目标。
+4. 同一 Session 可呈现在多个设备/Surface，各 Surface 独立显示。
+5. 空闲时灭屏进入低功耗，但保持控制通道和唤醒能力。
+6. 本地输入与边云主动事件均可唤醒设备并投递显示。
+7. 快速切换、迟发消息、弱网重连和动作并发时，不发生串场、重复执行或状态丢失。
+8. v0.1 旧端作为极简兼容特例继续工作。
+
+## 2. 核心设计判断
+
+采用：
+
+> **单条 WebSocket/WSS + 璇玑枢多 Session 编排 + 当前 Surface 全量切换 + `view_rev` 防乱序。**
+
+不采用：
+
+- 每个 Session 建立一条端侧 WebSocket。
+- 端侧保存多个后台 Session 或 UI Snapshot。
+- 端侧本地先切、边云随后校正。
+- 切换时重新启动 Cog 或重新加载整个 SPA。
+- 云端直接跨层操纵各个屏幕。
+- 为普通显示切换改用视频像素流。
+
+“多路复用”主要发生在璇玑枢：多个 Session、后端处理和设备路由共享端侧控制通道。端侧默认只接收当前 Surface 所需的更新，不接收全部后台 Session 流量。
+
+## 3. 对象与标识
+
+| 名称 | 含义 |
+|---|---|
+| `connection_id` | 物理连接的一次实例，重连后改变 |
+| `device_id` | 设备稳定逻辑身份，由产线/fleet 体系签发；不等于 MAC、硬件序列号或连接 ID |
+| `boot_id` | 设备一次启动的标识，用于区分重启前后的连接和状态 |
+| `Surface` | 协议与应用层的逻辑界面容器，可独立绑定 Session、拥有独立显示版本 |
+| `surface_id` | Surface 的标识，例如 `main`、`status`、`media`、`secondary` |
+| `session_id` | 用户任务、应用上下文或可持续事件上下文，与设备和连接解耦 |
+| `run_id` | Session 内一次 Agent 执行；一个 Session 可包含多个 Run |
+| `app_id` | 提供组件、动作和业务能力的应用/服务；同一 App 可有多个 Session |
+| `event_id` | 事件去重、追踪和投递关联标识 |
+| `action_id` | 一次动作执行的标识 |
+| `idempotency_key` | 动作重试时防止重复执行的幂等键 |
+| `input_seq` | 端侧输入在同一 `boot_id` 内的单调序号，用于防止旧输入路由覆盖新输入 |
+| `view_rev` | 璇玑枢为每个 Surface 在当前控制流内分配的单调显示版本，统一排序切换、增量和灭屏；重连后通过完整 Snapshot 建立新版本起点 |
+
+Surface 不对应 DRM/GBM Surface、独立 Cog 进程或桌面 Window，也不隐含标题栏、层叠、缩放和窗口管理器。默认仍由同一个 WPE 壳管理当前 Surface。
+
+普通事件不自动创建 Session。只有需要持续跟踪、确认或处理过程的事件，才提升为事件 Session。
+
+## 4. 设备身份、角色与逻辑位置
+
+### 4.1 设备档案与运行上下文
+
+璇玑枢维护：
+
+```text
+DeviceRecord（较稳定，由 fleet/产线管理）
+  device_id
+  role
+  location_ref
+  capabilities
+  surfaces[]
+  credentials / trust_level
+
+DeviceContext（随运行变化）
+  connection_id / boot_id
+  online / last_seen
+  location_rev
+  capabilities_rev
+  current_surfaces
+```
+
+`device_id` 是逻辑身份，设备凭证用于证明它有权声明该身份。仅提供 ID 不等于完成认证。
+
+### 4.2 逻辑位置
+
+基础协议优先表达：
+
+```text
+site / building / floor / room / zone
+location_ref / location_rev
+source = provisioning / fleet / user
+updated_at
+```
+
+设备角色示例：
+
+```text
+control   操作与确认
+status    状态展示
+media     媒体显示
+kiosk     自助终端
+```
+
+边界：
+
+- 设备位置不等于人员当前位置。
+- 发起输入的设备不一定是最终展示或执行动作的设备。
+- GPS 和实时人员定位不进入基础协议。
+- 高风险动作必须使用 fleet/产线授信的设备配置，不能只相信端侧自报位置。
+
+位置或角色变化通过版本化 `device.context.update` 更新。新输入使用新上下文，已存在 Session 和动作默认继续，不自动全局迁移或关闭。
+
+## 5. 端边云职责
+
+```text
+璇玑宸
+  复杂推理、任务规划、模型路由、UI/工具版本发布
+  根据任务和 Agent 需要提出会话与展示需求
+        │
+        ▼
+璇玑枢
+  设备注册、热 Session、输入路由、状态真源
+  Surface 调度、权限策略、Action Broker、动作审计
+  UI Snapshot 构建、离线投递、多屏广播、功耗调度
+        │ 当前 Surface 的 Snapshot/Patch/Power 指令
+        ▼
+璇玑OS
+  自动注册、输入采集、当前 UI 渲染
+  亮灭屏执行、唤醒源保持、版本检查与回执
+```
+
+云端提出展示需求，璇玑枢结合实时设备状态作最终设备/Surface 调度。端侧不决定应用、Session、展示目标或动作资源。
+
+璇玑枢内部采用**确定性 Shu Core + 可替换 Agent Runtime**：Shu Core 负责设备、状态、权限、Action、Surface 和投递；Agent Runtime 只输出受约束的 Session/UI/Action 请求，不直接操作硬件或绕过状态真源。模块化单体、模型适配和 Mac mini M4 部署方式见[璇玑枢参考部署架构](shu-macmini-reference.md)。
+
+## 6. 端侧无业务缓存模型
+
+端侧只保留：
+
+```text
+device_id / boot_id / connection_id
+surface_id
+当前显示的 session_id
+当前 view_rev
+最新 input_seq
+当前 UI 树及瞬时渲染资源
+```
+
+端侧不保存：
+
+- Session 列表、后台 Session 状态和历史 Snapshot。
+- UI/业务缓存和离线业务页面。
+- Agent 路由策略和跨设备目标选择。
+- 后台 Action/Run 状态。
+- 用于离线恢复的 Session 版本集合。
+
+本地壳和白名单组件是预装程序，不属于业务缓存。切换瞬间用于构建新画面的临时 DOM/帧缓冲也不属于 Session 缓存，完成后立即释放。
+
+璇玑枢不可达时，端侧只显示预装的系统级连接/唤醒/错误页面，不承诺显示缓存业务页面或恢复旧 Session。
+
+## 7. 建连协商与 v0.1 兼容
+
+后续版本在建连时协商：
+
+```text
+protocol_ver
+session_mux
+surface
+device_context
+power_management
+ui_catalog_ver
+```
+
+旧端没有宣告新能力，就继续按冻结的 v0.1 工作。v0.1 现有的本地壳页面和降级行为保持不变；“无业务缓存”仅约束后续 Session/Surface 模型，不等于删除端侧预装系统壳。
+
+v0.1 可视为兼容特例：
+
+```text
+device_id  = legacy-device
+session_id = default
+surface_id = main
+run_id     = 无
+```
+
+pong 单播、e2e 硬失败和异常测试属于 v0.1 实现 bugfix，与新增协议能力分开处理，不改变 v0.1 极简消息模型。
+
+## 8. 消息归属与状态模型
+
+### 8.1 消息作用域
+
+后续消息遵循：
+
+```text
+type / ver
+session_id       Session 级消息使用
+surface_id       Surface 显示消息使用
+run_id           Agent Run 消息按需使用
+event_id         事件去重和追踪
+seq              需要时由璇玑枢统一排序
+payload
+```
+
+普通上行消息默认继承连接对应的 `device_id`。跨设备展示、Session 迁移或动作路由时，才显式表达目标设备/Surface。
+
+输入和动作可携带 `context_rev`，供璇玑枢判断它基于哪一版设备上下文产生。
+
+### 8.2 Session 状态不等于共享设备状态
+
+```text
+Session 私有状态
+  当前任务、草稿、步骤、Agent 上下文、订阅关系
+
+共享领域状态
+  灯光、房间、设备、媒体播放状态、告警
+```
+
+Session 保存任务状态和共享状态订阅，不拥有共享领域状态。两个 Session 操作同一盏灯时，Action 更新璇玑枢的统一领域状态，再向相关 Session/Surface 广播。
+
+状态版本按状态作用域独立，避免一个全局 `state_rev` 让无关 Session 相互触发全量重同步。端侧无缓存模式下，这些内部状态版本主要由璇玑枢维护；端侧只关心当前 Surface 的 `view_rev`。
+
+## 9. 实时切换协议
+
+### 9.1 原子全量切换
+
+由于端侧没有 Session/UI 缓存，切换不能依赖端侧再查询 Session、UI 和状态。璇玑枢必须一次提供可立即渲染的完整 Snapshot：
+
+```text
+surface.switch
+  surface_id
+  session_id
+  view_rev
+  input_seq          输入触发时使用
+  event_id           事件/主动投递时使用
+  display: on        需要亮屏时使用
+  priority           可选
+  expires_at         可选
+  ui                 完整 UI Snapshot
+```
+
+端侧：
+
+1. 检查 `input_seq/view_rev`。
+2. 在不可见状态构建完整新 UI。
+3. 原子替换当前 UI，必要时开启显示输出。
+4. 释放旧 DOM、图片、视频和纹理。
+5. 返回实际上屏回执。
+
+首屏只引用本地壳已有的白名单组件，不依赖二次请求远程 JavaScript 才能渲染。
+
+### 9.2 当前 Surface 增量
+
+```text
+surface.patch
+  surface_id
+  session_id
+  base_view_rev
+  view_rev
+  ops
+
+surface.ack
+  surface_id
+  view_rev
+  applied_at
+```
+
+`base_view_rev` 不匹配时，端侧发送 `surface.resync`，璇玑枢直接返回当前完整 Snapshot。无需重连整个设备，也不需要端侧恢复后台 Session。
+
+### 9.3 防止快速 A/B 输入串场
+
+输入触发的自动切换同时检查：
+
+- `input_seq`：旧输入产生的路由不能覆盖更新输入。
+- `view_rev`：旧 Snapshot/Patch/Blank 不能覆盖较新画面。
+
+边云主动投递不依赖本地 `input_seq`，使用 `event_id + view_rev + priority/expires_at`。
+
+Action 和 Agent Run 在璇玑枢继续保存。后台结果是否显示由边云决定，端侧不接收全部后台结果，也不因画面切换丢失动作执行语义。
+
+## 10. 输入路由与多设备编排
+
+### 10.1 三类目标分离
+
+```text
+Origin
+  输入来源：origin_device_id / origin_surface_id
+
+Presentation Target
+  结果在哪个设备和 Surface 展示
+
+Resource Target
+  动作最终操作哪个灯光、房间、媒体播放器或其他资源
+```
+
+例如，客厅语音入口要求播放电影：输入来自语音设备，结果显示在客厅电视 `media` Surface，动作目标是客厅媒体播放器。
+
+### 10.2 路由流程
+
+璇玑枢：
+
+1. 根据连接和 `origin_device_id` 获取授信设备档案。
+2. 将“这里”“这个房间”等语义解析为逻辑位置。
+3. 判断复用、恢复还是新建 Session。
+4. 根据角色、能力和 Session 需要选择展示目标。
+5. 单独计算动作资源和权限。
+6. 决定更新原端、唤醒其他设备、多设备协同或只执行动作。
+
+用户明确指定目标时优先于默认路由，但仍需权限检查。
+
+### 10.3 多屏关系
+
+同一 Session 可附着到多个 Surface，各 Surface 独立拥有：
+
+```text
+session_id 绑定
+view_rev
+显示策略和组件能力
+```
+
+一个 Surface 切换 Session 不改变其他 Surface 前台。共享状态按订阅广播，UI 按 Surface 独立差分。Session 迁移是目标 Surface attach、源 Surface 可选 detach，不是关闭并重建 Session。
+
+## 11. Session、Run 与 Action 生命周期
+
+Session 生命周期由璇玑枢管理：
+
+| 状态 | 含义 |
+|---|---|
+| `active` | 至少一个 Surface 正在展示该 Session |
+| `background` | 无前台 Surface，但继续等待任务、状态或动作结果 |
+| `suspended` | 保留可恢复 Snapshot，暂停非必要处理 |
+| `closed` | 生命周期结束，释放资源 |
+
+采用混合生命周期：
+
+- 应用/任务 Session 失去前台后可进入 `background`，再按策略转为 `suspended`。
+- 临时事件在展示、确认或超时后自动 `closed`；需要持续处理时才成为事件 Session。
+- Agent Run 创建时明确 `background_policy=continue/pause/cancel`，不受 Surface 切换隐式控制。
+- 正在执行的 Action 不受 Session 挂起影响，结果必须保留并可审计。
+
+Action 至少关联：
+
+```text
+action_id / idempotency_key
+session_id（可选）
+origin_device_id
+resource_target
+context_rev
+run_id（Agent 动作可填）
+```
+
+动作结果更新领域状态并写回关联 Session。即使原设备离线或灭屏，也可由其他授权 Surface 查询。重试必须通过幂等键防止重复执行。
+
+## 12. 自动注册、低功耗与主动唤醒
+
+### 12.1 自动注册与就绪
+
+```text
+设备启动
+  → 加载本地壳、网络、输入和唤醒能力
+  → device.hello 自动注册
+  → 璇玑枢认证并确认设备上下文
+  → device.ready
+  → 等待边云调度
+```
+
+注册信息包括：
+
+```text
+device_id / boot_id
+protocol_ver / ui_catalog_ver
+device_role / location_ref / location_rev
+surfaces[] / input_sources[] / wake_sources[]
+power_capabilities[]
+```
+
+重复连接时，璇玑枢通过 `device_id/boot_id/connection_id` 清理旧连接并重新确认状态。
+
+### 12.2 在线、就绪和亮屏分离
+
+默认低功耗状态为：
+
+```text
+online + ready + display_off + push_reachable
+```
+
+灭屏时：
+
+- 关闭背光或 DSI/HDMI 输出。
+- 释放当前 UI 资源，不保留 Session 缓存。
+- 保持控制通道和心跳，不能误判离线。
+- 保持约定唤醒源，网络唤醒默认可用。
+
+更深层 SoC/网络休眠属于后续独立能力，必须另行验证唤醒通道、重连和投递延迟。
+
+### 12.3 边云控制灭屏
+
+```text
+surface.blank
+  surface_id
+  view_rev
+  reason
+  wake_mask
+```
+
+端侧灭屏、释放 UI 并返回 `surface.power_ack`。端侧不自行恢复上次业务页面。
+
+### 12.4 两条唤醒路径
+
+| 路径 | 触发来源 | 后续决策 |
+|---|---|---|
+| 本地输入唤醒 | 触控、按键、语音、接近传感器、GPIO 等 | 上报输入，由边云决定原端、其他端、多端或无显示动作 |
+| 边云主动唤醒 | Session 更新、告警、任务结果、媒体投递、远程控制 | 直接下发完整 UI 和 `display:on`，端侧构建后亮屏并回执 |
+
+本地唤醒后，端侧最多显示预装的中性系统页，不能自行选择应用、Session、历史页面或路由目标。
+
+边云主动投递可携带 `priority/expires_at`。设备暂不可达时，由璇玑枢决定等待、用最新 Snapshot 替代旧增量、过期放弃或转投其他设备。
+
+## 13. 离线、异常与恢复
+
+| 情况 | 行为 |
+|---|---|
+| 云端不可达、璇玑枢可用 | 本地会话、设备控制和边缘 Agent 继续；云端 Session 标记降级 |
+| 璇玑枢不可达 | 端侧只显示预装系统状态页；不恢复业务缓存 |
+| 目标 Session 不存在 | 返回明确错误，不猜测性切换到相似 Session |
+| 目标 Surface 不存在 | 璇玑枢选择回退 Surface 并记录原因 |
+| `input_seq` 落后 | 不执行旧输入对应的自动切换 |
+| `view_rev/base_view_rev` 失配 | 拒绝旧画面或请求当前 Surface 全量重同步 |
+| Session 权限变化 | 璇玑枢更新可展示内容并撤销不允许的动作入口 |
+| Action 状态未知 | 查询动作状态，不盲目重试执行 |
+
+重连后，璇玑枢直接下发当前 Surface 的完整 Snapshot，端侧不依赖业务缓存恢复。
+
+后台消息治理由璇玑枢完成：前台显示优先，后台状态可合并降频，但 `ack/action.result` 不得因限流丢失。高优先级事件是否主动唤醒由边云策略决定。
+
+## 14. 安全与权限边界
+
+1. 端侧不执行模型生成的任意 HTML/JavaScript，只渲染白名单组件。
+2. Agent 不直接访问硬件，所有动作经过璇玑枢 Action Broker。
+3. 设备 ID、位置和角色必须由可信注册与凭证体系支撑。
+4. 高风险动作根据授信设备档案、资源范围和用户确认执行。
+5. 确认必须绑定原始 Action、权限范围、当前显示版本和幂等 ID。
+6. 端侧缓存缺失不影响审计：Session、Action 和投递结果由璇玑枢持久记录。
+7. 主动唤醒和跨设备展示必须有明确权限、优先级、过期和审计策略。
+
+## 15. 验收要求
+
+| 场景 | 验收重点 |
+|---|---|
+| 启动自动注册 | 无人工配置进入 `ready`，设备、角色、位置和 Surface 正确 |
+| 重复连接/设备重启 | 正确清理旧连接，不生成重复设备 |
+| 空闲灭屏 | UI 资源释放，控制通道和心跳保持 |
+| 本地输入唤醒 | 正确识别来源设备，由边云决定展示目标 |
+| 边云主动唤醒 | 无本地输入也可投递完整 UI、亮屏并收到回执 |
+| 快速 A/B 输入 | 旧 `input_seq/view_rev` 不覆盖新画面 |
+| 主动投递过期 | 超过 `expires_at` 后不再唤醒显示 |
+| 灭屏期间 Action 完成 | 结果在边云保存，按策略决定是否唤醒 |
+| 多设备协同 | 来源、展示目标和动作资源可分别位于不同设备 |
+| 多屏独立显示 | 各 Surface 的 Session 和 `view_rev` 独立 |
+| 弱网与重连 | 重连后直接获取当前完整 Snapshot |
+| 内存回收 | 切换和灭屏后旧 UI 资源释放 |
+
+必须分别测量并记录 P95/P99：
+
+```text
+设备启动 → device.ready
+本地输入 → 目标 UI 首帧上屏
+边云主动投递 → 目标设备亮屏并首帧上屏
+surface.blank → 实际灭屏
+灭屏 → 主动投递 → 完成唤醒
+```
+
+当前设计只要求协议具备完整测量点，不设未经验证的固定延迟承诺。
+
+## 16. 分阶段演进
+
+### v0.1：保持冻结
+
+- 保留当前极简协议，不增加 Session、Surface、设备位置或功耗字段。
+- pong 单播和测试补强作为实现 bugfix 单独处理。
+- 后续通过 `default Session + main Surface` 兼容旧端。
+
+### 下一阶段：设备与 Surface 基线
+
+- 版本和能力协商。
+- 自动注册和 `device.ready`。
+- 单连接、当前 Surface、完整 Snapshot。
+- `view_rev/input_seq` 防乱序。
+- `surface.switch/patch/blank/ack`。
+- 灭屏低功耗与边云主动唤醒。
+
+### 再下一阶段：Session 与多设备编排
+
+- 璇玑枢热 Session 和生命周期。
+- 输入来源、展示目标、动作资源分离。
+- 多 Surface、多屏任务视图。
+- Agent Run、Action、权限和审计。
+- Session 预构建和切换延迟优化。
+
+### 后续生态适配
+
+- A2UI 风格声明式 UI。
+- AG-UI 风格 Agent Run 事件。
+- MCP 工具与 MCP Apps 适配。
+- 更深层硬件休眠和其他唤醒通道。
+
+## 17. 最终边界
+
+> **端侧是在线、可唤醒、无业务缓存的显示与输入终端；璇玑枢统一管理 Session、状态、动作、设备和 Surface。任何时刻是否亮屏、点亮哪块屏、进入哪个 Session，都由边云根据任务需要和输入来源决定。**
