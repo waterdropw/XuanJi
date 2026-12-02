@@ -98,7 +98,10 @@ class Serial:
         self.expect(r"DRILL# ", timeout=30)
         # 拓宽终端宽度：防止长命令回显在 80 列折行，导致 marker 被折到行首误匹配
         self.send("stty columns 500")
-        time.sleep(1)
+        # 演练不需要浏览器：停掉 Cog（串口日志双保险——marker 提取本身已
+        # 对噪声免疫，见 qemu-aarch64/post-build.sh 注释）
+        self.send("/etc/init.d/S50cog stop > /dev/null 2>&1")
+        time.sleep(2)
 
     def run(self, cmdline, sec=30):
         """执行命令，单次 expect 抓取 marker 间的完整输出（免疫日志噪声与回显）。

@@ -165,10 +165,14 @@ def handle_message(handler, conn, addr, raw):
             broadcast({"type": "push",
                        "patch": {"qizheng": {key: bool(value)}},
                        "state": snapshot(), "ts": time.time()})
-            log(f"op 落库：{NAMES.get(key, key)} → {value}"
-                f"（下行回执 {now_ms - (msg.get('t') or now_ms)}ms 网络往返）")
+        # 端侧 t 与服务器分属不同时钟域（guest/宿主未同步，偏差实测可达数百
+        # ms），跨钟差值无 RTT 意义——RTT 一律由发起方同钟测量（ui-protocol
+        # 传输章「RTT 测量时钟域规范」）；cmd-ack 的 t 为本端时钟回显，同钟可用
+        log(f"op 落库：{NAMES.get(key, key)} → {value}")
     elif t == "ping":
-        broadcast({"type": "pong", "id": msg.get("id"), "t": msg.get("t")})
+        # 单播：只回给发起方。广播会让多端场景下其它设备的 pong 污染本端 RTT 测量
+        send_frame(conn, 0x1, json.dumps(
+            {"type": "pong", "id": msg.get("id"), "t": msg.get("t")}).encode())
     elif t == "cmd-ack":
         now_ms = int(time.time() * 1000)
         rtt = now_ms - (msg.get("t") or now_ms)
@@ -183,7 +187,10 @@ def serve_ws(handler, addr):
     with CLIENTS_LOCK:
         CLIENTS.add(conn)
     log(f"WebSocket 建连 {addr[0]}（在线 {len(CLIENTS)}）")
-    broadcast({"type": "welcome", "ver": 1, "state": snapshot(), "ts": time.time()})
+    # welcome 只推给新连接者（协议：“建连即推”）；已有连接状态未变，无需重同步
+    send_frame(conn, 0x1, json.dumps(
+        {"type": "welcome", "ver": 1, "state": snapshot(), "ts": time.time()},
+        ensure_ascii=False).encode())
     try:
         while True:
             opcode, payload = read_frame(handler.rfile)

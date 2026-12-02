@@ -43,15 +43,15 @@ echo "=== [1/3] 云端下发通路：壳页面 → ws://10.0.2.2:8080/ws 建连 
 
 # 4) 触控注入（QMP input-send-event 绝对坐标）：点七政星位带，期望 op 落库
 #    逐点扫描星位带（星位行位置随布局浮动，扫描命中至少一个即可）
-echo ">>> QMP 注入触控点击（扫描七政星位带）..."
-python3 - "$QMP" <<'EOF'
+inject_scan() {
+    python3 - "$QMP" "$1" <<'EOF'
 import json, socket, sys, time
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
-f = s.makefile("rw")
+fo = s.makefile("rw")
 def send(obj):
-    f.write(json.dumps(obj) + "\n"); f.flush()
+    fo.write(json.dumps(obj) + "\n"); fo.flush()
     while True:
-        line = f.readline()
+        line = fo.readline()
         if not line: raise SystemExit("QMP 断开")
         r = json.loads(line)
         if "return" in r or "error" in r: return r
@@ -60,10 +60,10 @@ MAX = 0x7FFF
 # 坐标映射：QMP 归一化 0..0x7FFF → guest 屏幕 1024x768（与 viewport 一致）。
 # 坐标链各环节：usb-tablet/evdev/libinput 均按设备范围透明映射，Cog 以
 # cursor.screen_width/height 换算成页面像素，故此处只需对准屏幕分辨率。
-hits = 0
+dy = int(sys.argv[2])  # 第二遍扫描的纵向偏移（星位带位置浮动兜底）
 for y in (420, 470, 520, 570):
     for x in range(280, 780, 50):
-        ax, ay = x * MAX // 1024, y * MAX // 768
+        ax, ay = x * MAX // 1024, (y + dy) * MAX // 768
         ev = [{"type": "abs", "data": {"axis": "x", "value": ax}},
               {"type": "abs", "data": {"axis": "y", "value": ay}},
               {"type": "btn", "data": {"down": True, "button": "left"}},
@@ -72,12 +72,25 @@ for y in (420, 470, 520, 570):
         time.sleep(0.15)
 print("注入完成")
 EOF
+}
+
+op_hits() { grep -ac "op 落库" "$MOCK_LOG"; }
+
+echo ">>> QMP 注入触控点击（扫描七政星位带）..."
+inject_scan 0
 sleep 3
-if grep -aq "op 落库" "$MOCK_LOG"; then
-    echo "=== [2/3] 触控交互 → 状态回传：tap → op → 落库/ack/push 闭环 OK ==="
-else
-    echo "!! 触控注入未命中星位（不影响 [1/3][3/3] 验收；guest 内可经 inspector 手工点验）"
+if [ "$(op_hits)" -eq 0 ]; then
+    echo ">>> 第一遍扫描未命中，偏移重扫（星位带位置浮动）..."
+    inject_scan 25
+    sleep 3
 fi
+if [ "$(op_hits)" -eq 0 ]; then
+    echo "!! FAIL：触控注入两遍扫描均未命中星位（tap → op 闭环不通）。"
+    echo "   mock 日志："; cat "$MOCK_LOG"
+    echo "   QEMU 日志尾部："; tail -20 "$QEMU_LOG"
+    exit 1
+fi
+echo "=== [2/3] 触控交互 → 状态回传：tap → op → 落库/ack/push 闭环 OK（op x$(op_hits)）==="
 
 # 5) 云端下发指令闭环：mock cmd_loop 每 20s 自动下发 theme，等待端侧回执
 echo ">>> 等待 mock cmd 下发与端侧回执（≤ 60s）..."
@@ -94,3 +107,12 @@ echo "=== [3/3] 云端下发 → 端侧回执（指令下发 <200ms 验收线）
 echo
 echo "======== M2 e2e 实测记录（mock 视角）========"
 grep -aE "设备接入|op 落库|cmd#|端侧回执" "$MOCK_LOG"
+
+# 6) 硬失败兜底：guest 内 JS 错误（壳页面 onerror 经 dbg 信标回传）不得静默放行
+if grep -aq "js-error" "$MOCK_LOG"; then
+    echo "!! FAIL：壳页面运行期出现 JS 错误："
+    grep -a "js-error" "$MOCK_LOG"
+    exit 1
+fi
+echo
+echo "======== M2 e2e 验收：PASS（3/3 闭环 + 无 JS 错误）========"

@@ -39,11 +39,9 @@ sed -i 's|^ttyAMA0::respawn:/sbin/getty.*|ttyAMA0::respawn:-/bin/sh|' \
 # Cog 运行需要的运行时目录（tmpfs 上，启动脚本负责创建）
 mkdir -p "$TARGET_DIR/usr/share/xuanji"
 
-# 共享的 Cog 启动脚本：rpi4 真机目标安装自启；QEMU 演练镜像【不装】——
-# M3 A/B OTA 演练不需要浏览器，且 Cog/WPE 会持续往串口刷 DEBUG 日志
-# （libsoup/Cog-DRM），直接干扰演练脚本的串口命令解析（历史坑：
-# scripts/rauc-drill.sh 阶段 1 反复失败）。恢复 M2 QEMU 冒烟
-# （scripts/smoke.sh）时重新启用下面两行。
-# install -D -m 0755 "$XUANJI_COMMON_DIR/S50cog"          "$TARGET_DIR/etc/init.d/S50cog"
-# install -D -m 0755 "$XUANJI_COMMON_DIR/cog-supervisor"  "$TARGET_DIR/usr/lib/xuanji/cog-supervisor"
-rm -f "$TARGET_DIR/etc/init.d/S50cog"   # 清理旧构建残留（post-build 不删已存在文件）
+# 共享的 Cog 启动脚本：QEMU 与 rpi4 真机目标都安装（e2e-m2.sh / smoke.sh
+# 都需要壳页面）。RAUC 演练（scripts/rauc-drill.sh）的串口解析用 marker
+# 提取（==DnS==…==DnE==），对 Cog 日志噪声免疫；另在演练 login 后主动
+# S50cog stop 双保险——两个场景不再互斥（历史坑：曾为此整个移除 Cog）。
+install -D -m 0755 "$XUANJI_COMMON_DIR/S50cog"          "$TARGET_DIR/etc/init.d/S50cog"
+install -D -m 0755 "$XUANJI_COMMON_DIR/cog-supervisor"  "$TARGET_DIR/usr/lib/xuanji/cog-supervisor"

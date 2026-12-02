@@ -208,7 +208,7 @@ LangGraph 适合显式表达 Router、领域 Agent、工具和汇总节点，并
 |---|---|---|
 | 运行方式 | macOS 原生进程 + launchd | 避免常驻重型容器/VM 控制面 |
 | Shu Core | Python + FastAPI + Pydantic | 接近现有 mock，适合严格 Schema 和 WebSocket |
-| 并发 | asyncio + 进程内事件总线 | 单边缘节点无需独立消息中间件 |
+| 并发 | asyncio + 进程内事件总线 | 单边缘单节点无需独立消息中间件；产品化多节点按 edge-cloud-planning 切 NATS |
 | 数据库 | SQLite WAL | 单机、零独立服务、便于备份 |
 | Agent Runtime | 独立 Python 进程；先状态机，后 LangGraph | 易隔离、替换和约束资源 |
 | ModelAdapter | 直接 Provider/OpenAI-compatible 适配 | 第一版不增加模型网关服务 |
@@ -230,6 +230,8 @@ xuanji-agent
 ```
 
 只有确实需要 Home Assistant、OpenClaw 或 Linux/QEMU 环境时，才额外启动容器/虚拟机。
+
+进程内事件总线与 edge-cloud-planning 的 NATS 主选并不冲突：Mac mini 参考部署是**单边缘单节点**形态，进程内总线省掉一个常驻服务；出现多个边缘节点、或需要 Leaf Node 断连缓存/跨域互联时，按 edge-cloud-planning「状态总线 / 消息层」一节的触发条件切换 NATS——两者共享同一套 subject 命名约定，切换发生在璇玑枢内部，端侧协议不受影响。
 
 ## 8. 数据与存储
 

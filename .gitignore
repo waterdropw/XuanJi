@@ -2,6 +2,11 @@
 buildroot/
 output/
 dl/
+.claude/
+
+# Python 缓存（各级目录的 __pycache__ 与 *.pyc）
+__pycache__/
+*.pyc
 
 # P0 冒烟验证产物（make smoke 输出，每次覆盖）
 smoke-screen.png

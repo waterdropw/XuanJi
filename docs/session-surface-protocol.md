@@ -58,6 +58,12 @@ Surface 不对应 DRM/GBM Surface、独立 Cog 进程或桌面 Window，也不�
 
 普通事件不自动创建 Session。只有需要持续跟踪、确认或处理过程的事件，才提升为事件 Session。
 
+### 3.1 序号与版本分配规则
+
+- **`input_seq` 基线**：新连接（含重连）时端侧在注册消息中上报 `last_input_seq`，璇玑枢据此重置该 `boot_id` 的基线；旧连接（旧 `connection_id`）的迟到输入直接丢弃，不参与路由——否则枢无法区分“重连后重新计数”与“旧连接迟到输入”，所有新输入都会被误判为落后。
+- **`view_rev` 分配**：每 Surface 独立单调递增；`surface.blank` 消耗一个版本，唤醒后的 `surface.switch` 必须大于最近一次 blank 的 `view_rev`；`surface.resync` 返回的完整 Snapshot 同样携带新 `view_rev`（消耗一个版本）。
+- **璇玑枢重启防回退**：`view_rev` 起点取“持久化的最近值”或携带 boot epoch 前缀，保证枢重启后新分配的版本不小于重启前已下发的版本。
+
 ## 4. 设备身份、角色与逻辑位置
 
 ### 4.1 设备档案与运行上下文
@@ -160,6 +166,8 @@ surface_id
 
 璇玑枢不可达时，端侧只显示预装的系统级连接/唤醒/错误页面，不承诺显示缓存业务页面或恢复旧 Session。
 
+v0.1 壳页面的 `state` 投影（最后收到的 `welcome/push` 快照）属于预装系统壳的遗留特例：随 v0.1 冻结继续工作（对应 ui-protocol.md 设计原则 4 的 ⚠️ 注记）；v0.2 起端侧不再累积此类投影缓存，离线行为收敛到本节“预装系统状态页”语义。
+
 ## 7. 建连协商与 v0.1 兼容
 
 后续版本在建连时协商：
@@ -183,6 +191,18 @@ session_id = default
 surface_id = main
 run_id     = 无
 ```
+
+v0.1 消息向后续版本的映射（实现下一阶段时冻结；映射只覆盖消息语义，v0.1 由发起方生成 `id/seq` 的关联机制在演进版被璇玑枢统一 `seq` + `view_rev` 排序取代，不保留旧机制）：
+
+| v0.1 消息 | 演进版归宿 | 说明 |
+|---|---|---|
+| `hello` | `device.hello` | 增补 `device_id/boot_id`、能力/位置声明与 `last_input_seq` 基线 |
+| `welcome` | `device.ready` + 建连首帧 `surface.switch` | 全量 Snapshot 语义不变 |
+| `op` | `input.event` | 增补 `origin_device_id`、`input_seq` |
+| `ack` | `input.ack` / 动作回执 | 仍广播给关联端 |
+| `push` | `surface.patch` | 增补 `base_view_rev`/`view_rev` |
+| `cmd` | `action.request` + `surface.switch/patch` | 拆分为动作与展示两个语义 |
+| `ping`/`pong` | 不变 | 测量时钟域规范见 ui-protocol.md 传输章 |
 
 pong 单播、e2e 硬失败和异常测试属于 v0.1 实现 bugfix，与新增协议能力分开处理，不改变 v0.1 极简消息模型。
 
@@ -387,9 +407,11 @@ online + ready + display_off + push_reachable
 灭屏时：
 
 - 关闭背光或 DSI/HDMI 输出。
-- 释放当前 UI 资源，不保留 Session 缓存。
+- 释放**当前 Surface 的业务 UI 资源**（DOM、图片、视频、纹理），不保留 Session 缓存；壳进程本身保持存活——它是控制通道的宿主。
 - 保持控制通道和心跳，不能误判离线。
 - 保持约定唤醒源，网络唤醒默认可用。
+
+WebProcess 冻结/降级等更深层的端侧功耗策略属于实现细节，协议只约束上述控制通道语义。
 
 更深层 SoC/网络休眠属于后续独立能力，必须另行验证唤醒通道、重连和投递延迟。
 

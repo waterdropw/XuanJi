@@ -131,6 +131,8 @@ var state = { qizheng: {} };
 var pending = {};            // key -> {id, value, timer, tOpt}
 var lastRttMs = null, lastInteractMs = null;
 var ws = null, wsOnline = false, retryS = 1;
+var synced = false;          // 收到过 welcome（未同步前不发 op，避免污染真源）
+var lastPingId = null;       // 最近一次 ping 的 id（pong 匹配用，丢弃 stale pong）
 
 var ORBS = [
   { key: 'sun',     label: '日' },
@@ -168,7 +170,7 @@ function renderBar() {
 // ── 乐观 UI：点击 → 本地立即翻转（<1 帧上屏）→ 异步回传 → 服务端确认 ──
 function tap(key) {
   var t0 = performance.now();
-  if (pending[key]) return;              // 未确认的星位不叠加操作
+  if (!synced || pending[key]) return;   // 未同步/未确认的星位不叠加操作
   var next = !state.qizheng[key];
   pending[key] = {
     id: Date.now() + '-' + key,
@@ -196,6 +198,7 @@ function onMsg(ev) {
   switch (m.type) {
     case 'welcome':                    // 建连/重同步：全量状态替换
       state = m.state;
+      synced = true;
       Object.keys(pending).forEach(function (k) {
         clearTimeout(pending[k].timer); delete pending[k];
       });
@@ -218,6 +221,9 @@ function onMsg(ev) {
       }
       break;
     case 'pong':
+      // pong 单播且回显 ping id：不匹配的是 stale 包，丢弃以免 RTT 失真
+      if (m.id !== lastPingId) break;
+      lastPingId = null;
       lastRttMs = Math.round(Date.now() - m.t);
       renderBar();
       break;
@@ -254,15 +260,11 @@ function connect() {
     send({ type: 'hello', device: 'xuanji-os', viewport: innerWidth + 'x' + innerHeight,
            ua: navigator.userAgent.slice(0, 120) });
     if (!pingTimer) pingTimer = setInterval(function () {
-      send({ type: 'ping', id: Date.now(), t: Date.now() });
+      lastPingId = Date.now();
+      send({ type: 'ping', id: lastPingId, t: Date.now() });
     }, PING_INTERVAL_MS);
   };
-  ws.onmessage = function (ev) {
-    var t = '?';
-    try { t = JSON.parse(ev.data).type || '?'; } catch (e) { t = 'parse-fail'; }
-    dbg('recv', t);
-    onMsg(ev);
-  };
+  ws.onmessage = function (ev) { onMsg(ev); };
   ws.onclose = function (e) {
     dbg('close', 'code=' + e.code + ' clean=' + e.wasClean);
     wsOnline = false; renderBar();
