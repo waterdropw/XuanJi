@@ -4,7 +4,7 @@
 >
 > 核心约束：**v0.1 保持极简冻结；端侧只负责显示、输入和电源执行，不保存 Session/UI/业务缓存；Session、路由、状态和动作由边云统一管理。**
 
-相关文档：[UI 协议 v0.1 与业界参考](ui-protocol.md) · [架构与实现方案](architecture.md) · [边云节点规划](edge-cloud-planning.md) · [内存模型与基线优化](memory-optimization.md) · [Mac mini M4 璇玑枢参考部署架构](shu-macmini-reference.md)
+相关文档：[UI 协议 v0.1 与业界参考](ui-protocol.md) · [架构与实现方案](architecture.md) · [边云节点规划](edge-cloud-planning.md) · [内存模型与基线优化](memory-optimization.md) · [璇玑枢典型部署参考架构](shu-deployment-reference.md)
 
 ## 1. 目标
 
@@ -139,7 +139,7 @@ kiosk     自助终端
 
 云端提出展示需求，璇玑枢结合实时设备状态作最终设备/Surface 调度。端侧不决定应用、Session、展示目标或动作资源。
 
-璇玑枢内部采用**确定性 Shu Core + 可替换 Agent Runtime**：Shu Core 负责设备、状态、权限、Action、Surface 和投递；Agent Runtime 只输出受约束的 Session/UI/Action 请求，不直接操作硬件或绕过状态真源。模块化单体、模型适配和 Mac mini M4 部署方式见[璇玑枢参考部署架构](shu-macmini-reference.md)。
+璇玑枢内部采用**确定性 Shu Core + 可替换 Agent Runtime**：Shu Core 负责设备、状态、权限、Action、Surface 和投递；Agent Runtime 只输出受约束的 Session/UI/Action 请求，不直接操作硬件或绕过状态真源。模块化单体、模型适配和典型部署方式见[璇玑枢参考部署架构](shu-deployment-reference.md)。
 
 ## 6. 端侧无业务缓存模型
 
@@ -373,16 +373,30 @@ run_id（Agent 动作可填）
 
 ## 12. 自动注册、低功耗与主动唤醒
 
-### 12.1 自动注册与就绪
+### 12.1 服务发现、自动注册与就绪
+
+同一局域网内，璇玑枢通过 **mDNS/DNS-SD** 发布 `_xuanji-shu._tcp` 服务，端侧无需预置 Shu IP。服务端口和 TXT 元数据格式见[典型部署参考](shu-deployment-reference.md)。
 
 ```text
-设备启动
-  → 加载本地壳、网络、输入和唤醒能力
+璇玑枢启动
+  → 启动 xuanji-shu
+  → 发布 _xuanji-shu._tcp
+
+端侧启动
+  → DHCP 获取网络
+  → 加载或创建持久 device_id
+  → 启动本地壳、输入和唤醒能力
+  → mDNS 发现璇玑枢并解析当前地址
+  → 建立 WebSocket /ws/v1
   → device.hello 自动注册
   → 璇玑枢认证并确认设备上下文
   → device.ready
-  → 等待边云调度
+  → 等待边云调度显示或灭屏
 ```
+
+服务发现放在 `device-bootstrap/cog-supervisor` 等原生启动链路，不放在 Web 页面 JavaScript 中。端侧通过仅监听 loopback 的 BusyBox httpd 托管预装壳页面，Cog 使用 `http://127.0.0.1:<port>/?ws=...` 加载，发现结果继续复用现有 `?ws=` 参数。**不得依赖 `file://...?ws=`：WPE 实测该路径的 query 不可靠。** 壳页面本身不负责 DNS-SD。
+
+设备身份优先级：产线/fleet 预写 ID → 首次启动生成 UUID 并写入 `/data/identity/device_id`。**身份持久化不属于业务缓存**；端侧无 Session/UI 缓存不能导致每次启动生成新设备。`boot_id` 每次启动变化，`connection_id` 每次连接变化。
 
 注册信息包括：
 
@@ -391,10 +405,33 @@ device_id / boot_id
 protocol_ver / ui_catalog_ver
 device_role / location_ref / location_rev
 surfaces[] / input_sources[] / wake_sources[]
-power_capabilities[]
+power_capabilities[] / last_input_seq
 ```
 
-重复连接时，璇玑枢通过 `device_id/boot_id/connection_id` 清理旧连接并重新确认状态。
+新设备可以注册为 `location_ref=unassigned` 和默认角色，再由 Shu/fleet 分配 site/room/zone 与 control/status/media/kiosk 角色。位置缺失时不得猜测执行“这里的灯”等位置敏感动作。
+
+重复连接时，璇玑枢通过 `device_id/boot_id/connection_id` 清理旧连接并重新确认状态。运行期间保持长连，灭屏不触发重新发现；断线重连时重新解析 DNS-SD 地址，避免依赖历史 IP。
+
+发现异常处理：
+
+- 未发现 Shu：显示预装系统状态页，指数退避重试并保留唤醒能力，不显示旧业务 UI。
+- 出现多个 Shu：按 `cluster/site` 过滤，使用稳定优先级选择；运行中不因新实例出现而跳变，只有当前实例失效后才切换并获取完整 Snapshot。
+- 单 Shu 阶段不承诺多实例状态共享；多实例高可用需要额外的 Session/State 共享机制，不能只依赖服务发现。
+- 静态 Shu 地址和 QEMU `10.0.2.2 + socat` 仅作为开发或 mDNS 不可用时的回退路径。
+
+#### 发现与互连的实施前置条件
+
+本阶段实现必须同时包含以下能力，不能只完成 WebSocket 消息处理：
+
+1. **Shu 服务发布**：启动时发布、停止时撤销 `_xuanji-shu._tcp`，TXT 中的协议、路径、cluster/site 与实际服务一致。
+2. **原生发现链路**：等待 DHCP、查询并解析服务、校验元数据、未发现时退避、连接失败后重新解析地址。
+3. **壳页面入口**：使用 loopback httpd 托管壳页面并传递 `?ws=`，禁止依赖 file URL query。
+4. **稳定身份与契约**：持久 `device_id`，原生生成 `boot_id`，注册携带 `last_input_seq`；Shu 的 DeviceHello DTO 必须同步支持这些字段。
+5. **ready 握手**：Shu UPSERT DeviceRecord、替换旧连接、返回授信角色/位置和初始显示策略；端侧收到 `device.ready` 后才接受业务 Session。
+6. **断线恢复**：指数退避、Shu 重启与地址变化后的重连、新连接接管、失效连接消息拒绝、切换后完整 Snapshot。
+7. **灭屏保活**：v1 心跳 ping/pong 不因灭屏停止，Shu 能区分 display_off 与半开连接，边云仍可主动唤醒投递。
+
+第一阶段保持单 Shu；多 Shu 发现不构成高可用。WSS、真实背光/DPMS、Surface Patch、Action Broker、多 Agent 和完整多屏编排不属于本发现与互连阶段的前置条件。
 
 ### 12.2 在线、就绪和亮屏分离
 
@@ -469,6 +506,8 @@ surface.blank
 
 | 场景 | 验收重点 |
 |---|---|
+| mDNS 服务发现 | 无预置 Shu IP 可发现 `/ws/v1`；地址变化后重连可重新解析 |
+| 未发现/多实例发现 | 系统页与退避重试正确；按 cluster/site 和稳定优先级选择，不随实例抖动跳变 |
 | 启动自动注册 | 无人工配置进入 `ready`，设备、角色、位置和 Surface 正确 |
 | 重复连接/设备重启 | 正确清理旧连接，不生成重复设备 |
 | 空闲灭屏 | UI 资源释放，控制通道和心跳保持 |

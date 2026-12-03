@@ -1,0 +1,32 @@
+From: XuanJi maintainers
+Subject: [PATCH] drm: do not leak the primary DRM fd into WebKit children
+
+The primary node is opened before WebKit spawns its WebProcess. Without
+close-on-exec the child inherits the same DRM file description and can
+keep its master alive after Cog exits. A replacement Cog opened during
+that interval is not master; closing the old fd later does not promote
+an already-open client. Its first atomic commit fails with EACCES and
+no frame completion is delivered.
+
+Keep the KMS fd local to Cog, including during abnormal process exits.
+
+--- a/platform/drm/cog-platform-drm.c
++++ b/platform/drm/cog-platform-drm.c
+@@ -6,6 +6,8 @@
+  * Distributed under terms of the MIT license.
+  */
+ 
++#define _GNU_SOURCE
++
+ #include "../../core/cog.h"
+ 
+ #include "cog-drm-renderer.h"
+@@ -394,7 +394,7 @@
+         if (!(device->available_nodes & (1 << DRM_NODE_PRIMARY)))
+             continue;
+ 
+-        drm_data.fd = open (device->nodes[DRM_NODE_PRIMARY], O_RDWR);
++        drm_data.fd = open (device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
+         if (drm_data.fd < 0)
+             continue;
+ 

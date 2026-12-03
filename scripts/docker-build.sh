@@ -104,6 +104,7 @@ run_in_container() {
     esac
     # shellcheck disable=SC2086
     docker run --rm $it --init \
+        --add-host=host.docker.internal:host-gateway \
         -e FORCE_UNSAFE_CONFIGURE=1 \
         -v "$PWD":/work \
         -v "$OUTPUT_VOLUME":"$O_DIR" \

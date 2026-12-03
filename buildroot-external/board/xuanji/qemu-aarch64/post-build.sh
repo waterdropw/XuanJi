@@ -45,3 +45,13 @@ mkdir -p "$TARGET_DIR/usr/share/xuanji"
 # S50cog stop 双保险——两个场景不再互斥（历史坑：曾为此整个移除 Cog）。
 install -D -m 0755 "$XUANJI_COMMON_DIR/S50cog"          "$TARGET_DIR/etc/init.d/S50cog"
 install -D -m 0755 "$XUANJI_COMMON_DIR/cog-supervisor"  "$TARGET_DIR/usr/lib/xuanji/cog-supervisor"
+
+# 端侧启动发现/身份/入口 URL 下发（session-surface-protocol §12.1）：
+# S45 先于 S50cog 执行——等网、持久身份、loopback httpd、后台发现循环
+install -D -m 0755 "$XUANJI_COMMON_DIR/S45xuanji-bootstrap" "$TARGET_DIR/etc/init.d/S45xuanji-bootstrap"
+install -D -m 0755 "$XUANJI_COMMON_DIR/xuanji-discovery"    "$TARGET_DIR/usr/lib/xuanji/xuanji-discovery"
+
+# QEMU 开发目标：slirp 不支持 mDNS 多播，写死开发回退地址（10.0.2.2 =
+# 宿主侧中继/璇玑枢）。真机（rpi4）不写此文件，走 mDNS 主路径
+mkdir -p "$TARGET_DIR/etc/xuanji"
+echo "SHU_ADDR=10.0.2.2:8000" > "$TARGET_DIR/etc/xuanji/shu.conf"

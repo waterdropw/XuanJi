@@ -34,10 +34,24 @@ start() {
 
 stop() {
     printf 'Stopping %s: ' "$DAEMON"
-    # 先置停止标记让监督循环自然退出，再兜底杀进程
+    # 先置停止标记让监督循环自然退出
     touch /run/cog.stop
     start-stop-daemon -K -p /run/cog.pid
+    # 等监督循环真正退出再清标记：start 立即拉起的新 supervisor 若读
+    # 到残留 stop 标记会当场退出（启动期 restart 竞态踩坑）
+    i=0
+    while [ "$i" -lt 10 ]; do
+        start-stop-daemon -K -p /run/cog.pid >/dev/null 2>&1 || break
+        sleep 0.5
+        i=$((i + 1))
+    done
+    # 杀残余 cog 并等 DRM 释放（旧 cog 未退出时新 cog 抢 DRM 失败）
     start-stop-daemon -K -x /usr/bin/cog
+    i=0
+    while [ "$i" -lt 20 ] && pidof cog >/dev/null 2>&1; do
+        sleep 0.5
+        i=$((i + 1))
+    done
     rm -f /run/cog.stop
     echo "OK"
 }

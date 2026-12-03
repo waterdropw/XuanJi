@@ -1,7 +1,9 @@
 <!DOCTYPE html>
-<!-- 璇玑OS 壳页面（M2 起为常驻 SPA）。
+<!-- 璇玑OS 壳页面（常驻 SPA，会话面协议 v1 单协议）。
      原则（docs/architecture.md）：壳页面是常驻本地兜底，UI 由云端下发数据定义；
      WebSocket 长连断开时页面照常渲染（本地兜底态），恢复后自动重连同步。
+     协议：docs/session-surface-protocol.md（device.hello/input.event/
+     surface.switch/surface.ack；legacy v0.1 分支与璇玑宸 mock 已退役删除）。
      M1 静态占位保留：璇玑/众屏之枢，以齐万端 + 冒烟背景色 #0a0e1a 不可改。 -->
 <html lang="zh-CN">
 <head>
@@ -43,7 +45,7 @@
     letter-spacing: 0.4vmin;
   }
 
-  /* 状态栏（顶）：云端链路 + 实时性测量 */
+  /* 状态栏（顶）：云端链路状态 */
   .bar {
     position: fixed;
     top: 2vmin; left: 0; right: 0;
@@ -65,7 +67,7 @@
   .bar.online .dot { background: #7cf; box-shadow: 0 0 1.5vmin #7cf; }
   .bar.pending .dot { background: #fc6; }
 
-  /* 七政星位：云端状态投影 + 乐观 UI 交互 */
+  /* 七政星位：本地兜底画面 + 触控输入目标（静态，无本地状态投影） */
   .qizheng {
     margin-top: 4vmin;
     display: flex;
@@ -77,20 +79,12 @@
     border-radius: 50%;
     border: 0.3vmin solid rgba(232,228,216,0.25);
     background: transparent;
-    transition: background .25s, box-shadow .25s, border-color .25s;
   }
-  .orb.on .disk {
-    background: radial-gradient(circle, rgba(240,220,160,0.9), rgba(240,180,80,0.25));
-    border-color: rgba(240,200,120,0.8);
-    box-shadow: 0 0 3vmin rgba(240,180,80,0.45);
-  }
-  .orb.pending .disk { box-shadow: 0 0 2vmin rgba(252,198,96,0.9); border-color: #fc6; }
   .orb .label {
     margin-top: 1vmin;
     font-size: 2.4vmin;
     opacity: 0.7;
   }
-  .orb.on .label { opacity: 1; }
 
   .meta {
     position: fixed;
@@ -98,6 +92,31 @@
     font-size: 1.6vmin;
     opacity: 0.3;
     font-family: monospace;
+  }
+
+  /* 会话面板：服务端 surface.switch 全量快照的渲染层（声明式白名单
+     组件，docs/session-surface-protocol.md）。覆盖在基础壳页面之上，
+     surface.blank 后移除、回到本地兜底画面。 */
+  #surface {
+    position: fixed;
+    inset: 0;
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 6vmin;
+    box-sizing: border-box;
+    background: #0a0e1a;
+    gap: 2vmin;
+  }
+  #surface .ui-text { font-size: 4.5vmin; line-height: 1.5; text-align: center; }
+  #surface .ui-panel { font-size: 4.5vmin; line-height: 1.5; text-align: center; }
+  #surface .ui-col { display: flex; flex-direction: column; gap: 2vmin; align-items: center; }
+  #surface .ui-btn {
+    font-size: 3.6vmin;
+    padding: 1.6vmin 4vmin;
+    border: 0.3vmin solid rgba(232,228,216,0.4);
+    border-radius: 1.5vmin;
   }
   @keyframes breathe {
     0%, 100% { opacity: 0.85; }
@@ -117,23 +136,39 @@
   <div class="motto">众屏之枢，以齐万端</div>
 
   <div class="qizheng" id="qizheng"></div>
+  <div id="surface"></div>
   <div class="meta" id="meta"></div>
 
 <script>
 'use strict';
-// ── 云端地址：?ws= 参数优先（真机由启动器下发），QEMU slirp 网关兜底 ──
-var WS_URL = new URLSearchParams(location.search).get('ws') || 'ws://10.0.2.2:8080/ws';
-var ACK_TIMEOUT_MS = 2500;   // 乐观回滚阈值
-var PING_INTERVAL_MS = 5000; // RTT 探测周期
+// ── 云端地址与设备身份 ──
+// WS 地址：原生 bootstrap 经 ?ws= 下发（发现循环产物）；无参数时落到
+// QEMU slirp 宿主默认值（真机由发现循环下发，兜底页连不上即退避重连）。
+// 设备身份由原生 bootstrap 下发（device_id 持久、boot_id 每次启动变化，
+// session-surface-protocol §12.1）；无 bootstrap 时才落到页面默认值。
+// input_seq 基线持久在 localStorage（设备身份，不属于业务缓存）：
+// 重连时回传 last_input_seq，Shu 据此重置该 boot 的水位。
+var PARAMS = new URLSearchParams(location.search);
+var WS_URL = PARAMS.get('ws') || 'ws://10.0.2.2:8000/ws/v1';
+var PING_INTERVAL_MS = 5000; // 心跳保活周期（灭屏期间照发）
+var DEVICE_ID = PARAMS.get('device') || 'panel-1';
+var BOOT_ID = PARAMS.get('boot') ||
+    'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+var session = { ready: false, inputSeq: 0, rev: 0, hbSeq: 0 };
+function loadSeqBaseline() {
+  var stored = parseInt(
+    localStorage.getItem('xuanji:last_input_seq:' + DEVICE_ID) || '0', 10);
+  session.inputSeq = isNaN(stored) || stored < 0 ? 0 : stored;
+}
+function storeSeqBaseline() {
+  try {
+    localStorage.setItem(
+      'xuanji:last_input_seq:' + DEVICE_ID, String(session.inputSeq));
+  } catch (e) { /* 只读存储时降级：仅本次会话内单调 */ }
+}
 
-// ── 状态：服务器是单一真源，本地只是投影 ──
-var state = { qizheng: {} };
-var pending = {};            // key -> {id, value, timer, tOpt}
-var lastRttMs = null, lastInteractMs = null;
+// ── 状态 ──
 var ws = null, wsOnline = false, retryS = 1;
-var synced = false;          // 收到过 welcome（未同步前不发 op，避免污染真源）
-var lastPingId = null;       // 最近一次 ping 的 id（pong 匹配用，丢弃 stale pong）
-
 var ORBS = [
   { key: 'sun',     label: '日' },
   { key: 'moon',    label: '月' },
@@ -143,134 +178,110 @@ var ORBS = [
   { key: 'venus',   label: '金' },
   { key: 'saturn',  label: '土' },
 ];
-var orbEls = {};
-
-// ── 渲染：增量局部更新，只碰变化的星位/字段 ──
-function renderOrb(key) {
-  var el = orbEls[key];
-  if (!el) return;
-  var on = (pending[key] ? pending[key].value : state.qizheng[key]);
-  el.classList.toggle('on', !!on);
-  el.classList.toggle('pending', !!pending[key]);
-}
-function renderOrbs() { ORBS.forEach(function (o) { renderOrb(o.key); }); }
 
 function renderBar() {
   var bar = document.getElementById('bar');
-  var link = document.getElementById('link');
   bar.classList.toggle('online', wsOnline);
-  bar.classList.toggle('pending', !wsOnline && Object.keys(pending).length > 0);
-  link.textContent = wsOnline ? '云端' : '本地兜底';
-  document.getElementById('rtt').textContent =
-    wsOnline && lastRttMs != null ? '下行 ' + lastRttMs + 'ms' : '';
-  document.getElementById('lat').textContent =
-    lastInteractMs != null ? '交互 ' + lastInteractMs + 'ms' : '';
+  document.getElementById('link').textContent =
+    wsOnline ? '云端' : '本地兜底';
 }
 
-// ── 乐观 UI：点击 → 本地立即翻转（<1 帧上屏）→ 异步回传 → 服务端确认 ──
-function tap(key) {
-  var t0 = performance.now();
-  if (!synced || pending[key]) return;   // 未同步/未确认的星位不叠加操作
-  var next = !state.qizheng[key];
-  pending[key] = {
-    id: Date.now() + '-' + key,
-    value: next,
-    tOpt: t0,
-    timer: setTimeout(function () {      // 服务端超时未确认 → 回滚到服务器真源
-      delete pending[key];
-      renderOrb(key); renderBar();
-    }, ACK_TIMEOUT_MS),
-  };
-  renderOrb(key);
-  send({ type: 'op', id: pending[key].id, kind: 'toggle',
-         key: key, value: next, t: Date.now() });
-  // 交互反馈 = 点击到乐观 DOM 提交的耗时（下一帧 paint 前测量）
-  requestAnimationFrame(function () {
-    lastInteractMs = Math.round(performance.now() - t0);
-    renderBar();
-  });
+// ── 声明式 UI 树渲染（只认白名单组件，永不执行服务端标记）──
+function buildNode(n) {
+  var el = document.createElement('div');
+  var cls = { TextPanel: 'ui-panel', Column: 'ui-col',
+              Text: 'ui-text', Button: 'ui-btn' }[n.component] || 'ui-text';
+  el.className = cls;
+  var props = n.props || {};
+  if (props.text) el.textContent = props.text;
+  (n.children || []).forEach(function (ch) { el.appendChild(buildNode(ch)); });
+  return el;
 }
 
-// ── 协议分发（docs/ui-protocol.md）──
+function renderSwitch(m) {
+  var layer = document.getElementById('surface');
+  layer.innerHTML = '';
+  if (m.ui) {
+    layer.appendChild(buildNode(m.ui));
+    layer.style.display = 'flex';
+  }
+  session.rev = m.view_rev;
+}
+
+function renderBlank() {
+  var layer = document.getElementById('surface');
+  layer.innerHTML = '';
+  layer.style.display = 'none';
+  session.rev = 0;
+}
+
+function sendInput(text) {
+  if (!session.ready) return;
+  session.inputSeq += 1;
+  send({ type: 'input.event',
+         event_id: 'e' + session.inputSeq + '-' + Date.now(),
+         input_seq: session.inputSeq,
+         device_id: DEVICE_ID, boot_id: BOOT_ID,
+         surface_id: 'main', text: text });
+  storeSeqBaseline();
+}
+
+// ── 协议分发（docs/session-surface-protocol.md）──
 function onMsg(ev) {
   var m;
   try { m = JSON.parse(ev.data); } catch (e) { return; }
   switch (m.type) {
-    case 'welcome':                    // 建连/重同步：全量状态替换
-      state = m.state;
-      synced = true;
-      Object.keys(pending).forEach(function (k) {
-        clearTimeout(pending[k].timer); delete pending[k];
-      });
-      renderOrbs(); renderBar();
-      break;
-    case 'ack':                        // 我发起的 op 被确认
-      Object.keys(pending).forEach(function (k) {
-        if (pending[k].id !== m.id) return;
-        clearTimeout(pending[k].timer);
-        delete pending[k];
-        renderOrb(k); renderBar();
-      });
-      break;
-    case 'push':                       // 增量状态投影（含其他端变更）
-      if (m.patch && m.patch.qizheng) {
-        Object.keys(m.patch.qizheng).forEach(function (k) {
-          state.qizheng[k] = m.patch.qizheng[k];
-          renderOrb(k);                // 增量：只更新该星位 DOM
-        });
-      }
-      break;
-    case 'pong':
-      // pong 单播且回显 ping id：不匹配的是 stale 包，丢弃以免 RTT 失真
-      if (m.id !== lastPingId) break;
-      lastPingId = null;
-      lastRttMs = Math.round(Date.now() - m.t);
+    case 'device.ready':               // 注册完成：面板可交互，空闲灭屏计时开始
+      session.ready = true;
+      wsOnline = true;
       renderBar();
       break;
-    case 'cmd':                        // 云端下发指令（演示：主题）
-      document.body.classList.toggle('theme-dim', m.value === 'dim');
-      document.body.classList.toggle('theme-bright', m.value === 'bright');
-      send({ type: 'cmd-ack', seq: m.seq, t: m.t });
+    case 'surface.switch':             // 全量快照（含 hello 重连重放）
+      renderSwitch(m);
+      send({ type: 'surface.ack', surface_id: m.surface_id || 'main',
+             view_rev: m.view_rev, applied_at: new Date().toISOString() });
+      break;
+    case 'surface.blank':              // 云端灭屏：移除面板层，回到本地兜底
+      renderBlank();
+      break;
+    case 'surface.ack.ok':
+      document.getElementById('meta').textContent =
+        'rev ' + m.view_rev + ' 已确认';
+      break;
+    case 'surface.ack.rejected':
+      document.getElementById('meta').textContent =
+        'rev 不匹配：本端 ' + session.rev + ' / 服务端 ' + m.expected_rev;
+      break;
+    case 'pong':                       // 心跳回执（seq 回显，无跨钟 RTT）
+      break;
+    case 'error':
+      document.getElementById('meta').textContent = '协议错误：' + m.code;
       break;
   }
 }
 
 function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 
-// ── 临时调试信标（定位后移除）：生命周期 + JS 错误全部回传 mock ──
-var dbgQueue = [];
-function dbg(ev, extra) {
-  var msg = { type: 'dbg', ev: ev, extra: String(extra || ''), t: Date.now() };
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
-  else dbgQueue.push(msg);       // 建连前的信标（init/WebGL 探针）缓存待 flush
-}
-window.onerror = function (msg, src, line, col) {
-  dbg('js-error', msg + ' @' + (src || '') + ':' + line + ':' + col);
-  return false;
-};
-
 // ── 长连 + 指数退避重连（页面常驻，断线自动恢复）──
 function connect() {
-  dbg('connect-attempt', WS_URL);
-  try { ws = new WebSocket(WS_URL); } catch (e) { dbg('ctor-throw', String(e)); scheduleReconnect(); return; }
+  try { ws = new WebSocket(WS_URL); } catch (e) { scheduleReconnect(); return; }
   ws.onopen = function () {
     wsOnline = true; retryS = 1; renderBar();
-    dbg('open');
-    while (dbgQueue.length) send(dbgQueue.shift());   // 补发建连前的信标
-    send({ type: 'hello', device: 'xuanji-os', viewport: innerWidth + 'x' + innerHeight,
-           ua: navigator.userAgent.slice(0, 120) });
-    if (!pingTimer) pingTimer = setInterval(function () {
-      lastPingId = Date.now();
-      send({ type: 'ping', id: lastPingId, t: Date.now() });
-    }, PING_INTERVAL_MS);
+    // 心跳保活：灭屏期间照发（灭屏不断线，Shu 依赖它区分 display_off 与半开）
+    if (!pingTimer) pingTimer = setInterval(sendPing, PING_INTERVAL_MS);
+    // 注册即取回面板归属与全量快照重放（服务端下发）
+    loadSeqBaseline();
+    send({ type: 'device.hello', device_id: DEVICE_ID, boot_id: BOOT_ID,
+           role: 'kiosk', protocol_ver: 1, surfaces: ['main'],
+           input_sources: ['touch'], capabilities: ['touch'],
+           last_input_seq: session.inputSeq });
   };
   ws.onmessage = function (ev) { onMsg(ev); };
-  ws.onclose = function (e) {
-    dbg('close', 'code=' + e.code + ' clean=' + e.wasClean);
+  ws.onclose = function () {
     wsOnline = false; renderBar();
     scheduleReconnect();
   };
-  ws.onerror = function () { dbg('ws-error'); };
+  ws.onerror = function () { /* 重连由 onclose 统一驱动 */ };
 }
 function scheduleReconnect() {
   if (retrying) return;
@@ -280,6 +291,12 @@ function scheduleReconnect() {
 }
 var retrying = false, pingTimer = null;
 
+function sendPing() {
+  if (!ws || ws.readyState !== 1) return;
+  session.hbSeq += 1;
+  send({ type: 'ping', seq: session.hbSeq });
+}
+
 // ── 初始化 ──
 (function init() {
   var host = document.getElementById('qizheng');
@@ -287,19 +304,10 @@ var retrying = false, pingTimer = null;
     var el = document.createElement('div');
     el.className = 'orb';
     el.innerHTML = '<div class="disk"></div><div class="label">' + o.label + '</div>';
-    el.addEventListener('pointerdown', function () { tap(o.key); });
+    el.addEventListener('pointerdown', function () { sendInput(o.label); });
     host.appendChild(el);
-    orbEls[o.key] = el;
   });
-  renderOrbs(); renderBar();
-  dbg('init');
-  // WebGL 探针：验证 WebProcess 内 GL 合成是否可用（软渲染路径诊断）
-  try {
-    var gl = document.createElement('canvas').getContext('webgl')
-          || document.createElement('canvas').getContext('experimental-webgl');
-    dbg('webgl', gl ? (gl.getParameter(gl.VERSION) + ' / ' + gl.getParameter(gl.RENDERER))
-                    : 'null');
-  } catch (e) { dbg('webgl-err', String(e)); }
+  renderBar();
   var meta = document.getElementById('meta');
   function report(extra) {
     var uaMatch = navigator.userAgent.match(/WebKit[^ ]*/);
@@ -310,6 +318,13 @@ var retrying = false, pingTimer = null;
   report();
   addEventListener('pointerdown', function (e) {
     if (e.target.closest('.orb')) return;
+    if (document.getElementById('surface').style.display === 'flex') {
+      // 会话面板层上的触控：面板内容本身就是服务端下发的界面，
+      // 按钮回传其文案，其余区域回传固定词（agent 决策的输入文本）
+      var btn = e.target.closest('.ui-btn');
+      sendInput(btn ? btn.textContent : '触控');
+      return;
+    }
     report('touch ' + e.clientX + ',' + e.clientY);
   });
   connect();

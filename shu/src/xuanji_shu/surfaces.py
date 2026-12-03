@@ -1,0 +1,259 @@
+"""Versioned surface display state: snapshots, patches, blank and acks.
+
+``SurfaceManager`` is the only writer of the ``surface_views`` display state.
+Every switch, patch or first blank bumps the surface ``view_rev`` and stores
+the resulting complete snapshot inside one Store transaction, so a device can
+always resync from the current full view instead of replaying patch history.
+A repeated blank is the one idempotent operation: the surface is already off,
+so it mints no new revision and triggers no screen transition.
+"""
+
+from __future__ import annotations
+
+import copy
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from .contracts import SurfaceSwitch
+from .store import Store
+from .ui import validate_ui_tree
+
+
+class SurfaceManager:
+    """Owns per-surface ``view_rev`` and the current complete snapshot."""
+
+    def __init__(self, store: Store) -> None:
+        self._store = store
+
+    def switch(
+        self,
+        surface_id: str,
+        session_id: str,
+        *,
+        ui: dict[str, Any],
+        display: str | None = None,
+        input_seq: int | None = None,
+        event_id: str | None = None,
+        priority: str | None = None,
+        expires_at: str | None = None,
+    ) -> dict:
+        """Atomically replace the surface with a fresh full snapshot.
+
+        The whole message is validated (display literal, ``input_seq`` bound,
+        tree whitelist) *before* any database write, so a rejected switch
+        never increments ``view_rev`` or leaves partial state behind.
+        """
+        snapshot = validate_ui_tree(ui)
+        candidate = SurfaceSwitch(
+            surface_id=surface_id,
+            session_id=session_id,
+            view_rev=1,
+            input_seq=input_seq,
+            event_id=event_id,
+            display=display,
+            priority=priority,
+            expires_at=expires_at,
+            ui=snapshot,
+        )
+        view = self._store.save_surface_view(
+            surface_id=surface_id,
+            session_id=session_id,
+            display=display,
+            ui=snapshot,
+            expires_at=expires_at,
+            event_kind="surface.switch",
+        )
+        message = candidate.model_copy(update={"view_rev": view["view_rev"]})
+        wire = message.model_dump(exclude_none=True)
+        wire["type"] = "surface.switch"
+        return wire
+
+    def patch(
+        self,
+        surface_id: str,
+        session_id: str,
+        *,
+        ops: list[dict[str, Any]],
+        base_view_rev: int,
+        display: str | None = None,
+    ) -> dict:
+        """Apply incremental ops to the current snapshot and bump ``view_rev``.
+
+        ``base_view_rev`` must match the current revision; otherwise the
+        device is out of date and must ``resync`` instead. Each op replaces
+        the node at ``path`` (a list of child indices; empty replaces the
+        root) with the validated ``ui`` subtree. All inputs (display, ops,
+        base revision) are validated before any database write.
+        """
+        current = self._store.get_surface_view(surface_id)
+        if current is None:
+            raise ValueError(f"surface {surface_id!r} has no current view to patch")
+        if current["ui"] is None:
+            raise ValueError(f"surface {surface_id!r} is blanked; resync first")
+        _checked_display(display)
+        new_ui = _apply_ops(current["ui"], ops)
+        view = self._store.save_surface_view(
+            surface_id=surface_id,
+            session_id=session_id,
+            display=display,
+            ui=new_ui,
+            base_view_rev=base_view_rev,
+            event_kind="surface.patch",
+        )
+        return {
+            "type": "surface.patch",
+            "surface_id": surface_id,
+            "session_id": session_id,
+            "base_view_rev": base_view_rev,
+            "view_rev": view["view_rev"],
+            "ops": [dict(op) for op in ops],
+        }
+
+    def blank(
+        self,
+        surface_id: str,
+        *,
+        wake_mask: list[str] | None = None,
+        reason: str | None = None,
+    ) -> dict:
+        """Turn the display off, release the snapshot and keep wake sources.
+
+        A surface that was never displayed can be blanked too: a device is
+        idle-blankable from the moment it registers, so the first blank of an
+        unknown surface creates its first (blank) version instead of failing.
+        A repeated blank is idempotent — the surface is already off, so no new
+        ``view_rev`` is minted and no screen transition is triggered; the
+        stored ``wake_mask``/``reason`` of the original blank are returned.
+        """
+        previous = self._store.get_surface_view(surface_id)
+        if previous is not None and previous["ui"] is None:
+            return _blank_message(surface_id, previous)
+        view = self._store.save_surface_view(
+            surface_id=surface_id,
+            session_id=(
+                previous["session_id"] if previous is not None else uuid.uuid4().hex
+            ),
+            display="off",
+            ui=None,
+            wake_mask=wake_mask,
+            reason=reason,
+            event_kind="surface.blank",
+        )
+        return _blank_message(surface_id, view)
+
+    def is_blank(self, surface_id: str) -> bool:
+        """True when the surface holds no UI because it was blanked."""
+        view = self._store.get_surface_view(surface_id)
+        return view is not None and view["ui"] is None
+
+    def ack(self, surface_id: str, view_rev: int) -> bool:
+        """Accept an ack only when it matches the current ``view_rev``."""
+        view = self._store.get_surface_view(surface_id)
+        return view is not None and view["view_rev"] == view_rev
+
+    def resync(
+        self, surface_id: str, *, now: datetime | None = None
+    ) -> dict | None:
+        """Return the current complete view; ``None`` if never displayed.
+
+        A resync never bumps ``view_rev`` and never replays patches. As long
+        as the surface holds a current UI snapshot, resync returns that full
+        ``surface.switch`` — including views switched with ``display='off'``,
+        so the snapshot is never lost to a power state. Only a blanked
+        surface (UI released by ``blank``) returns ``surface.blank``.
+
+        An expired snapshot is never replayed: the stored view carries the
+        ``expires_at`` of the ``surface.switch`` that produced it, and once
+        that instant has passed the surface is blanked instead — expired
+        content must never light a screen, no matter how late the device
+        reconnects (protocol §12.4 “过期放弃”). ``now`` defaults to the
+        real clock and is injectable for tests.
+        """
+        view = self._store.get_surface_view(surface_id)
+        if view is None:
+            return None
+        if view["ui"] is None:
+            return _blank_message(surface_id, view)
+        if _expired(view.get("expires_at"), now):
+            return self.blank(surface_id, wake_mask=["network"], reason="expired")
+        message = SurfaceSwitch(
+            surface_id=surface_id,
+            session_id=view["session_id"],
+            view_rev=view["view_rev"],
+            display=view["display"],
+            ui=view["ui"],
+        )
+        wire = message.model_dump(exclude_none=True)
+        wire["type"] = "surface.switch"
+        return wire
+
+
+def _blank_message(surface_id: str, view: dict) -> dict:
+    """Wire form of a blanked surface view, as stored in the ``Store``."""
+    message: dict[str, Any] = {
+        "type": "surface.blank",
+        "surface_id": surface_id,
+        "view_rev": view["view_rev"],
+        "display": "off",
+        "wake_mask": view["wake_mask"],
+    }
+    if view["reason"] is not None:
+        message["reason"] = view["reason"]
+    return message
+
+
+def _checked_display(display: str | None) -> str | None:
+    """Reject display values outside the ``on``/``off`` protocol literal."""
+    if display is not None and display not in ("on", "off"):
+        raise ValueError(f"display must be 'on' or 'off', got {display!r}")
+    return display
+
+
+def _expired(value: str | None, now: datetime | None) -> bool:
+    """True when an ISO-8601 ``expires_at`` instant has passed.
+
+    Naive timestamps are read as UTC (mirroring the management API's
+    parser); absent or unparseable values never expire.
+    """
+    if value is None:
+        return False
+    try:
+        deadline = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return deadline <= now
+
+
+def _apply_ops(ui: dict, ops: list[dict[str, Any]]) -> dict:
+    """Replace nodes of ``ui`` at the given child-index paths with new subtrees."""
+    tree = copy.deepcopy(ui)
+    for op in ops:
+        if not isinstance(op, dict) or "ui" not in op or set(op) - {"path", "ui"}:
+            raise ValueError(f"unsupported patch op: {op!r}")
+        path = op.get("path", [])
+        if not isinstance(path, list) or not all(
+            isinstance(index, int) and not isinstance(index, bool) and index >= 0
+            for index in path
+        ):
+            raise ValueError(f"patch path must be a list of child indices: {path!r}")
+        replacement = validate_ui_tree(op["ui"])
+        try:
+            if not path:
+                tree = replacement
+            else:
+                parent = tree
+                for index in path[:-1]:
+                    parent = parent["children"][index]
+                parent["children"][path[-1]] = replacement
+        except (IndexError, KeyError, TypeError) as exc:
+            raise ValueError(
+                f"patch path {path!r} does not exist in the current snapshot"
+            ) from exc
+    return tree

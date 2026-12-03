@@ -1,0 +1,33 @@
+[project]
+name = "xuanji-shu"
+version = "0.1.0"
+description = "XuanJi Shu core vertical slice: device registry, surfaces, and agent contracts"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",  # standard: websockets/uvloop——缺 websockets 时 /ws/v2 升级 404（单测 TestClient 不经 uvicorn，发现不了）
+    "httpx>=0.28",
+    "pydantic>=2.9",
+    "zeroconf>=0.131",
+]
+
+[project.scripts]
+xuanji-shu = "xuanji_shu.cli:run_shu"
+xuanji-agent = "xuanji_shu.cli:run_agent"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/xuanji_shu"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

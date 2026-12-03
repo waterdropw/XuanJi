@@ -1,6 +1,6 @@
 # 璇玑平台：边云节点软硬件架构与模型部署规划
 
-相关文档：[架构与实现方案](architecture.md) · [产品形态与场景](product-scenarios.md) · [路线图](roadmap.md) · [Mac mini M4 璇玑枢参考部署架构](shu-macmini-reference.md)
+相关文档：[架构与实现方案](architecture.md) · [产品形态与场景](product-scenarios.md) · [路线图](roadmap.md) · [璇玑枢典型部署参考架构](shu-deployment-reference.md)
 
 > 目标：在 M2 之前统筹边云节点的算力规划、模型部署边界与基准体系，
 > 确立"端（反射弧）→ 边（小脑）→ 云（超级大脑）"的三层智能架构。

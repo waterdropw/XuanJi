@@ -44,12 +44,12 @@ elif [ "${QEMU_SERIAL:-0}" = "1" ]; then
     # 注意：headless（-display none）下 usb-tablet 不绑定任何 QemuConsole，
     # QEMU 6.2 的 input-send-event 会静默丢弃注入事件（e2e 触控注入失败）。
     # QEMU_VNC=1 时叠加一个 VNC 图形 console（无需客户端连接），输入设备
-    # 绑定到它后注入通路即可工作——e2e-m2.sh 默认启用。
+    # 绑定到它后注入通路即可工作——e2e-shu.sh 默认启用。
     DISPLAY_ARGS=(-serial stdio)
     if [ "${QEMU_VNC:-0}" = "1" ]; then
         # 叠加 VNC 图形 console：headless（-display none）下 usb-tablet 不绑定
         # 任何 QemuConsole，QEMU 6.2 的 input-send-event 会静默丢弃注入事件
-        # （e2e 触控注入失败）。VNC 无需客户端连接，e2e-m2.sh 默认启用。
+        # （e2e 触控注入失败）。VNC 无需客户端连接，e2e-shu.sh 默认启用。
         DISPLAY_ARGS+=(-vnc :0)
     else
         DISPLAY_ARGS+=(-display none)
@@ -65,8 +65,8 @@ MONITOR_ARGS=()
 if [ -n "${QEMU_MONITOR_SOCK:-}" ]; then
     MONITOR_ARGS+=(-monitor "unix:${QEMU_MONITOR_SOCK},server,nowait")
 fi
-# 可选 QMP：QEMU_QMP_SOCK=/tmp/qmp.sock 启用（e2e-m2.sh 经 input-send-event
-# 注入绝对坐标触控，驱动乐观 UI 闭环验收）
+# 可选 QMP：QEMU_QMP_SOCK=/tmp/qmp.sock 启用（e2e-shu.sh 经 input-send-event
+# 注入绝对坐标触控，驱动会话闭环验收）
 if [ -n "${QEMU_QMP_SOCK:-}" ]; then
     MONITOR_ARGS+=(-qmp "unix:${QEMU_QMP_SOCK},server,nowait")
 fi

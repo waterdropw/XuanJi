@@ -78,12 +78,19 @@ if [ -f /tmp/xuanji-debug ]; then
     # （"drm: shm buffer ..."）与 WPE/GL 错误都在这里，是诊断呈现路径
     # 的关键探针。量产镜像不创建 /tmp/xuanji-debug，无此开销。
     # 注：start-stop-daemon -b 会把后台进程 stdout/stderr 丢到 /dev/null，
-    # 这里显式重定向到内核 console（即串口），日志才能被冒烟/e2e 抓到。
+    # 这里显式重定向。不落 console（串口）：console 无人读时（QEMU e2e
+    # 静默等待）unix socket 缓冲写满会阻塞 guest 内一切写 console 的
+    # 进程——渲染进程被自己的日志卡死（e2e 踩坑）。改落 tmpfs 文件，
+    # 需要 Cog 日志时直接 cat /tmp/cog.log
     export G_MESSAGES_DEBUG=all
-    exec 1>/dev/console 2>&1
+    exec 1>>/tmp/cog.log 2>&1
 fi
 
 while :; do
+    # 调试日志限量：> 2MB 截断，防 tmpfs 被长跑撑爆
+    if [ -f /tmp/cog.log ] && [ "$(wc -c < /tmp/cog.log)" -gt 2097152 ]; then
+        : > /tmp/cog.log
+    fi
     # 入口 URL 优先级：降级标记 > /tmp/xuanji-url > 本地壳页面
     URL="$FALLBACK_URL"
     if [ ! -f /run/cog.degraded ] && [ -f /tmp/xuanji-url ]; then

@@ -64,7 +64,7 @@
 
 ## 🚀 快速开始
 
-> 当前状态：**M1 已完成，M2 进行中**——Buildroot 2026.08.2 全量构建通过（WPE 2.50.5 / Cog 0.18.5 / Mesa 26.1.8 / wpebackend-fdo 1.16.1），QEMU 冒烟验证点亮（`make smoke`）；树莓派 4B 目标镜像可产出（`make build-rpi4` → `sdcard.img`），真机验收进行中；端边云最小闭环（壳页面 SPA + 璇玑宸 mock + WebSocket）已打通（`make mock`，协议见 docs/ui-protocol.md）。
+> 当前状态：**M1 已完成，M2 进行中**——Buildroot 2026.08.2 全量构建通过（WPE 2.50.5 / Cog 0.18.5 / Mesa 26.1.8 / wpebackend-fdo 1.16.1），QEMU 冒烟验证点亮（`make smoke`）；树莓派 4B 目标镜像可产出（`make build-rpi4` → `sdcard.img`），真机验收进行中；璇玑枢全链路 e2e（原生发现/启动 → 注册 → 云端下发/触控闭环/重放/灭屏，5/5）已打通（`make e2e-shu`，协议见 docs/session-surface-protocol.md）。
 
 ```bash
 # 克隆仓库
@@ -135,7 +135,8 @@ make run        # 等价于 ./scripts/run-qemu.sh
 - [架构与实现方案](docs/architecture.md) —— 四层栈裁剪策略、量化预期、实时性保障、端侧闭环、端侧安全与生命周期基线
 - [产品形态与场景](docs/product-scenarios.md) —— 产品形态适配、端边云协同、智能家居多终端落地场景
 - [开发调试指南](docs/development.md) —— QEMU 全链路模拟器调试、三层开发策略
-- [UI 协议](docs/ui-protocol.md) —— 壳页面与云端的数据契约（M2 起端边云接口资产）
+- [会话面协议](docs/session-surface-protocol.md) —— 端侧面板与璇玑枢的数据契约（v1，正式版前唯一协议）
+- [UI 协议 v0.1（已退役）](docs/ui-protocol.md) —— 历史璇玑宸 mock 契约，仅供考古
 - [阶段路线图](docs/roadmap.md) —— M1–M4 里程碑、验收标准、待拍板决策
 - [硬件选型与适配评估](docs/hardware-compat.md) —— 全量候选硬件对比（30 款，按售价排序）、厂商结论、移植工作量预估
 

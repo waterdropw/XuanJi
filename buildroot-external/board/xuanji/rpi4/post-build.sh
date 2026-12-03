@@ -27,6 +27,12 @@ XUANJI_COMMON_DIR="$(dirname "$0")/../common"
 install -D -m 0755 "$XUANJI_COMMON_DIR/S50cog"          "$TARGET_DIR/etc/init.d/S50cog"
 install -D -m 0755 "$XUANJI_COMMON_DIR/cog-supervisor"  "$TARGET_DIR/usr/lib/xuanji/cog-supervisor"
 
+# 端侧启动发现/身份/入口 URL 下发（session-surface-protocol §12.1）：
+# S45 先于 S50cog 执行——等网、持久身份、loopback httpd、后台发现循环。
+# 真机不写 shu.conf：地址解析走 mDNS/DNS-SD 主路径，不预置 Shu IP
+install -D -m 0755 "$XUANJI_COMMON_DIR/S45xuanji-bootstrap" "$TARGET_DIR/etc/init.d/S45xuanji-bootstrap"
+install -D -m 0755 "$XUANJI_COMMON_DIR/xuanji-discovery"    "$TARGET_DIR/usr/lib/xuanji/xuanji-discovery"
+
 # 板载 WiFi（CYW43455, SDIO）固件路径修正：brcmfmac 在 brcm/ 下搜索
 # brcmfmac43455-sdio.{bin,clm_blob}，而 linux-firmware 的 43455 主体装在
 # cypress/ 目录（NVRAM txt 已由 BCM43XXX 提供于 brcm/ 下）——补符号链接

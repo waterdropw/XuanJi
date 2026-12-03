@@ -1,6 +1,6 @@
-# Mac mini M4 璇玑枢参考部署架构
+# 璇玑枢典型部署参考架构
 
-> 状态：2026-12-02 架构确认稿，尚未进入实现。目标环境为个人 Mac mini M4（10 核 CPU + 10 核 GPU、16GB 统一内存、256GB SSD）。
+> 状态：2026-12-02 架构确认稿，核心实现已在 Linux 完成验证。目标为典型单机边缘节点；参考资源档位为 16GB 内存、256GB 本地存储，支持 Linux 与 macOS。
 >
 > 核心决策：**采用模块化单体 Shu Core + 可替换 Agent Runtime + 可选设备集成层。默认不依赖 OpenClaw，不把 multi-agent 框架当作系统控制核心。**
 
@@ -8,7 +8,7 @@
 
 ## 1. 目标与边界
 
-目标是在一台个人 Mac mini 上运行完整璇玑枢，连接 QEMU 或真机端侧，并调用外部或本地 LLM API，实现：
+目标是在典型单机边缘节点上运行完整璇玑枢，连接 QEMU 或真机端侧，并调用外部或本地 LLM API，实现：
 
 - 设备自动注册、输入来源和设备上下文管理。
 - 热 Session、共享状态、Action 权限与审计。
@@ -22,7 +22,7 @@
 - 璇玑宸简化为独立 LLM API 服务。
 - 复杂推理默认调用最新可用的 Claude 模型，也可替换其他 OpenAI-compatible 或本地推理服务。
 - 端侧保持无 Session/UI/业务缓存。
-- Mac mini 不承担端侧 WPE 渲染，也不作为默认的大型本地模型推理节点。
+- 部署主机不承担端侧 WPE 渲染，也不作为默认的大型本地模型推理节点。
 - 第一版不引入 Kubernetes、PostgreSQL、Redis、Kafka、向量数据库或多种 Agent 框架。
 
 ## 2. 总体架构
@@ -33,7 +33,7 @@
                                 │ ModelAdapter
                                 │
 ┌───────────────────────────────┴─────────────────────────┐
-│ Mac mini：璇玑枢                                         │
+│ 单机边缘节点：璇玑枢                                   │
 │                                                         │
 │ ① Access Gateway                                        │
 │   WSS、设备注册、认证、心跳、输入接收、Surface 回执         │
@@ -202,20 +202,21 @@ LangGraph 适合显式表达 Router、领域 Agent、工具和汇总节点，并
 
 智能家居场景可将 Home Assistant 作为 ResourceAdapter，复用设备接入和 Entity 状态。Shu Core 将 `resource_target` 映射到 HA Entity，统一做权限和审计；Agent 不直接绕过 Shu Core 操作 HA。
 
-## 7. Mac mini 默认技术组合
+## 7. 典型部署技术组合
 
 | 组件 | 默认选择 | 原因 |
 |---|---|---|
-| 运行方式 | macOS 原生进程 + launchd | 避免常驻重型容器/VM 控制面 |
+| 运行方式 | 原生进程 + systemd（Linux）/ launchd（macOS） | 避免常驻重型容器/VM 控制面 |
 | Shu Core | Python + FastAPI + Pydantic | 接近现有 mock，适合严格 Schema 和 WebSocket |
 | 并发 | asyncio + 进程内事件总线 | 单边缘单节点无需独立消息中间件；产品化多节点按 edge-cloud-planning 切 NATS |
 | 数据库 | SQLite WAL | 单机、零独立服务、便于备份 |
 | Agent Runtime | 独立 Python 进程；先状态机，后 LangGraph | 易隔离、替换和约束资源 |
 | ModelAdapter | 直接 Provider/OpenAI-compatible 适配 | 第一版不增加模型网关服务 |
 | UI Snapshot | Shu Core 确定性构建 | LLM 不直接生成可执行页面 |
-| 真机入口 | Caddy 提供 HTTPS/WSS | 统一证书、超时和连接治理 |
+| 服务发现 | mDNS/DNS-SD `_xuanji-shu._tcp` | 端侧免预置 Shu 地址，支持地址变化与重连 |
+| 真机入口 | 局域网内 Shu 直接提供 WS；跨不可信网络再加 Caddy/WSS | 发现与注册优先，TLS 按部署边界引入 |
 | 日志 | JSON 结构化日志 + 轮转 | 控制 SSD 占用并便于审计 |
-| 启动恢复 | launchd KeepAlive + 自动重连 | 适合个人边缘节点长期运行 |
+| 启动恢复 | systemd/launchd 自动拉起 + 自动重连 | 适合边缘节点长期运行 |
 
 默认进程：
 
@@ -231,7 +232,61 @@ xuanji-agent
 
 只有确实需要 Home Assistant、OpenClaw 或 Linux/QEMU 环境时，才额外启动容器/虚拟机。
 
-进程内事件总线与 edge-cloud-planning 的 NATS 主选并不冲突：Mac mini 参考部署是**单边缘单节点**形态，进程内总线省掉一个常驻服务；出现多个边缘节点、或需要 Leaf Node 断连缓存/跨域互联时，按 edge-cloud-planning「状态总线 / 消息层」一节的触发条件切换 NATS——两者共享同一套 subject 命名约定，切换发生在璇玑枢内部，端侧协议不受影响。
+进程内事件总线与 edge-cloud-planning 的 NATS 主选并不冲突：典型参考部署是**单边缘单节点**形态，进程内总线省掉一个常驻服务；出现多个边缘节点、或需要 Leaf Node 断连缓存/跨域互联时，按 edge-cloud-planning「状态总线 / 消息层」一节的触发条件切换 NATS——两者共享同一套 subject 命名约定，切换发生在璇玑枢内部，端侧协议不受影响。
+
+### 7.1 局域网服务发现与监听
+
+典型局域网部署不依赖预置 Shu IP。Shu 启动时发布 mDNS/DNS-SD 服务，停止时撤销：
+
+```text
+Service: _xuanji-shu._tcp
+Port:    8000
+TXT:
+  protocol=1
+  path=/ws/v1
+  site=<站点>
+  cluster=<边缘域>
+  instance=<枢实例>
+```
+
+端侧原生启动链路执行 DHCP → DNS-SD 发现 → `/ws/v1` 注册。端侧使用仅监听 loopback 的 BusyBox httpd 托管预装壳页面，Cog 通过 `http://127.0.0.1:<port>/?ws=...` 加载并复用现有 query 传参；**不使用 WPE 下已验证不可靠的 `file://...?ws=` 路径**。发现逻辑不进入 Web 页面 JavaScript。端侧身份持久化、多实例选择和异常恢复见[Session/Surface 协议 §12.1](session-surface-protocol.md#121-服务发现自动注册与就绪)。
+
+监听边界：
+
+| 组件 | 默认范围 |
+|---|---|
+| `xuanji-shu` | 局域网设备接入时监听 `0.0.0.0:8000`；仅本机/反代场景可回到 localhost |
+| `xuanji-agent` | 始终 `127.0.0.1:8001` |
+| mDNS/DNS-SD | 仅对目标局域网发布 Shu 服务 |
+| Caddy/TLS | 跨不可信网络或有统一证书需求时引入，不是局域网发现前提 |
+| QEMU 静态地址 + socat | 仅开发/CI；真机默认使用 mDNS/DNS-SD |
+
+Shu 地址变化时端侧重连并重新解析，因此固定 DHCP 地址只是运维便利，不是协议前提。第一阶段使用单 Shu；多实例需要共享 Session/State，发现机制本身不构成高可用。
+
+发现与互连阶段的实施顺序：
+
+```text
+Shu 服务发布
+  → 端侧原生发现/bootstrap
+  → loopback httpd 与壳页面传参
+  → device_id/boot_id/last_input_seq 身份基线
+  → device.hello/device.ready 握手
+  → 重连、连接接管与心跳保活
+```
+
+本阶段验收至少覆盖：
+
+| 用例 | 通过条件 |
+|---|---|
+| 无预置 Shu IP 冷启动 | 自动发现、注册并进入 ready |
+| 设备重启 | device_id 不变，不生成重复设备 |
+| Cog 单独重启 | boot_id 不变，连接可恢复 |
+| Shu 重启/地址变化 | 自动重连或重新解析，并收到完整 Snapshot |
+| 同设备双连接 | 新连接接管，旧连接消息失效 |
+| 未发现 Shu | 系统状态页与退避重试，不显示旧业务 UI |
+| 多 Shu | 不跨 cluster/site，不随实例出现随机跳变 |
+| 灭屏保活 | v1 心跳正常，边云可主动唤醒并投递 |
+| QEMU 回退 | 静态地址 + socat 开发链路继续可用 |
 
 ## 8. 数据与存储
 
@@ -265,18 +320,18 @@ delivery_queue / audit_log
 | 一个 QEMU 端侧 | 约 1–2GB，按需启动，不默认常驻 |
 | 外部 LLM API | 不占本地模型内存，作为第一版默认 |
 | 本地小模型 | 仅按需评估 3B–8B 量化模型，同时关闭不必要重负载 |
-| macOS 与日常进程 | 保留足够系统和交互余量，不以全部 16GB 作为可分配预算 |
+| 宿主 OS 与日常进程 | 保留足够系统和交互余量，不以全部 16GB 作为可分配预算 |
 
-16GB 可以运行部分量化小模型，但模型、KV Cache、macOS、Shu 和 QEMU 同时运行会明显压缩余量。14B 及更高级别不作为这套个人节点的默认保障能力。
+16GB 可以运行部分量化小模型，但模型、KV Cache、宿主 OS、Shu 和 QEMU 同时运行会明显压缩余量。14B 及更高级别不作为典型单机节点的默认保障能力。
 
-Mac mini 建议使用有线网络、固定 DHCP 地址，并防止主机进入会中断 WebSocket 的系统睡眠；显示器可独立休眠。
+部署主机建议使用有线网络、固定 DHCP 地址，并防止主机进入会中断 WebSocket 的系统睡眠；显示器可独立休眠。
 
 ## 10. 安全与失效处理
 
 - LLM API Key 不进入仓库、日志、端侧或 Agent 可访问的任意工具环境。
 - 发往外部模型的设备、位置和用户数据最小化并脱敏。
 - 管理接口、SQLite 和 Agent 内部接口只监听 localhost。
-- 真机控制通道使用认证和 WSS。
+- 可信局域网内可使用 WS；跨不可信网络时控制通道必须使用认证和 WSS。
 - 非结构化或校验失败的模型输出不得触发动作。
 - Agent 超时、取消或迟到结果通过 `run_id/input_seq/view_rev` 防止串场。
 - LLM/Agent 不可用时，Shu Core 继续提供直接控制、状态查询、系统 UI、灭屏和基本事件投递。
@@ -286,7 +341,7 @@ Mac mini 建议使用有线网络、固定 DHCP 地址，并防止主机进入�
 
 ### 阶段 1：单端垂直闭环
 
-一个 QEMU 端侧 + Mac mini Shu Core + 一个外部 LLM API + 单 Agent Runtime：
+一个 QEMU 端侧 + 单机 Shu Core + 一个外部 LLM API + 单 Agent Runtime：
 
 1. 自动注册与 `device.ready`。
 2. 输入上报和受约束 AgentDecision。
@@ -321,7 +376,7 @@ Mac mini 建议使用有线网络、固定 DHCP 地址，并防止主机进入�
 
 > **系统基座是薄而确定的 Shu Core；Agent 是可替换的决策插件；模型是独立推理服务；设备集成框架只承担资源适配。**
 
-最适合这台 Mac mini 的默认组合是：**FastAPI 模块化单体 + SQLite + 独立单 Agent Worker + 外部 LLM API**。复杂任务出现后引入 LangGraph；OpenClaw 只通过同一 Agent 契约做 Sidecar 验证。
+典型单机部署的默认组合是：**FastAPI 模块化单体 + SQLite + 独立单 Agent Worker + 外部 LLM API**。复杂任务出现后引入 LangGraph；OpenClaw 只通过同一 Agent 契约做 Sidecar 验证。
 
 ## 附录 A：框架资料 Sources
 

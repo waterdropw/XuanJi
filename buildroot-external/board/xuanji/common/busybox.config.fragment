@@ -1,7 +1,13 @@
 # 璇玑OS busybox 配置片段（叠加在 buildroot 默认 busybox.config 上）
 # qemu-aarch64 与 rpi4 共用（BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES）
 
-# fstab 挂载解析 UUID=/LABEL= 语法（依赖 volume_id）：
+# fstab 挂载解析 UUID=/LABEL= 语法（依赖 volume_id）
 # A/B 布局的 data 分区 fstab 用 UUID= 挂载（busybox mount 默认不认
 # PARTUUID=/UUID=，M3 演练踩坑：/data 一直挂不上）
 CONFIG_FEATURE_MOUNT_LABEL=y
+
+# 本地壳页面通道（session-surface-protocol §12.1）：S45 bootstrap 起
+# BusyBox httpd 仅监听 127.0.0.1:8088 托管壳页面，Cog 经
+# http://127.0.0.1:8088/?ws=... 加载——禁用 WPE 下 query 不可靠的
+# file://...?ws= 路径
+CONFIG_HTTPD=y

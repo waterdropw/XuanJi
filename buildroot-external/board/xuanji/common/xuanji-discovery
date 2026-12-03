@@ -1,0 +1,107 @@
+#!/bin/sh
+# 璇玑OS：原生发现循环（session-surface-protocol §12.1 前置条件 2）
+#
+# 两种模式：
+#   xuanji-discovery once    解析一次并写入口 URL 后退出（S45 首启串行
+#                            调用；S50cog start 直接读到 URL，启动期
+#                            不产生 restart——与 S50 start 并发 restart
+#                            会误杀新 supervisor，历史坑）
+#   xuanji-discovery         后台循环（S45 spawn）：地址变化（运行期
+#                            Shu 迁移/地址重解析）才写 URL 并重启 Cog；
+#                            未发现 Shu 时不写 URL、不清旧 URL，指数退避
+#
+# URL：http://127.0.0.1:8088/?ws=ws://<addr>/ws/v1&device=<id>&boot=<bid>
+# （loopback httpd + ?ws= 传参；禁用 WPE 下 query 不可靠的 file://...?ws=）
+#
+# 解析顺序（稳定优先级，避免多实例跳变）：
+#   1. /etc/xuanji/shu.conf 的 SHU_ADDR=host:port（运维静态回退，
+#      QEMU 由 post-build 写入 10.0.2.2:8000——slirp 不支持多播）
+#   2. avahi-browse 解析 _xuanji-shu._tcp（真机主路径；校验 TXT
+#      protocol=1 与 path=/ws/v1，不匹配的实例不选）
+#   3. 均不可得 → 未发现，退避重试
+
+CONF="/etc/xuanji/shu.conf"
+MDNS_TYPE="_xuanji-shu._tcp"
+URL_FILE="/tmp/xuanji-url"
+RUN_DIR="/run/xuanji"
+LOOP_PID_FILE="$RUN_DIR/discovery.pid"
+
+log() { echo "xuanji-discovery: $*" >&2; }
+
+# 解析璇玑枢 "host:port"，未发现时输出空。结果只取第一个匹配实例
+# （单 Shu 阶段；运行中不因新实例出现而跳变——地址命中即短路返回）。
+resolve_shu() {
+    # 1) 运维静态回退
+    if [ -f "$CONF" ]; then
+        addr="$(sed -n 's/^SHU_ADDR=//p' "$CONF" | head -n 1)"
+        if [ -n "$addr" ]; then
+            echo "$addr"; return 0
+        fi
+    fi
+    # 2) mDNS/DNS-SD（真机主路径；qemu slirp 无多播，avahi 不在则跳过）
+    if command -v avahi-browse >/dev/null 2>&1; then
+        # -rpt: resolve+terminate 一次性扫描；末列 TXT kv 校验协议
+        avahi-browse -rpt -t "$MDNS_TYPE" 2>/dev/null |
+        while IFS=';' read -r _ _ _ _ stype _ _ hostip port txt; do
+            [ "$stype" = "$MDNS_TYPE" ] || continue
+            case "$txt" in
+                *protocol=1*path=/ws/v1*) echo "$hostip:$port"; exit 0 ;;
+            esac
+        done | head -n 1
+        return 0
+    fi
+    # 3) 未发现
+    return 0
+}
+
+# 写入口 URL。仅在内容变化时写文件并返回 0（视为"地址变化"），
+# 未变化返回 1——调用方据此决定是否重启 Cog。
+write_url() {
+    addr="$1"
+    device_id="$(cat "$RUN_DIR/device_id" 2>/dev/null || echo unknown)"
+    boot_id="$(cat "$RUN_DIR/boot_id" 2>/dev/null || echo boot-unknown)"
+    url="http://127.0.0.1:8088/?ws=ws://${addr}/ws/v1&device=${device_id}&boot=${boot_id}"
+    if [ "$(cat "$URL_FILE" 2>/dev/null)" = "$url" ]; then
+        return 1
+    fi
+    printf '%s\n' "$url" > "$URL_FILE"
+    log "入口 URL 已下发（璇玑枢 $addr）"
+    return 0
+}
+
+mkdir -p "$RUN_DIR"
+
+if [ "$1" = "once" ]; then
+    addr="$(resolve_shu)"
+    if [ -n "$addr" ]; then
+        write_url "$addr"
+    else
+        log "首启未发现璇玑枢，交后台发现循环退避重试"
+    fi
+    exit 0
+fi
+
+# -- 后台循环模式 -----------------------------------------------------------
+if [ -f "$LOOP_PID_FILE" ] && kill -0 "$(cat "$LOOP_PID_FILE")" 2>/dev/null; then
+    log "发现循环已在运行"
+    exit 0
+fi
+echo $$ > "$LOOP_PID_FILE"
+
+delay=1
+while :; do
+    addr="$(resolve_shu)"
+    if [ -n "$addr" ]; then
+        if write_url "$addr"; then
+            # 运行期地址变化（含首启未发现后的首次命中）：重启 Cog 使
+            # 新 URL 生效。Cog 自身的断线退避负责同一地址内的重连
+            /etc/init.d/S50cog restart >/dev/null 2>&1
+        fi
+        delay=1                      # 已命中：恢复短周期，及时感知地址变化
+    else
+        log "未发现璇玑枢，${delay}s 后重试"
+        delay=$(( delay * 2 ))
+        [ "$delay" -gt 60 ] && delay=60
+    fi
+    sleep "$delay"
+done

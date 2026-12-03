@@ -127,3 +127,10 @@ BR2_PACKAGE_HOST_KMOD_XZ=y
 
 # 不生成 tar/cpio，缩短构建时间
 # BR2_TARGET_ROOTFS_TAR is not set
+
+# 真机服务发现主路径（session-surface-protocol §12.1）：Avahi mDNS/DNS-SD
+# 解析璇玑枢发布的 _xuanji-shu._tcp。avahi-browse 随 daemon 安装；
+# dbus 为 avahi 的依赖。QEMU 目标不编入（slirp 无多播，走静态回退）
+BR2_PACKAGE_DBUS=y
+BR2_PACKAGE_AVAHI=y
+BR2_PACKAGE_AVAHI_DAEMON=y

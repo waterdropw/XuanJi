@@ -8,7 +8,7 @@ BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke mock menuconfig linux-menuconfig clean distclean docker docker-run docker-shell
+.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run agent-run e2e-shu
 
 buildroot:
 	@[ -d $(BUILDROOT_DIR)/.git ] || git clone --depth 1 --branch $(BUILDROOT_VERSION) \
@@ -47,17 +47,25 @@ docker-shell:
 smoke:
 	./scripts/docker-build.sh ./scripts/smoke.sh
 
-# M2：璇玑宸 mock（宿主机起 HTTP+WebSocket，guest 经 10.0.2.2 直连；
-# 终端会打印建连/op 落库/cmd 回执延迟，即“指令下发 <200ms”验收实测）
-MOCK_PORT ?= 8080
-mock:
-	PORT=$(MOCK_PORT) python3 scripts/chen-mock.py
+# 璇玑枢全链路 e2e：宿主璇玑枢+Agent ↔ QEMU 端侧（注册/下发/触控闭环/重放/灭屏）
+e2e-shu:
+	./scripts/e2e-shu.sh
 
 menuconfig: $(BUILDROOT_DIR)/.config
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) menuconfig
 
 linux-menuconfig: $(BUILDROOT_DIR)/.config
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) linux-menuconfig
+
+# Shu 垂直切片（宿主机 Python 服务，uv 管理，独立于 Buildroot 目标）
+shu-test:
+	uv run --project shu pytest -q
+
+shu-run:
+	uv run --project shu xuanji-shu
+
+agent-run:
+	uv run --project shu xuanji-agent
 
 clean:
 	-$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) clean
