@@ -8,7 +8,7 @@ BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run agent-run e2e-shu
+.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run agent-run test-offline model-contract-test e2e-shu e2e-dual
 
 buildroot:
 	@[ -d $(BUILDROOT_DIR)/.git ] || git clone --depth 1 --branch $(BUILDROOT_VERSION) \
@@ -51,6 +51,8 @@ smoke:
 e2e-shu:
 	./scripts/e2e-shu.sh
 
+e2e-dual: e2e-shu
+
 menuconfig: $(BUILDROOT_DIR)/.config
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) menuconfig
 
@@ -59,13 +61,21 @@ linux-menuconfig: $(BUILDROOT_DIR)/.config
 
 # Shu 垂直切片（宿主机 Python 服务，uv 管理，独立于 Buildroot 目标）
 shu-test:
-	uv run --project shu pytest -q
+	uv run --locked --project shu pytest -q -m 'not real_model' shu/tests
+
+test-offline: shu-test
+	node --test scripts/test-shell.js
+
+MODEL_CONTRACT_OUTPUT ?= $(if $(SHU_MODEL_CONTRACT_OUTPUT),$(SHU_MODEL_CONTRACT_OUTPUT),output/model-contract)
+model-contract-test:
+	mkdir -p "$(MODEL_CONTRACT_OUTPUT)"
+	SHU_MODEL_CONTRACT_OUTPUT="$(MODEL_CONTRACT_OUTPUT)" uv run --locked --project shu pytest -q -m real_model shu/tests/test_real_model_contract.py
 
 shu-run:
-	uv run --project shu xuanji-shu
+	uv run --locked --project shu xuanji-shu
 
 agent-run:
-	uv run --project shu xuanji-agent
+	uv run --locked --project shu xuanji-agent
 
 clean:
 	-$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) clean

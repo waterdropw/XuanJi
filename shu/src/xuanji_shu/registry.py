@@ -44,19 +44,19 @@ class DeviceRegistry:
             "location_ref": hello.location_ref or UNASSIGNED_LOCATION,
             "protocol_ver": hello.protocol_ver,
         }
-        policy = self._initial_display_policy(hello.surfaces)
+        policy = self._initial_display_policy(hello.device_id, hello.surfaces)
         if policy is not None:
             ready["display_policy"] = policy
         return ready
 
-    def _initial_display_policy(self, surfaces: list[str]) -> str | None:
+    def _initial_display_policy(self, device_id: str, surfaces: list[str]) -> str | None:
         """Current display state of the device's primary surface.
 
         ``None`` when the surface was never displayed: the device shows
         its preinstalled system page until the cloud decides otherwise.
         """
         for surface_id in surfaces:
-            view = self._store.get_surface_view(surface_id)
+            view = self._store.get_surface_view(device_id, surface_id)
             if view is not None:
                 return view["display"]
         return None

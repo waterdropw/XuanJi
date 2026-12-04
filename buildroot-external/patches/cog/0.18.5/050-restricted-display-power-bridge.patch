@@ -1,0 +1,337 @@
+From: XuanJi maintainers
+Subject: [PATCH] drm: restricted shell DPMS bridge without suspending WebKit
+
+Expose xuanjiPower.postMessage('off'|'on') only to the local top-level
+shell. Register the native handler in an isolated world and relay fixed
+strings from a top-frame-only facade, so arbitrary remote frames cannot
+use the native channel. Recheck the current URI in the UI process.
+
+Use Cog's existing DRM master fd, never a shell command. Drain pending
+flips before DPMS off; acknowledge and release exported frames while off
+without changing WebView visibility or stopping WebKit/WebSocket. Restore
+DPMS on navigation and normal teardown. No physical-power claim is made:
+success means the connector DPMS ioctl succeeded, not measured power.
+Reject virtio's synthetic DPMS as unsupported; the shell owns black
+fallback. Enable explicitly with COG_XUANJI_POWER_BRIDGE=1.
+
+--- a/platform/drm/cog-drm-renderer.h
++++ b/platform/drm/cog-drm-renderer.h
+@@ -19,6 +19,10 @@
+ struct _CogDrmRenderer {
+     const char *name;
+ 
++    /* Keep WebKit frame acknowledgements alive while connector DPMS is off. */
++    bool display_off;
++    bool frame_pending;
++
+     bool (*initialize)(CogDrmRenderer *, GError **);
+     void (*destroy)(CogDrmRenderer *);
+ 
+--- a/platform/drm/cog-drm-modeset-renderer.c
++++ b/platform/drm/cog-drm-modeset-renderer.c
+@@ -472,12 +472,19 @@
+ 
+     if (ret)
+         g_warning("failed to schedule a page flip: %s", g_strerror(errno));
++    else
++        self->base.frame_pending = true;
+ }
+ 
+ static void
+ on_export_buffer_resource(void *data, struct wl_resource *buffer_resource)
+ {
+     CogDrmModesetRenderer *self = data;
++    if (self->base.display_off) {
++        wpe_view_backend_exportable_fdo_dispatch_release_buffer(self->exportable, buffer_resource);
++        wpe_view_backend_exportable_fdo_dispatch_frame_complete(self->exportable);
++        return;
++    }
+     struct buffer_object  *buffer = drm_buffer_for_resource(self, buffer_resource);
+     if (buffer) {
+         buffer->export.resource = buffer_resource;
+@@ -507,6 +514,11 @@
+ on_export_dmabuf_resource(void *data, struct wpe_view_backend_exportable_fdo_dmabuf_resource *dmabuf_resource)
+ {
+     CogDrmModesetRenderer *self = data;
++    if (self->base.display_off) {
++        wpe_view_backend_exportable_fdo_dispatch_release_buffer(self->exportable, dmabuf_resource->buffer_resource);
++        wpe_view_backend_exportable_fdo_dispatch_frame_complete(self->exportable);
++        return;
++    }
+ 
+     struct buffer_object *buffer = drm_buffer_for_resource(self, dmabuf_resource->buffer_resource);
+     if (buffer) {
+@@ -547,6 +559,11 @@
+ on_export_shm_buffer(void *data, struct wpe_fdo_shm_exported_buffer *exported_buffer)
+ {
+     CogDrmModesetRenderer *self = data;
++    if (self->base.display_off) {
++        wpe_view_backend_exportable_fdo_dispatch_release_shm_exported_buffer(self->exportable, exported_buffer);
++        wpe_view_backend_exportable_fdo_dispatch_frame_complete(self->exportable);
++        return;
++    }
+ 
+     struct wl_resource   *exported_resource = wpe_fdo_shm_exported_buffer_get_resource(exported_buffer);
+     struct wl_shm_buffer *exported_shm_buffer = wpe_fdo_shm_exported_buffer_get_shm_buffer(exported_buffer);
+@@ -575,6 +592,7 @@
+     CogDrmModesetRenderer *self = ((FlipHandlerData *) data)->renderer;
+     struct buffer_object  *buffer = ((FlipHandlerData *) data)->buffer;
+     g_slice_free(FlipHandlerData, data);
++    self->base.frame_pending = false;
+ 
+     if (self->committed_buffer) {
+         struct buffer_object *buffer = self->committed_buffer;
+--- a/platform/drm/cog-drm-gles-renderer.c
++++ b/platform/drm/cog-drm-gles-renderer.c
+@@ -69,6 +69,11 @@
+ cog_drm_gles_renderer_handle_egl_image(void *data, struct wpe_fdo_egl_exported_image *image)
+ {
+     CogDrmGlesRenderer *self = data;
++    if (self->base.display_off) {
++        wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(self->exportable, image);
++        wpe_view_backend_exportable_fdo_dispatch_frame_complete(self->exportable);
++        return;
++    }
+ 
+     if (!eglMakeCurrent(self->egl_display, self->egl_surface, self->egl_surface, self->egl_context)) {
+         g_critical("%s: Cannot activate EGL context for rendering (%#04x)", __func__, eglGetError());
+@@ -145,12 +150,14 @@
+         g_warning("%s: Cannot schedule page flip (%s)", __func__, g_strerror(errno));
+         return;
+     }
++    self->base.frame_pending = true;
+ }
+ 
+ static void
+ cog_drm_gles_renderer_handle_page_flip(int fd, unsigned frame, unsigned sec, unsigned usec, void *data)
+ {
+     CogDrmGlesRenderer *self = data;
++    self->base.frame_pending = false;
+ 
+     if (self->current_bo) {
+         uint32_t fb_id = GPOINTER_TO_INT(gbm_bo_get_user_data(self->current_bo));
+--- a/platform/drm/cog-platform-drm.c
++++ b/platform/drm/cog-platform-drm.c
+@@ -82,6 +82,7 @@
+     CogGLRendererRotation  rotation;
+     GList                 *rotatable_input_devices;
+     bool                   use_gles;
++    guint                  power_source;
+ };
+ 
+ enum {
+@@ -1511,6 +1512,8 @@
+     return TRUE;
+ }
+ 
++static gboolean xuanji_power_dpms(gboolean off, const char **mode);
++
+ static void
+ cog_drm_platform_finalize(GObject *object)
+ {
+@@ -1518,6 +1521,10 @@
+ 
+     g_idle_remove_by_data(&wpe_view_data);
+ 
++    if (self->renderer && self->renderer->display_off) {
++        const char *mode;
++        xuanji_power_dpms(FALSE, &mode);
++    }
+     g_clear_pointer(&self->renderer, cog_drm_renderer_destroy);
+ 
+     clear_glib();
+@@ -1560,9 +1567,194 @@
+ }
+ #endif /* HAVE_REFRESH_RATE_HANDLING */
+ 
++/* The native channel exists only in an isolated world. A top-frame-only
++ * facade forwards fixed strings through the shared DOM, never through shell
++ * commands. Remote subframes have no native channel and cannot dispatch on
++ * the top document across origins. Validate again in the UI process. */
++#define XUANJI_POWER_WORLD "xuanji-power-private"
++#define XUANJI_POWER_EVENT "xuanji-power-request"
++
++static gboolean
++xuanji_power_uri_allowed(const char *uri)
++{
++    if (!uri)
++        return FALSE;
++    const char *http = "http://127.0.0.1:8088";
++    if (g_str_has_prefix(uri, http)) {
++        const char *path = uri + strlen(http);
++        return !*path || *path == '?' || *path == '#' ||
++               (*path == '/' && (!path[1] || path[1] == '?' || path[1] == '#')) ||
++               (g_str_has_prefix(path, "/index.html") &&
++                (!path[11] || path[11] == '?' || path[11] == '#'));
++    }
++    const char *file = "file:///usr/share/xuanji/shell/index.html";
++    return g_str_has_prefix(uri, file) &&
++           (!uri[strlen(file)] || uri[strlen(file)] == '?' || uri[strlen(file)] == '#');
++}
++
++static gboolean
++xuanji_power_dpms(gboolean off, const char **mode)
++{
++    *mode = "unsupported";
++    if (drm_data.fd < 0 || !drm_data.connector.obj_id)
++        return FALSE;
++
++    /* virtio's synthetic legacy DPMS property does not power down a physical
++     * display. Never report it as successful power saving. */
++    drmVersionPtr version = drmGetVersion(drm_data.fd);
++    if (!version)
++        return FALSE;
++    gboolean virtio = version->name && g_str_has_prefix(version->name, "virtio");
++    drmFreeVersion(version);
++    if (virtio)
++        return FALSE;
++
++    drmModeObjectProperties *props = drmModeObjectGetProperties(
++        drm_data.fd, drm_data.connector.obj_id, DRM_MODE_OBJECT_CONNECTOR);
++    if (!props)
++        return FALSE;
++    uint32_t dpms = 0;
++    for (uint32_t i = 0; i < props->count_props; ++i) {
++        drmModePropertyRes *prop = drmModeGetProperty(drm_data.fd, props->props[i]);
++        if (!prop)
++            continue;
++        if (!strcmp(prop->name, "DPMS") && (prop->flags & DRM_MODE_PROP_ENUM) &&
++            !(prop->flags & DRM_MODE_PROP_IMMUTABLE))
++            dpms = prop->prop_id;
++        drmModeFreeProperty(prop);
++        if (dpms)
++            break;
++    }
++    drmModeFreeObjectProperties(props);
++    if (!dpms)
++        return FALSE;
++    *mode = "dpms";
++    int ret = drmModeConnectorSetProperty(drm_data.fd, drm_data.connector.obj_id, dpms,
++                                         off ? DRM_MODE_DPMS_OFF : DRM_MODE_DPMS_ON);
++    if (ret)
++        g_warning("xuanji-power: DPMS %s failed: %s", off ? "off" : "on", g_strerror(errno));
++    return ret == 0;
++}
++
++typedef struct {
++    CogDrmPlatform *platform;
++    WebKitWebView *view;
++    gboolean off;
++    guint attempts;
++} XuanjiPowerRequest;
++
++static void
++xuanji_power_request_free(gpointer data)
++{
++    XuanjiPowerRequest *request = data;
++    g_object_unref(request->view);
++    g_object_unref(request->platform);
++    g_free(request);
++}
++
++static gboolean
++xuanji_power_apply(gpointer data)
++{
++    XuanjiPowerRequest *request = data;
++    CogDrmPlatform *self = request->platform;
++    if (!xuanji_power_uri_allowed(webkit_web_view_get_uri(request->view))) {
++        self->power_source = 0;
++        return G_SOURCE_REMOVE;
++    }
++    /* Drain an outstanding flip before DPMS disables its vblank source.
++     * Bounded wait: a broken renderer must not block the WebSocket/main loop. */
++    if (self->renderer && self->renderer->frame_pending && ++request->attempts < 100)
++        return G_SOURCE_CONTINUE;
++    const char *mode = self->renderer ? "busy" : "unsupported";
++    gboolean success = self->renderer && !self->renderer->frame_pending && xuanji_power_dpms(request->off, &mode);
++    if (success)
++        self->renderer->display_off = request->off;
++    g_message("xuanji-power: display=%s mode=%s success=%s", request->off ? "off" : "on",
++              mode, success ? "true" : "false");
++    g_autofree char *script = g_strdup_printf(
++        "window.dispatchEvent(new CustomEvent('xuanji-power',{detail:{display:'%s',mode:'%s',success:%s}}));",
++        request->off ? "off" : "on", mode, success ? "true" : "false");
++    webkit_web_view_evaluate_javascript(request->view, script, -1, NULL, NULL, NULL, NULL, NULL);
++    self->power_source = 0;
++    return G_SOURCE_REMOVE;
++}
++
++static void
++xuanji_power_message(WebKitUserContentManager *manager, JSCValue *value, WebKitWebView *view)
++{
++    if (!xuanji_power_uri_allowed(webkit_web_view_get_uri(view)) || !jsc_value_is_string(value))
++        return;
++    g_autofree char *command = jsc_value_to_string(value);
++    if (strcmp(command, "off") && strcmp(command, "on"))
++        return;
++    CogDrmPlatform *self = COG_DRM_PLATFORM(cog_platform_get_default());
++    if (self->power_source)
++        g_source_remove(self->power_source);
++    XuanjiPowerRequest *request = g_new0(XuanjiPowerRequest, 1);
++    request->platform = g_object_ref(self);
++    request->view = g_object_ref(view);
++    request->off = !strcmp(command, "off");
++    self->power_source = g_timeout_add_full(G_PRIORITY_DEFAULT, 10, xuanji_power_apply,
++                                            request, xuanji_power_request_free);
++}
++
++static void
++xuanji_power_load_changed(WebKitWebView *view, WebKitLoadEvent event, CogDrmPlatform *self)
++{
++    if (event != WEBKIT_LOAD_STARTED)
++        return;
++    if (self->power_source) {
++        g_source_remove(self->power_source);
++        self->power_source = 0;
++    }
++    /* Never leave a subsequent (possibly untrusted) document with output off. */
++    if (self->renderer && self->renderer->display_off) {
++        const char *mode;
++        if (xuanji_power_dpms(FALSE, &mode))
++            self->renderer->display_off = false;
++    }
++}
++
+ static void
+ cog_drm_platform_init_web_view(CogPlatform *platform, WebKitWebView *view)
+ {
++    if (g_strcmp0(g_getenv("COG_XUANJI_POWER_BRIDGE"), "1") == 0) {
++        static const char guard[] =
++            "if(window!==window.top)return;"
++            "const u=new URL(location.href);"
++            "if(!((u.origin==='http://127.0.0.1:8088'&&(u.pathname==='/'||u.pathname==='/index.html'))||"
++            "(u.protocol==='file:'&&u.hostname===''&&u.pathname==='/usr/share/xuanji/shell/index.html')))return;";
++        g_autofree char *relay = g_strconcat(
++            "(()=>{", guard,
++            "document.addEventListener('" XUANJI_POWER_EVENT "',e=>{"
++            "if(e.detail==='off'||e.detail==='on')window.webkit.messageHandlers.xuanjiPower.postMessage(e.detail);});})();", NULL);
++        g_autofree char *facade = g_strconcat(
++            "(()=>{", guard,
++            "const w=window.webkit||(window.webkit={});"
++            "const h=w.messageHandlers||(w.messageHandlers={});"
++            "Object.defineProperty(h,'xuanjiPower',{value:Object.freeze({postMessage(v){"
++            "if(v==='off'||v==='on')document.dispatchEvent(new CustomEvent('" XUANJI_POWER_EVENT "',{detail:v}));"
++            "}})});})();", NULL);
++        WebKitUserContentManager *manager = webkit_web_view_get_user_content_manager(view);
++        gulong handler = g_signal_connect_object(manager, "script-message-received::xuanjiPower",
++                                                  G_CALLBACK(xuanji_power_message), view, 0);
++        if (webkit_user_content_manager_register_script_message_handler(manager, "xuanjiPower", XUANJI_POWER_WORLD)) {
++            WebKitUserScript *script = webkit_user_script_new_for_world(relay,
++                WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
++                XUANJI_POWER_WORLD, NULL, NULL);
++            webkit_user_content_manager_add_script(manager, script);
++            webkit_user_script_unref(script);
++            script = webkit_user_script_new(facade, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
++                                            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
++            webkit_user_content_manager_add_script(manager, script);
++            webkit_user_script_unref(script);
++            g_signal_connect_object(view, "load-changed", G_CALLBACK(xuanji_power_load_changed), platform, 0);
++            g_message("xuanji-power: restricted DPMS bridge enabled (virtio unsupported)");
++        } else {
++            g_signal_handler_disconnect(manager, handler);
++            g_warning("xuanji-power: could not register isolated handler");
++        }
++    }
+     wpe_view_backend_dispatch_set_device_scale_factor(wpe_view_data.backend, drm_data.device_scale);
+ 
+ #if HAVE_REFRESH_RATE_HANDLING

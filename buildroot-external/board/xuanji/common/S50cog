@@ -1,64 +1,124 @@
 #!/bin/sh
-# 璇玑OS：拉起 Cog 全屏容器（M1 验收：10 秒内全屏显示壳页面）
-#
-# 入口 URL 优先级（对应 docs/architecture.md "启动与运行时"）：
-#   1. /tmp/xuanji-url      —— 调试期临时指定
-#   2. 本地缓存壳页面        —— 默认（M2 起改为云端下发 + 本地兜底）
-#
-# 崩溃恢复（docs/architecture.md "运行时韧性"）：
-#   Cog 由 /usr/lib/xuanji/cog-supervisor 监督循环拉起——崩溃自动重启，
-#   连续失败 5 次降级到本地壳页面，健康运行 5 分钟后自动恢复真实 URL。
-#
-# 本脚本由 board/xuanji/*/post-build.sh 复制进 target（QEMU 与 rpi4 等目标
-# 共用，勿在 rootfs-overlay 里各留一份，避免漂移）。
-
-DAEMON="cog"
+# Cog lifecycle: serialize init actions, verify script identity and process
+# start time, and wait for the supervisor's own readiness record.
 SUPERVISOR="/usr/lib/xuanji/cog-supervisor"
+PIDFILE=/run/cog.pid
+
+# /proc starttime distinguishes a reused PID from the original process.
+identity() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -gt 1 ] || return 1
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    set -- ${stat##*) }
+    [ "$1" != Z ] || return 1
+    shift 19
+    printf '%s\n' "$1"
+}
+
+is_supervisor() {
+    # Filter with a shell builtin before spawning tr for every kernel thread.
+    read -r name 2>/dev/null < "/proc/$1/comm" || return 1
+    [ "$name" = sh ] || return 1
+    args=$(tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline") || return 1
+    [ "$args" = "/bin/sh $SUPERVISOR " ]
+}
+
+supervisors() {
+    for proc in /proc/[0-9]*; do
+        pid=${proc##*/}
+        is_supervisor "$pid" && identity "$pid" >/dev/null && printf '%s\n' "$pid"
+    done
+    return 0
+}
+
+# Signal only the same process incarnation; zombies are not running services.
+terminate() {
+    pid=$1
+    token=$(identity "$pid") || return 0
+    kill -TERM "$pid" 2>/dev/null || return 0
+    n=0
+    while [ "$(identity "$pid")" = "$token" ] && [ "$n" -lt 50 ]; do
+        sleep 0.1
+        n=$((n + 1))
+    done
+    if [ "$(identity "$pid")" = "$token" ]; then
+        kill -KILL "$pid" 2>/dev/null
+        n=0
+        while [ "$(identity "$pid")" = "$token" ] && [ "$n" -lt 20 ]; do
+            sleep 0.1
+            n=$((n + 1))
+        done
+    fi
+    [ "$(identity "$pid")" != "$token" ]
+}
 
 start() {
-    printf 'Starting %s: ' "$DAEMON"
-
-    if [ ! -x "$SUPERVISOR" ]; then
-        echo "FAIL ($SUPERVISOR 不存在)"; exit 1
+    printf 'Starting cog: '
+    [ -x "$SUPERVISOR" ] || { echo "FAIL (missing supervisor)"; return 1; }
+    running=$(supervisors)
+    if [ -n "$running" ]; then
+        set -- $running
+        if [ "$#" != 1 ]; then
+            echo "FAIL (multiple supervisors; stop required)"
+            return 1
+        fi
+        # Recover a missing/stale record without launching another loop.
+        printf '%s %s\n' "$1" "$(identity "$1")" > "$PIDFILE"
+        echo "already running (supervisor $1)"
+        return 0
     fi
-
-    # M1/M2 调试目标默认打开 inspector（QEMU 经 hostfwd、真机经 :9222
-    # 与 CI 冒烟探活）；量产 defconfig 移除本行——inspector 是远程 JS
-    # 调试通道，量产开启等于留后门（见架构文档安全基线）
-    touch /tmp/xuanji-debug
-
-    # 监督循环在后台 (-b) 运行，pidfile 记录的是 supervisor 进程
-    start-stop-daemon -S -b -m -p /run/cog.pid -x /bin/sh -- "$SUPERVISOR"
-    echo "OK"
+    rm -f "$PIDFILE" /run/cog.stop
+    # Inspector opt-in is owned by the development driver, never init.
+    # No -m: the supervisor writes PID + starttime only after its singleton
+    # lock is held. Close the init lock in the child or later stop deadlocks.
+    if ! start-stop-daemon -S -b -p "$PIDFILE" -x /bin/sh -- "$SUPERVISOR" 8>&-; then
+        echo "FAIL (launcher)"
+        return 1
+    fi
+    n=0
+    while [ "$n" -lt 50 ]; do
+        if read -r pid token 2>/dev/null < "$PIDFILE" &&
+           is_supervisor "$pid" && [ "$(identity "$pid")" = "$token" ]; then
+            echo "OK (supervisor $pid)"
+            return 0
+        fi
+        sleep 0.1
+        n=$((n + 1))
+    done
+    echo "FAIL (supervisor did not become ready)"
+    return 1
 }
 
 stop() {
-    printf 'Stopping %s: ' "$DAEMON"
-    # 先置停止标记让监督循环自然退出
+    printf 'Stopping cog: '
     touch /run/cog.stop
-    start-stop-daemon -K -p /run/cog.pid
-    # 等监督循环真正退出再清标记：start 立即拉起的新 supervisor 若读
-    # 到残留 stop 标记会当场退出（启动期 restart 竞态踩坑）
-    i=0
-    while [ "$i" -lt 10 ]; do
-        start-stop-daemon -K -p /run/cog.pid >/dev/null 2>&1 || break
-        sleep 0.5
-        i=$((i + 1))
+    failed=0
+    # Discover by exact script argv too: stale/missing PID files cannot leave
+    # a second supervision loop behind. Never signal an arbitrary /bin/sh.
+    for pid in $(supervisors); do
+        terminate "$pid" || failed=1
     done
-    # 杀残余 cog 并等 DRM 释放（旧 cog 未退出时新 cog 抢 DRM 失败）
-    start-stop-daemon -K -x /usr/bin/cog
-    i=0
-    while [ "$i" -lt 20 ] && pidof cog >/dev/null 2>&1; do
-        sleep 0.5
-        i=$((i + 1))
+    # Recover Cog orphaned by the old, untrapped supervisor. Match executable,
+    # not a PID file or a generic shell; new supervisor normally reaps it.
+    for proc in /proc/[0-9]*; do
+        [ "$(readlink "$proc/exe" 2>/dev/null)" = /usr/bin/cog ] || continue
+        terminate "${proc##*/}" || failed=1
     done
-    rm -f /run/cog.stop
+    if [ "$failed" != 0 ] || [ -n "$(supervisors)" ]; then
+        echo "FAIL (processes remain; restart inhibited)"
+        return 1
+    fi
+    rm -f "$PIDFILE" /run/cog.stop
     echo "OK"
 }
 
+# flock is enabled in the target BusyBox. Locks are released by the kernel,
+# including on crashes; concurrent discovery/manual restart cannot interleave.
+exec 8>/run/cog-init.lock
+flock -x 8 || exit 1
 case "$1" in
     start) start ;;
     stop) stop ;;
-    restart) stop; sleep 1; start ;;
+    restart) stop && start ;;
     *) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
 esac

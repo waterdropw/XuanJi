@@ -108,7 +108,7 @@ async def test_handle_input_rejects_event_from_foreign_device():
         {"type": "input.rejected", "event_id": "e1", "reason": "device_mismatch"}
     ]
     # no surface state was written for the rejected input
-    assert orch.snapshot("main") is None
+    assert orch.snapshot("panel-1", "main") is None
 
 
 @pytest.mark.asyncio
@@ -117,7 +117,7 @@ async def test_handle_input_rejects_event_from_foreign_boot():
     orch.register(HELLO, "c1")
     messages = await orch.handle_input(event(boot_id="b2"), connection_id="c1")
     assert messages[0]["reason"] == "device_mismatch"
-    assert orch.snapshot("main") is None
+    assert orch.snapshot("panel-1", "main") is None
 
 
 @pytest.mark.asyncio
@@ -125,7 +125,7 @@ async def test_handle_input_rejects_unknown_connection():
     orch = make_orchestrator(StubAgentClient())
     messages = await orch.handle_input(event(), connection_id="c-nope")
     assert messages[0]["reason"] == "unregistered_connection"
-    assert orch.snapshot("main") is None
+    assert orch.snapshot("panel-1", "main") is None
 
 
 @pytest.mark.asyncio
@@ -148,8 +148,8 @@ async def test_old_input_seq_never_overrides_newer_surface():
     assert replayed[0]["reason"] == "stale_input_seq"
 
     # the surface still holds the newer view, untouched
-    assert orch.snapshot("main")["view_rev"] == 1
-    assert orch.snapshot("main")["ui"]["props"]["text"] == "来自模型"
+    assert orch.snapshot("panel-1", "main")["view_rev"] == 1
+    assert orch.snapshot("panel-1", "main")["ui"]["props"]["text"] == "来自模型"
 
 
 @pytest.mark.asyncio
@@ -216,7 +216,7 @@ async def test_action_request_shows_notice_without_side_effects():
     switch = messages[0]
     assert switch["ui"]["props"]["text"] == UNSUPPORTED_ACTION_UI_TEXT
     # the only persisted effect is the notice itself; nothing was executed
-    assert orch.snapshot("main")["ui"]["props"]["text"] == UNSUPPORTED_ACTION_UI_TEXT
+    assert orch.snapshot("panel-1", "main")["ui"]["props"]["text"] == UNSUPPORTED_ACTION_UI_TEXT
 
 
 # -- sessions and connection lifecycle ---------------------------------------
@@ -226,6 +226,7 @@ async def test_action_request_shows_notice_without_side_effects():
 async def test_provided_session_id_is_reused():
     orch = make_orchestrator(StubAgentClient())
     orch.register(HELLO, "c1")
+    orch.present("panel-1", "main", session_id="s-keep", ui={"component": "Text"})
     first = (await orch.handle_input(event(session_id="s-keep"), connection_id="c1"))[0]
     second = (
         await orch.handle_input(
@@ -233,7 +234,7 @@ async def test_provided_session_id_is_reused():
         )
     )[0]
     assert first["session_id"] == second["session_id"] == "s-keep"
-    assert second["view_rev"] == 2
+    assert second["view_rev"] == 3
 
 
 @pytest.mark.asyncio
@@ -278,8 +279,8 @@ async def test_active_session_reuse_is_per_device():
 
 
 @pytest.mark.asyncio
-async def test_explicit_session_id_still_wins_over_the_active_one():
-    """Naming a session_id keeps the old create-or-reactivate behavior."""
+async def test_explicit_session_id_cannot_replace_the_current_one():
+    """Device input may name only the current session, not create another."""
     orch = make_orchestrator(StubAgentClient())
     orch.register(HELLO, "c1")
     implicit = (await orch.handle_input(event(), connection_id="c1"))[0]
@@ -288,8 +289,10 @@ async def test_explicit_session_id_still_wins_over_the_active_one():
             event(seq=2, event_id="e2", session_id="s-named"), connection_id="c1"
         )
     )[0]
-    assert explicit["session_id"] == "s-named"
-    assert explicit["session_id"] != implicit["session_id"]
+    assert explicit["reason"] == "session_mismatch"
+    assert orch.snapshot("panel-1", "main")["session_id"] == implicit["session_id"]
+    assert orch._store.get_session("s-named") is None
+    assert orch._store.input_watermark("panel-1", "b1") == 1
 
 
 @pytest.mark.asyncio
@@ -351,7 +354,7 @@ async def test_zombie_connection_is_rejected_after_rebind():
         {"type": "input.rejected", "event_id": "e2", "reason": "superseded_connection"}
     ]
     # zero surface writes: the view still holds the first input only
-    snapshot = orch.snapshot("main")
+    snapshot = orch.snapshot("panel-1", "main")
     assert snapshot["view_rev"] == 1
     assert snapshot["ui"]["props"]["text"] == "来自模型"
 

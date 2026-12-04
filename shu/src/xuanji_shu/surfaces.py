@@ -28,6 +28,7 @@ class SurfaceManager:
 
     def switch(
         self,
+        device_id: str,
         surface_id: str,
         session_id: str,
         *,
@@ -57,6 +58,7 @@ class SurfaceManager:
             ui=snapshot,
         )
         view = self._store.save_surface_view(
+            device_id=device_id,
             surface_id=surface_id,
             session_id=session_id,
             display=display,
@@ -71,6 +73,7 @@ class SurfaceManager:
 
     def patch(
         self,
+        device_id: str,
         surface_id: str,
         session_id: str,
         *,
@@ -86,7 +89,7 @@ class SurfaceManager:
         root) with the validated ``ui`` subtree. All inputs (display, ops,
         base revision) are validated before any database write.
         """
-        current = self._store.get_surface_view(surface_id)
+        current = self._store.get_surface_view(device_id, surface_id)
         if current is None:
             raise ValueError(f"surface {surface_id!r} has no current view to patch")
         if current["ui"] is None:
@@ -94,14 +97,16 @@ class SurfaceManager:
         _checked_display(display)
         new_ui = _apply_ops(current["ui"], ops)
         view = self._store.save_surface_view(
+            device_id=device_id,
             surface_id=surface_id,
             session_id=session_id,
             display=display,
             ui=new_ui,
+            expires_at=current.get("expires_at"),
             base_view_rev=base_view_rev,
             event_kind="surface.patch",
         )
-        return {
+        message = {
             "type": "surface.patch",
             "surface_id": surface_id,
             "session_id": session_id,
@@ -109,9 +114,13 @@ class SurfaceManager:
             "view_rev": view["view_rev"],
             "ops": [dict(op) for op in ops],
         }
+        if display is not None:
+            message["display"] = display
+        return message
 
     def blank(
         self,
+        device_id: str,
         surface_id: str,
         *,
         wake_mask: list[str] | None = None,
@@ -126,10 +135,11 @@ class SurfaceManager:
         ``view_rev`` is minted and no screen transition is triggered; the
         stored ``wake_mask``/``reason`` of the original blank are returned.
         """
-        previous = self._store.get_surface_view(surface_id)
+        previous = self._store.get_surface_view(device_id, surface_id)
         if previous is not None and previous["ui"] is None:
             return _blank_message(surface_id, previous)
         view = self._store.save_surface_view(
+            device_id=device_id,
             surface_id=surface_id,
             session_id=(
                 previous["session_id"] if previous is not None else uuid.uuid4().hex
@@ -142,18 +152,18 @@ class SurfaceManager:
         )
         return _blank_message(surface_id, view)
 
-    def is_blank(self, surface_id: str) -> bool:
+    def is_blank(self, device_id: str, surface_id: str) -> bool:
         """True when the surface holds no UI because it was blanked."""
-        view = self._store.get_surface_view(surface_id)
+        view = self._store.get_surface_view(device_id, surface_id)
         return view is not None and view["ui"] is None
 
-    def ack(self, surface_id: str, view_rev: int) -> bool:
+    def ack(self, device_id: str, surface_id: str, view_rev: int) -> bool:
         """Accept an ack only when it matches the current ``view_rev``."""
-        view = self._store.get_surface_view(surface_id)
+        view = self._store.get_surface_view(device_id, surface_id)
         return view is not None and view["view_rev"] == view_rev
 
     def resync(
-        self, surface_id: str, *, now: datetime | None = None
+        self, device_id: str, surface_id: str, *, now: datetime | None = None
     ) -> dict | None:
         """Return the current complete view; ``None`` if never displayed.
 
@@ -170,18 +180,19 @@ class SurfaceManager:
         reconnects (protocol §12.4 “过期放弃”). ``now`` defaults to the
         real clock and is injectable for tests.
         """
-        view = self._store.get_surface_view(surface_id)
+        view = self._store.get_surface_view(device_id, surface_id)
         if view is None:
             return None
         if view["ui"] is None:
             return _blank_message(surface_id, view)
         if _expired(view.get("expires_at"), now):
-            return self.blank(surface_id, wake_mask=["network"], reason="expired")
+            return self.blank(device_id, surface_id, wake_mask=["network"], reason="expired")
         message = SurfaceSwitch(
             surface_id=surface_id,
             session_id=view["session_id"],
             view_rev=view["view_rev"],
             display=view["display"],
+            expires_at=view.get("expires_at"),
             ui=view["ui"],
         )
         wire = message.model_dump(exclude_none=True)

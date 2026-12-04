@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import uuid
 from typing import Any, Protocol
+from collections.abc import Awaitable, Callable
 
 from .agent_runtime import AgentUnavailable
 from .contracts import AgentDecision, AgentRequest, DeviceHello, InputEvent
@@ -54,34 +55,40 @@ class Orchestrator:
         # connection_id -> the DeviceHello that connection presented
         self._bindings: dict[str, DeviceHello] = {}
         # (device_id, boot_id) -> highest input_seq accepted from that boot
-        self._input_watermark: dict[tuple[str, str], int] = {}
+        self._push: Callable[[str, str, dict], Awaitable[bool]] | None = None
+        self._delivery_activity: Callable[[str, str], None] | None = None
 
     # -- registration and snapshots ------------------------------------------
 
     def register(self, hello: DeviceHello, connection_id: str) -> dict:
         """Persist the device, bind the connection, return ``device.ready``."""
+        existing = self._bindings.get(connection_id)
+        if existing is not None and (existing.device_id != hello.device_id or existing.boot_id != hello.boot_id):
+            raise ValueError("connection identity cannot change")
+        if existing is not None:
+            device = self._store.get_device(existing.device_id)
+            if device is None or device["connection_id"] != connection_id:
+                raise ValueError("superseded_connection")
         ready = self._registry.register(hello, connection_id)
         self._bindings[connection_id] = hello
         # 重连基线播种（session-surface-protocol §12.1）：设备上报重启前
         # 的 last_input_seq，Shu 重置该 (device_id, boot_id) 的水位，使
         # 重连后的输入从正确序号继续，而不是被误判 stale
         if hello.last_input_seq > 0:
-            self._input_watermark[(hello.device_id, hello.boot_id)] = (
-                hello.last_input_seq
-            )
+            self._store.seed_input(hello.device_id, hello.boot_id, hello.last_input_seq)
         return ready
 
     def unbind(self, connection_id: str) -> None:
         """Forget a closed connection; its inputs are no longer trusted."""
         self._bindings.pop(connection_id, None)
 
-    def snapshot(self, surface_id: str) -> dict | None:
+    def snapshot(self, device_id: str, surface_id: str) -> dict | None:
         """Current complete view, or ``None`` when never displayed."""
-        return self._surfaces.resync(surface_id)
+        return self._surfaces.resync(device_id, surface_id)
 
-    def handle_ack(self, surface_id: str, view_rev: int) -> dict:
+    def handle_ack(self, device_id: str, surface_id: str, view_rev: int) -> dict:
         """Answer ``surface.ack`` with ok or the revision mismatch."""
-        if self._surfaces.ack(surface_id, view_rev):
+        if self._surfaces.ack(device_id, surface_id, view_rev):
             return {
                 "type": "surface.ack.ok",
                 "surface_id": surface_id,
@@ -92,7 +99,7 @@ class Orchestrator:
             "surface_id": surface_id,
             "view_rev": view_rev,
         }
-        view = self._store.get_surface_view(surface_id)
+        view = self._store.get_surface_view(device_id, surface_id)
         if view is not None:
             message["current_view_rev"] = view["view_rev"]
         return message
@@ -101,6 +108,7 @@ class Orchestrator:
 
     def blank(
         self,
+        device_id: str,
         surface_id: str,
         *,
         wake_mask: list[str] | None = None,
@@ -108,11 +116,12 @@ class Orchestrator:
     ) -> dict:
         """Server-side blank: power the surface down via ``SurfaceManager``."""
         return self._surfaces.blank(
-            surface_id, wake_mask=wake_mask, reason=reason
+            device_id, surface_id, wake_mask=wake_mask, reason=reason
         )
 
     def present(
         self,
+        device_id: str,
         surface_id: str,
         *,
         session_id: str,
@@ -128,30 +137,56 @@ class Orchestrator:
         wake lands as one validated, versioned ``surface.switch`` — never
         a patch on top of a possibly-blanked view.
         """
-        return self._surfaces.switch(
-            surface_id,
-            session_id,
-            ui=ui,
-            display=display,
-            event_id=event_id,
-            priority=priority,
-            expires_at=expires_at,
-        )
+        with self._store.transaction():
+            session = self._store.get_session(session_id)
+            if session is None:
+                self._store.create_session(device_id, session_id)
+            elif session["status"] != "active":
+                raise ValueError("session is not active")
+            message = self._surfaces.switch(
+                device_id, surface_id, session_id, ui=ui, display=display,
+                event_id=event_id, priority=priority, expires_at=expires_at,
+            )
+            self._store.attach_session(session_id, device_id, surface_id)
+        return message
 
     # -- the input loop -------------------------------------------------------
 
     async def handle_input(
-        self, event: InputEvent, *, connection_id: str | None = None
+        self, event: InputEvent, *, connection_id: str
     ) -> list[dict]:
         """Turn one input event into surface messages, or one rejection."""
         rejection = self._validate_source(event, connection_id)
         if rejection is not None:
             return [rejection]
+        binding = self._bindings[connection_id]
+        event = event.model_copy(update={"device_id": binding.device_id, "boot_id": binding.boot_id})
         # the watermark advances as soon as the event is accepted for
         # processing, so a retry or a slow duplicate can never re-run it
-        self._input_watermark[(event.device_id, event.boot_id)] = event.input_seq
-
+        if event.text == "counter.increment":
+            with self._store.transaction():
+                subscription = self._store.counter_subscription(event.device_id, event.surface_id)
+                if subscription is None:
+                    return [self._rejection(event, "not_subscribed")]
+                if event.session_id is not None and event.session_id != subscription["session_id"]:
+                    return [self._rejection(event, "session_mismatch")]
+                reason = self._store.accept_input(event.device_id, event.boot_id, event.event_id, event.input_seq)
+                if reason:
+                    return [self._rejection(event, reason)]
+                state = self._store.increment_counter(subscription["key"])
+                deliveries = self._counter_views(state)
+                for device_id, surface_id, message in deliveries:
+                    if (device_id, surface_id) == (event.device_id, event.surface_id):
+                        message.update(input_seq=event.input_seq, event_id=event.event_id)
+            await self._deliver(deliveries)
+            # App's pusher already delivered the source snapshot as well.
+            return [] if self._push is not None else [m for d, s, m in deliveries if (d, s) == (event.device_id, event.surface_id)]
+        reason = self._store.accept_input(event.device_id, event.boot_id, event.event_id, event.input_seq)
+        if reason:
+            return [self._rejection(event, reason)]
         session_id = self._session_for(event)
+        initial_view = self._store.get_surface_view(event.device_id, event.surface_id)
+        initial_rev = initial_view["view_rev"] if initial_view else 0
         request = AgentRequest(
             session_id=session_id,
             run_id=uuid.uuid4().hex,
@@ -161,6 +196,8 @@ class Orchestrator:
         try:
             decision = await self._agent_client.decide(request)
         except AgentUnavailable as exc:
+            if not self._result_current(event, connection_id, initial_rev):
+                return [self._rejection(event, "superseded_result")]
             # Only the exception class name is logged: AgentUnavailable
             # messages may embed URLs or request fragments.
             logger.error(
@@ -168,6 +205,8 @@ class Orchestrator:
                 type(exc).__name__,
             )
             return [self._notice(event, session_id, AGENT_ERROR_UI_TEXT)]
+        if not self._result_current(event, connection_id, initial_rev):
+            return [self._rejection(event, "superseded_result")]
         try:
             if decision.action_request is not None:
                 # Display the refusal; never execute the requested action
@@ -183,7 +222,7 @@ class Orchestrator:
             )
             return [self._notice(event, session_id, AGENT_ERROR_UI_TEXT)]
         switch = self._surfaces.switch(
-            event.surface_id,
+            event.device_id, event.surface_id,
             session_id,
             ui=ui,
             # input wake lights the screen: a switch triggered by device input
@@ -194,10 +233,79 @@ class Orchestrator:
         )
         return [switch]
 
+    def authorize_surface(self, connection_id: str, surface_id: str) -> str:
+        binding = self._bindings.get(connection_id)
+        if binding is None:
+            raise ValueError("unregistered_connection")
+        device = self._store.get_device(binding.device_id)
+        if device is None or device["connection_id"] != connection_id:
+            raise ValueError("superseded_connection")
+        if surface_id not in self._store.list_surfaces(binding.device_id):
+            raise ValueError("surface_mismatch")
+        return binding.device_id
+
+    def _result_current(self, event: InputEvent, connection_id: str, initial_rev: int) -> bool:
+        try:
+            self.authorize_surface(connection_id, event.surface_id)
+        except ValueError:
+            return False
+        view = self._store.get_surface_view(event.device_id, event.surface_id)
+        return (
+            self._store.input_watermark(event.device_id, event.boot_id) == event.input_seq
+            and (view["view_rev"] if view else 0) == initial_rev
+            and self._store.current_session(event.device_id, event.surface_id) is not None
+        )
+
+    def set_pusher(
+        self,
+        push: Callable[[str, str, dict], Awaitable[bool]],
+        *,
+        on_activity: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._push = push
+        self._delivery_activity = on_activity
+
+    def _counter_views(self, state: dict) -> list[tuple[str, str, dict]]:
+        ui = {
+            "component": "Column",
+            "children": [
+                {"component": "Text", "props": {"text": str(state["value"])}},
+                {"component": "Button", "props": {"text": "+1", "action": "counter.increment"}},
+            ],
+        }
+        return [(sub["device_id"], sub["surface_id"], self._surfaces.switch(
+            sub["device_id"], sub["surface_id"], sub["session_id"], ui=ui, display="on"
+        )) for sub in self._store.counter_subscribers(state["key"])]
+
+    async def _deliver(self, deliveries: list[tuple[str, str, dict]]) -> None:
+        # Domain and snapshots are already committed. Refresh every target
+        # before awaiting sends so a slow peer cannot leave another one idle.
+        if self._delivery_activity is not None:
+            for device_id, surface_id, _ in deliveries:
+                self._delivery_activity(device_id, surface_id)
+        if self._push is not None:
+            for device_id, surface_id, message in deliveries:
+                await self._push(device_id, surface_id, message)
+
+    async def subscribe_counter(self, key: str, device_id: str, surface_id: str, session_id: str) -> dict:
+        with self._store.transaction():
+            state = self._store.get_counter(key)
+            if state is None:
+                raise ValueError("counter not found")
+            session = self._store.get_session(session_id)
+            if session is None:
+                self._store.create_session(device_id, session_id)
+            elif session["status"] != "active":
+                raise ValueError("session is not active")
+            self._store.subscribe_counter(key, device_id, surface_id, session_id)
+            deliveries = self._counter_views(state)
+        await self._deliver(deliveries)
+        return {**state, "device_id": device_id, "surface_id": surface_id, "session_id": session_id}
+
     # -- internals -------------------------------------------------------------
 
     def _validate_source(
-        self, event: InputEvent, connection_id: str | None
+        self, event: InputEvent, connection_id: str
     ) -> dict | None:
         """Check connection ownership and input ordering before anything runs.
 
@@ -206,23 +314,23 @@ class Orchestrator:
         still-open older connection is superseded — its inputs are rejected
         so they can never overwrite the surface the live connection sees.
         """
-        if connection_id is not None:
-            binding = self._bindings.get(connection_id)
-            if binding is None:
-                return self._rejection(event, "unregistered_connection")
-            if (
-                binding.device_id != event.device_id
-                or binding.boot_id != event.boot_id
-            ):
-                return self._rejection(event, "device_mismatch")
+        binding = self._bindings.get(connection_id)
+        if binding is None:
+            return self._rejection(event, "unregistered_connection")
+        if binding.device_id != event.device_id or binding.boot_id != event.boot_id:
+            return self._rejection(event, "device_mismatch")
         device = self._store.get_device(event.device_id)
         if device is None or device["boot_id"] != event.boot_id:
             return self._rejection(event, "device_mismatch")
-        if connection_id is not None and device["connection_id"] != connection_id:
+        if device["connection_id"] != connection_id:
             return self._rejection(event, "superseded_connection")
-        watermark = self._input_watermark.get(
-            (event.device_id, event.boot_id), 0
-        )
+        if event.surface_id not in self._store.list_surfaces(event.device_id):
+            return self._rejection(event, "surface_mismatch")
+        if event.session_id is not None:
+            session = self._store.current_session(event.device_id, event.surface_id)
+            if session is None or session["session_id"] != event.session_id:
+                return self._rejection(event, "session_mismatch")
+        watermark = self._store.input_watermark(event.device_id, event.boot_id)
         if event.input_seq <= watermark:
             return self._rejection(event, "stale_input_seq")
         return None
@@ -236,26 +344,17 @@ class Orchestrator:
         }
 
     def _session_for(self, event: InputEvent) -> str:
-        """Reuse the session the device names, else the device's active one.
-
-        An input without an explicit ``session_id`` continues the device's
-        current session when one exists (creating it only on the first
-        input), so consecutive inputs stay in one conversation and a
-        restart picks the same session back up from the store instead of
-        minting an unbounded stream of new sessions.
-        """
-        if event.session_id is not None:
-            return self._store.create_session(event.device_id, event.session_id)
-        active = self._store.get_active_session(event.device_id)
-        if active is not None:
-            return active["session_id"]
-        return self._store.create_session(event.device_id)
+        """Continue this surface's active session, never historical sessions."""
+        current = self._store.current_session(event.device_id, event.surface_id)
+        session_id = current["session_id"] if current else self._store.create_session(event.device_id)
+        self._store.attach_session(session_id, event.device_id, event.surface_id)
+        return session_id
 
     def _notice(self, event: InputEvent, session_id: str, text: str) -> dict:
         """Switch to a fixed deterministic notice UI (error / refusal)."""
         ui = build_snapshot({"component": "TextPanel"}, text)
         return self._surfaces.switch(
-            event.surface_id,
+            event.device_id, event.surface_id,
             session_id,
             ui=ui,
             display="on",

@@ -15,7 +15,54 @@ FALLBACK_URL="file:///usr/share/xuanji/shell/index.html"
 MAX_FAIL=5
 HEALTH_S=300
 
+# A kernel-held singleton also protects direct launches and missing PID files.
+# Children must close fd 9 so they cannot keep this lock after supervisor exit.
+exec 9>/run/cog-supervisor.lock
+flock -n 9 || exit 1
+SELF_STAT=$(cat "/proc/$$/stat" 9>&-) || exit 1
+set -- ${SELF_STAT##*) }
+shift 19
+SELF_TOKEN=$1
+CHILD=""
+
+child_identity() {
+    stat=$(cat "/proc/$1/stat" 2>/dev/null 9>&-) || return 1
+    set -- ${stat##*) }
+    [ "$1" != Z ] || return 1
+    shift 19
+    printf '%s\n' "$1"
+}
+
+cleanup() {
+    trap '' TERM INT HUP
+    if [ -n "$CHILD" ]; then
+        token=$(child_identity "$CHILD" 9>&-)
+        if [ -n "$token" ]; then
+            kill -TERM "$CHILD" 2>/dev/null
+            n=0
+            while [ "$(child_identity "$CHILD" 9>&-)" = "$token" ] && [ "$n" -lt 30 ]; do
+                sleep 0.1 9>&-
+                n=$((n + 1))
+            done
+            [ "$(child_identity "$CHILD" 9>&-)" != "$token" ] || kill -KILL "$CHILD" 2>/dev/null
+        fi
+        wait "$CHILD" 2>/dev/null
+    fi
+    # Never remove a later supervisor's readiness record.
+    if [ "$(cat /run/cog.pid 2>/dev/null 9>&-)" = "$$ $SELF_TOKEN" ]; then
+        rm -f /run/cog.pid
+    fi
+}
+trap 'exit 0' TERM INT HUP
+trap cleanup EXIT
+printf '%s %s\n' "$$" "$SELF_TOKEN" > /run/cog.pid
+FAIL=0
+
 export XDG_RUNTIME_DIR=/run
+# Cog 050 补丁：仅允许 loopback 壳/预装 file 壳的原生 DPMS 通道。
+# 不停止 Cog、不隐藏 WebView，WebSocket 与 WebKit 主循环保持唤醒。
+# virtio 或没有可写 DPMS 的 connector 如实回报 unsupported，由壳黑遮罩兜底。
+export COG_XUANJI_POWER_BRIDGE=1
 # 可写目录重定向（只读 rootfs 兼容）：
 #   * 持久层 /data：data 分区挂载时（定稿 A/B 布局，fstab 负责）Web 进程
 #     的 HOME（WebKit LocalStorage/IndexedDB 等需跨升级保留的状态）落此处；
@@ -53,7 +100,7 @@ export COG_PLATFORM_DRM_CURSOR=1
 RENDER_DRIVER=""
 for rnode in /sys/class/drm/renderD[0-9]*; do
     if [ -e "$rnode/device/driver" ]; then
-        RENDER_DRIVER="$(basename "$(readlink -f "$rnode/device/driver")")"
+        RENDER_DRIVER="$(basename "$(readlink -f "$rnode/device/driver" 9>&-)" 9>&-)"
         break
     fi
 done
@@ -72,8 +119,8 @@ if [ -f /tmp/xuanji-debug ]; then
     # 两个变量名同时设置：WEBKIT_INSPECTOR_SERVER 是上游通用名，
     # WPE_WEBKIT_REMOTE_INSPECTOR_SERVER 为旧版 WPE 变量名（构建时以
     # netstat -tln 实测哪个生效为准，见 docs/development.md）
-    export WEBKIT_INSPECTOR_SERVER=0.0.0.0:9222
-    export WPE_WEBKIT_REMOTE_INSPECTOR_SERVER=0.0.0.0:9222
+    export WEBKIT_INSPECTOR_SERVER=127.0.0.1:9222
+    export WPE_WEBKIT_REMOTE_INSPECTOR_SERVER=127.0.0.1:9222
     # 调试镜像打开 glib 全量日志：Cog DRM renderer 的逐帧上屏日志
     # （"drm: shm buffer ..."）与 WPE/GL 错误都在这里，是诊断呈现路径
     # 的关键探针。量产镜像不创建 /tmp/xuanji-debug，无此开销。
@@ -88,23 +135,37 @@ fi
 
 while :; do
     # 调试日志限量：> 2MB 截断，防 tmpfs 被长跑撑爆
-    if [ -f /tmp/cog.log ] && [ "$(wc -c < /tmp/cog.log)" -gt 2097152 ]; then
+    if [ -f /tmp/cog.log ] && [ "$(wc -c < /tmp/cog.log 9>&-)" -gt 2097152 ]; then
         : > /tmp/cog.log
     fi
     # 入口 URL 优先级：降级标记 > /tmp/xuanji-url > 本地壳页面
     URL="$FALLBACK_URL"
     if [ ! -f /run/cog.degraded ] && [ -f /tmp/xuanji-url ]; then
-        URL="$(cat /tmp/xuanji-url)"
+        URL="$(cat /tmp/xuanji-url 9>&-)"
     fi
+    case "$URL" in
+        http://127.0.0.1:8088 | http://127.0.0.1:8088/* | http://127.0.0.1:8088\?*)
+            # loopback 入口只能由 bootstrap 的专属壳服务托管；启动失败
+            # 不尝试误连同端口的其它服务，改用预装 file 壳。
+            if [ ! -s /run/xuanji-httpd.pid ] || \
+               ! kill -0 "$(cat /run/xuanji-httpd.pid 9>&-)" 2>/dev/null; then
+                URL="$FALLBACK_URL"
+            fi
+            ;;
+    esac
 
-    START=$(date +%s)
-    cog --platform=drm "$URL"
+    START=$(date +%s 9>&-)
+    [ -f /run/cog.stop ] && break
+    cog --platform=drm "$URL" 9>&- &
+    CHILD=$!
+    wait "$CHILD"
+    CHILD=""
 
     # 主动停止：S50cog stop 会创建 /run/cog.stop，此时退出监督循环
     [ -f /run/cog.stop ] && break
 
     # 存活超过 HEALTH_S 视为一次健康运行：清零失败计数，退出降级模式
-    if [ $(($(date +%s) - START)) -ge "$HEALTH_S" ]; then
+    if [ $(($(date +%s 9>&-) - START)) -ge "$HEALTH_S" ]; then
         if [ -f /run/cog.degraded ]; then
             rm -f /run/cog.degraded
             echo "cog-supervisor: 健康运行 ${HEALTH_S}s，退出降级模式" >&2
@@ -118,5 +179,8 @@ while :; do
         echo "cog-supervisor: 连续 ${FAIL} 次失败，降级到本地壳页面" >&2
     fi
 
-    sleep 1
+    sleep 1 9>&- &
+    CHILD=$!
+    wait "$CHILD"
+    CHILD=""
 done

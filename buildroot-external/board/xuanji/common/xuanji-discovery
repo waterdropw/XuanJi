@@ -54,13 +54,20 @@ resolve_shu() {
     return 0
 }
 
-# 写入口 URL。仅在内容变化时写文件并返回 0（视为"地址变化"），
-# 未变化返回 1——调用方据此决定是否重启 Cog。
-write_url() {
+# 诊断必须由原生显式开关请求，不能手工覆盖发现地址或设备身份。
+build_url() {
     addr="$1"
     device_id="$(cat "$RUN_DIR/device_id" 2>/dev/null || echo unknown)"
     boot_id="$(cat "$RUN_DIR/boot_id" 2>/dev/null || echo boot-unknown)"
     url="http://127.0.0.1:8088/?ws=ws://${addr}/ws/v1&device=${device_id}&boot=${boot_id}"
+    [ ! -e /tmp/xuanji-diagnostics ] || url="${url}&diagnostics=1"
+    printf '%s\n' "$url"
+}
+
+# 未变化返回 1；once 首启只写入口，后台循环仅变化时重启 Cog。
+write_url() {
+    addr="$1"
+    url="$(build_url "$addr")"
     if [ "$(cat "$URL_FILE" 2>/dev/null)" = "$url" ]; then
         return 1
     fi

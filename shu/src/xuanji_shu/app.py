@@ -24,17 +24,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import time
+from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, WebSocket
-from pydantic import BaseModel, ValidationError
-from starlette.websockets import WebSocketDisconnect
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from .agent_client import DEFAULT_TIMEOUT_SECONDS, AgentClient
+from .agent_client import AgentClient, resolved_agent_timeout
 from .contracts import DeviceHello, Heartbeat, InputEvent, SurfaceAck
 from .mdns_publish import ShuMdnsPublisher
 from .orchestrator import Orchestrator
@@ -45,9 +47,15 @@ from .surfaces import SurfaceManager
 DEFAULT_AGENT_URL = "http://127.0.0.1:8001"
 IDLE_TICK_SECONDS = 1
 SWEEP_TICK_SECONDS = 10
+MAX_PENDING_INPUTS = 8
 DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 75  # ≈ 3 × 20s 设备心跳周期
 
 logger = logging.getLogger(__name__)
+
+
+def select_random_device(candidates: Sequence[str]) -> str:
+    """Choose among eligible online device IDs; no spatial policy at this stage."""
+    return random.choice(candidates)
 
 
 class SurfacePusher:
@@ -61,13 +69,59 @@ class SurfacePusher:
     """
 
     def __init__(self) -> None:
-        self._targets: dict[str, WebSocket] = {}
+        self._targets: dict[tuple[str, str], WebSocket] = {}
+        self._send_locks: dict[WebSocket, asyncio.Lock] = {}
+        self._sent_revs: dict[tuple[WebSocket, str], int] = {}
+        self._bindings: dict[str, tuple[str | None, WebSocket]] = {}
+        self._last_applied: dict[tuple[str, str], tuple[WebSocket, int]] = {}
+        self._ping_seq: dict[WebSocket, int] = {}
 
-    def bind(self, surface_ids: list[str], websocket: WebSocket) -> None:
+    def bind(
+        self, device_id: str, surface_ids: list[str], websocket: WebSocket,
+        *, connection_id: str | None = None,
+    ) -> None:
+        self._bindings[device_id] = (connection_id, websocket)
+        self._ping_seq.pop(websocket, None)
+        for key in list(self._last_applied):
+            if key[0] == device_id:
+                del self._last_applied[key]
+        for key in list(self._targets):
+            if key[0] == device_id:
+                del self._targets[key]
         for surface_id in surface_ids:
-            self._targets[surface_id] = websocket
+            self._targets[(device_id, surface_id)] = websocket
+
+    def current_socket(self, device_id: str, connection_id: str) -> WebSocket | None:
+        binding = self._bindings.get(device_id)
+        return binding[1] if binding and binding[0] == connection_id else None
+
+    def targets_socket(self, device_id: str, surface_id: str, websocket: WebSocket) -> bool:
+        return self._targets.get((device_id, surface_id)) is websocket
+
+    def record_ack(self, device_id: str, surface_id: str, websocket: WebSocket, view_rev: int) -> None:
+        if self.targets_socket(device_id, surface_id, websocket):
+            self._last_applied[(device_id, surface_id)] = (websocket, view_rev)
+
+    def acked_view_rev(self, device_id: str, surface_id: str, websocket: WebSocket) -> int | None:
+        applied = self._last_applied.get((device_id, surface_id))
+        return applied[1] if applied and applied[0] is websocket else None
+
+    def record_ping(self, websocket: WebSocket, seq: int) -> None:
+        """Only the parsed receive path records a ping for its own socket."""
+        if any(binding[1] is websocket for binding in self._bindings.values()):
+            self._ping_seq[websocket] = seq
+
+    def ping_seq(self, websocket: WebSocket) -> int | None:
+        return self._ping_seq.get(websocket)
 
     def unbind(self, websocket: WebSocket) -> None:
+        self._ping_seq.pop(websocket, None)
+        for device_id, binding in list(self._bindings.items()):
+            if binding[1] is websocket:
+                del self._bindings[device_id]
+        for key, applied in list(self._last_applied.items()):
+            if applied[0] is websocket:
+                del self._last_applied[key]
         stale = [
             surface_id
             for surface_id, target in self._targets.items()
@@ -75,14 +129,29 @@ class SurfacePusher:
         ]
         for surface_id in stale:
             del self._targets[surface_id]
+        self._send_locks.pop(websocket, None)
+        for key in list(self._sent_revs):
+            if key[0] is websocket:
+                del self._sent_revs[key]
 
-    async def push(self, surface_id: str, message: dict) -> bool:
+    async def send(self, websocket: WebSocket, message: dict) -> None:
+        async with self._send_locks.setdefault(websocket, asyncio.Lock()):
+            surface_id = message.get("surface_id")
+            rev = message.get("view_rev")
+            if message.get("type") in {"surface.switch", "surface.patch", "surface.blank"} and isinstance(rev, int):
+                key = (websocket, surface_id)
+                if rev < self._sent_revs.get(key, 0):
+                    return
+                self._sent_revs[key] = rev
+            await websocket.send_json(message)
+
+    async def push(self, device_id: str, surface_id: str, message: dict) -> bool:
         """Write one message to the surface's connection; False if offline."""
-        websocket = self._targets.get(surface_id)
+        websocket = self._targets.get((device_id, surface_id))
         if websocket is None:
             return False
         try:
-            await websocket.send_json(message)
+            await self.send(websocket, message)
         except Exception as exc:
             # any send failure means the connection is unusable: log the
             # exception class name only (messages may embed data) and drop
@@ -91,7 +160,9 @@ class SurfacePusher:
                 "surface push failed with %s; dropping target",
                 type(exc).__name__,
             )
-            self._targets.pop(surface_id, None)
+            # Identity-based cleanup removes only this failed socket, never
+            # a target/ACK belonging to a newer registration.
+            self.unbind(websocket)
             return False
         return True
 
@@ -110,6 +181,24 @@ class PresentRequest(BaseModel):
     expires_at: str | None = None
 
 
+class SelectedPresentRequest(PresentRequest):
+    model_config = ConfigDict(extra="forbid")
+    surface_id: str = Field(default="main", min_length=1)
+
+
+class PatchRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    base_view_rev: int = Field(ge=1)
+    ops: list[dict[str, Any]]
+    display: Literal["on", "off"] | None = None
+
+
+class CounterSubscribeRequest(BaseModel):
+    device_id: str = Field(min_length=1)
+    surface_id: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+
+
 def create_app(
     database_path: str = ":memory:",
     agent_client: Any | None = None,
@@ -117,6 +206,7 @@ def create_app(
     heartbeat_timeout: float | None = None,
     sweep_interval: float | None = None,
     mdns_publisher: ShuMdnsPublisher | None = None,
+    selector: Callable[[Sequence[str]], str] | None = None,
 ) -> FastAPI:
     """Build the Shu app.
 
@@ -133,11 +223,7 @@ def create_app(
     if agent_client is None:
         agent_client = AgentClient(
             os.environ.get("SHU_AGENT_URL", DEFAULT_AGENT_URL),
-            timeout=float(
-                os.environ.get(
-                    "SHU_AGENT_TIMEOUT_S", str(DEFAULT_TIMEOUT_SECONDS)
-                )
-            ),
+            timeout=resolved_agent_timeout(os.environ),
         )
     if idle_seconds is None:
         idle_seconds = int(
@@ -155,6 +241,8 @@ def create_app(
     orchestrator = Orchestrator(store, agent_client, surfaces=surfaces)
     policy = IdlePowerPolicy(surfaces, idle_seconds=idle_seconds)
     pusher = SurfacePusher()
+    orchestrator.set_pusher(pusher.push, on_activity=policy.mark_activity)
+    choose_device = selector if selector is not None else select_random_device
     # 连接活性表：connection_id -> (websocket, 最近一次入站单调时刻)。
     # 心跳/任何入站消息都会刷新；清扫任务只关闭静默超限的半开连接。
     connections: dict[str, tuple[WebSocket, float]] = {}
@@ -226,24 +314,126 @@ def create_app(
     async def health() -> dict:
         return {"status": "ok", "devices": store.count_devices()}
 
+    def require_surface(device_id: str, surface_id: str) -> None:
+        if surface_id not in store.list_surfaces(device_id):
+            raise HTTPException(status_code=404, detail="device surface not found")
+
+    def resolve_surface(surface_id: str) -> str:
+        owners = store.surface_owners(surface_id)
+        if len(owners) > 1:
+            raise HTTPException(status_code=409, detail="ambiguous surface; specify device_id")
+        if not owners:
+            raise HTTPException(status_code=404, detail="surface not found")
+        return owners[0]
+
+    def online_socket(device: dict) -> WebSocket | None:
+        connection_id = device["connection_id"]
+        live = connections.get(connection_id)
+        websocket = pusher.current_socket(device["device_id"], connection_id)
+        if live is None or websocket is None or live[0] is not websocket:
+            return None
+        if (websocket.client_state != WebSocketState.CONNECTED
+                or websocket.application_state != WebSocketState.CONNECTED
+                or time.monotonic() - live[1] > heartbeat_timeout):
+            return None
+        # Store history alone is never an online registration.
+        for surface_id in store.list_surfaces(device["device_id"]):
+            try:
+                orchestrator.authorize_surface(connection_id, surface_id)
+            except ValueError:
+                return None
+        return websocket
+
+    @app.get("/v1/devices")
+    async def list_devices() -> dict:
+        return {"devices": [{
+            "device_id": device["device_id"], "boot_id": device["boot_id"],
+            "online": online_socket(device) is not None,
+            "surfaces": store.list_surfaces(device["device_id"]),
+        } for device in store.list_devices()]}
+
+    @app.get("/v1/devices/{device_id}/status")
+    async def device_status(device_id: str) -> dict:
+        device = store.get_device(device_id)
+        if device is None:
+            raise HTTPException(status_code=404, detail="device not found")
+        websocket = online_socket(device)
+        connection_id = device["connection_id"] if websocket is not None else None
+        ack = {}
+        if websocket is not None:
+            for surface_id in store.list_surfaces(device_id):
+                rev = pusher.acked_view_rev(device_id, surface_id, websocket)
+                if rev is not None:
+                    ack[surface_id] = {"view_rev": rev, "connection_id": connection_id}
+        return {
+            "connected": websocket is not None,
+            "connection_id": connection_id,
+            "boot_id": device["boot_id"],
+            "ping_seq": pusher.ping_seq(websocket) if websocket is not None else None,
+            "ack": ack,
+        }
+
+    @app.get("/v1/devices/{device_id}/surfaces/{surface_id}")
+    async def get_surface(device_id: str, surface_id: str) -> dict:
+        require_surface(device_id, surface_id)
+        view = store.get_surface_view(device_id, surface_id)
+        device = store.get_device(device_id)
+        websocket = online_socket(device)
+        return {**(view if view is not None else {
+            "device_id": device_id, "surface_id": surface_id,
+            "session_id": None, "view_rev": 0, "display": None,
+            "ui": None, "wake_mask": [], "reason": None,
+            "expires_at": None, "updated_at": None,
+        }), "acked_view_rev": pusher.acked_view_rev(device_id, surface_id, websocket)
+            if websocket is not None else None}
+
+    @app.post("/v1/present")
+    async def selected_present(body: SelectedPresentRequest) -> dict:
+        candidates = []
+        for device in store.list_devices():
+            websocket = online_socket(device)
+            if (websocket is not None and body.surface_id in store.list_surfaces(device["device_id"])
+                    and pusher.targets_socket(device["device_id"], body.surface_id, websocket)):
+                candidates.append(device["device_id"])
+        if not candidates:
+            raise HTTPException(status_code=503, detail="no online device supports requested surface")
+        device_id = choose_device(tuple(candidates))
+        if device_id not in candidates:
+            raise HTTPException(status_code=503, detail="selector returned an ineligible device")
+        message = await present_surface(device_id, body.surface_id, body)
+        return {"device_id": device_id, "surface_id": body.surface_id, "message": message}
+
     @app.post("/v1/surfaces/{surface_id}/blank")
-    async def blank_surface(surface_id: str, body: BlankRequest) -> dict:
+    async def legacy_blank(surface_id: str, body: BlankRequest) -> dict:
+        return await blank_surface(resolve_surface(surface_id), surface_id, body)
+
+    @app.post("/v1/surfaces/{surface_id}/present")
+    async def legacy_present(surface_id: str, body: PresentRequest) -> dict:
+        return await present_surface(resolve_surface(surface_id), surface_id, body)
+
+    @app.post("/v1/surfaces/{surface_id}/patch")
+    async def legacy_patch(surface_id: str, body: PatchRequest) -> dict:
+        return await patch_surface(resolve_surface(surface_id), surface_id, body)
+
+    @app.post("/v1/devices/{device_id}/surfaces/{surface_id}/blank")
+    async def blank_surface(device_id: str, surface_id: str, body: BlankRequest) -> dict:
         """Turn a surface off; a repeated blank changes nothing.
 
         The stored message is pushed over ``/ws/v1`` only when the blank
         actually transitioned the surface, so repeats never churn the wire.
         """
-        previous = store.get_surface_view(surface_id)
+        require_surface(device_id, surface_id)
+        previous = store.get_surface_view(device_id, surface_id)
         message = orchestrator.blank(
-            surface_id, wake_mask=body.wake_mask, reason=body.reason
+            device_id, surface_id, wake_mask=body.wake_mask, reason=body.reason
         )
         if previous is None or previous["ui"] is not None:
-            await pusher.push(surface_id, message)
+            await pusher.push(device_id, surface_id, message)
         return message
 
-    @app.post("/v1/surfaces/{surface_id}/present")
+    @app.post("/v1/devices/{device_id}/surfaces/{surface_id}/present")
     async def present_surface(
-        surface_id: str, body: PresentRequest
+        device_id: str, surface_id: str, body: PresentRequest
     ) -> dict:
         """Deliver a full snapshot to a surface over its live connection.
 
@@ -252,14 +442,15 @@ def create_app(
         surface with no live connection still gets its stored snapshot; it
         is replayed by the next ``device.hello``.
         """
+        require_surface(device_id, surface_id)
         if body.expires_at is not None:
             expires = _parse_expiry(body.expires_at)
             if expires <= datetime.now(timezone.utc):
                 raise HTTPException(status_code=410, detail="presentation expired")
-        policy.mark_activity(surface_id)
+        policy.mark_activity(device_id, surface_id)
         try:
             message = orchestrator.present(
-                surface_id,
+                device_id, surface_id,
                 session_id=body.session_id,
                 ui=body.ui,
                 display=body.display,
@@ -269,41 +460,103 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        await pusher.push(surface_id, message)
+        await pusher.push(device_id, surface_id, message)
         return message
 
+    @app.post("/v1/devices/{device_id}/surfaces/{surface_id}/patch")
+    async def patch_surface(device_id: str, surface_id: str, body: PatchRequest) -> dict:
+        require_surface(device_id, surface_id)
+        current = store.get_surface_view(device_id, surface_id)
+        if current is None or current["view_rev"] != body.base_view_rev or current["ui"] is None:
+            raise HTTPException(status_code=409, detail="view revision conflict; resync")
+        if current["session_id"] != body.session_id:
+            raise HTTPException(status_code=409, detail="session conflict")
+        try:
+            message = surfaces.patch(device_id, surface_id, body.session_id,
+                                     ops=body.ops, base_view_rev=body.base_view_rev, display=body.display)
+        except ValueError as exc:
+            latest = store.get_surface_view(device_id, surface_id)
+            status = 409 if latest and latest["view_rev"] != body.base_view_rev else 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        policy.mark_activity(device_id, surface_id)
+        await pusher.push(device_id, surface_id, message)
+        return message
+
+    @app.post("/v1/shared/counters/{key}")
+    async def create_counter(key: str) -> dict:
+        return store.create_counter(key)
+
+    @app.get("/v1/shared/counters/{key}")
+    async def get_counter(key: str) -> dict:
+        state = store.get_counter(key)
+        if state is None:
+            raise HTTPException(status_code=404, detail="counter not found")
+        return state
+
+    @app.post("/v1/shared/counters/{key}/subscribe")
+    async def subscribe_counter(key: str, body: CounterSubscribeRequest) -> dict:
+        require_surface(body.device_id, body.surface_id)
+        if store.get_counter(key) is None:
+            raise HTTPException(status_code=404, detail="counter not found")
+        try:
+            result = await orchestrator.subscribe_counter(key, body.device_id, body.surface_id, body.session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        policy.mark_activity(body.device_id, body.surface_id)
+        return result
+
     @app.websocket("/ws/v1")
-    async def ws_v2(websocket: WebSocket) -> None:
+    async def ws_v1(websocket: WebSocket) -> None:
         await websocket.accept()
         connection_id = uuid4().hex
         connections[connection_id] = (websocket, time.monotonic())
+        input_tasks: set[asyncio.Task] = set()
+
+        async def process(message: Any) -> None:
+            try:
+                replies = await _handle_message(
+                    message, orchestrator, connection_id, policy=policy,
+                    pusher=pusher, websocket=websocket,
+                )
+            except (ValidationError, ValueError) as exc:
+                logger.warning("discarding invalid /ws/v1 message (%s)", type(exc).__name__)
+                replies = [_error("invalid_message")]
+            for reply in replies:
+                await pusher.send(websocket, reply)
+
+        def input_done(task: asyncio.Task) -> None:
+            input_tasks.discard(task)
+            if not task.cancelled() and task.exception() is not None:
+                logger.error("input task failed with %s", type(task.exception()).__name__)
+
         try:
             while True:
                 try:
                     message = await websocket.receive_json()
-                    connections[connection_id] = (
-                        websocket,
-                        time.monotonic(),
-                    )
-                    replies = await _handle_message(
-                        message,
-                        orchestrator,
-                        connection_id,
-                        policy=policy,
-                        pusher=pusher,
-                        websocket=websocket,
-                    )
-                except (ValidationError, ValueError) as exc:
-                    logger.warning(
-                        "discarding invalid /ws/v1 message (%s)",
-                        type(exc).__name__,
-                    )
-                    replies = [_error("invalid_message")]
-                for reply in replies:
-                    await websocket.send_json(reply)
+                except ValueError:
+                    await pusher.send(websocket, _error("invalid_message"))
+                    continue
+                connections[connection_id] = (websocket, time.monotonic())
+                if isinstance(message, dict) and message.get("type") == "input.event":
+                    # Done callbacks may not have run yet; count only live work.
+                    input_tasks.difference_update(task for task in tuple(input_tasks) if task.done())
+                    if len(input_tasks) >= MAX_PENDING_INPUTS:
+                        await pusher.send(websocket, {
+                            "type": "input.rejected", "event_id": message.get("event_id"),
+                            "reason": "busy",
+                        })
+                        continue
+                    task = asyncio.create_task(process(message))
+                    input_tasks.add(task)
+                    task.add_done_callback(input_done)
+                else:
+                    await process(message)
         except WebSocketDisconnect:
             pass
         finally:
+            for task in list(input_tasks):
+                task.cancel()
+            await asyncio.gather(*input_tasks, return_exceptions=True)
             connections.pop(connection_id, None)
             orchestrator.unbind(connection_id)
             pusher.unbind(websocket)
@@ -324,7 +577,7 @@ async def _run_idle_policy(
     while True:
         try:
             for message in policy.expire_idle(datetime.now(timezone.utc)):
-                await pusher.push(message["surface_id"], message)
+                await pusher.push(message["device_id"], message["surface_id"], {k: v for k, v in message.items() if k != "device_id"})
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -389,36 +642,46 @@ async def _handle_message(
         ready = orchestrator.register(hello, connection_id)
         # registration makes the device idle-blankable: its surfaces start
         # their idle timers now and become push targets for server wakes
-        pusher.bind(hello.surfaces, websocket)
+        pusher.bind(hello.device_id, hello.surfaces, websocket, connection_id=connection_id)
+        policy.register_surfaces(hello.device_id, hello.surfaces)
         for surface_id in hello.surfaces:
-            policy.mark_activity(surface_id)
+            policy.mark_activity(hello.device_id, surface_id)
         replies = [ready]
         for surface_id in hello.surfaces:
-            snapshot = orchestrator.snapshot(surface_id)
+            snapshot = orchestrator.snapshot(hello.device_id, surface_id)
             # a surface that was never displayed has nothing to replay
             if snapshot is not None:
                 replies.append(snapshot)
         return replies
     if kind == "input.event":
         event = InputEvent.model_validate(message)
-        # any genuine device touch keeps the screen alive, even when the
-        # event itself is then rejected as stale or foreign
-        policy.mark_activity(event.surface_id)
-        return await orchestrator.handle_input(event, connection_id=connection_id)
+        # Only accepted input refreshes idle activity; stale, duplicate or
+        # foreign input must not keep a device awake.
+        replies = await orchestrator.handle_input(event, connection_id=connection_id)
+        if not replies or replies[0].get("type") != "input.rejected":
+            device_id = orchestrator.authorize_surface(connection_id, event.surface_id)
+            policy.mark_activity(device_id, event.surface_id)
+        return replies
     if kind == "surface.ack":
         ack = SurfaceAck.model_validate(message)
-        return [orchestrator.handle_ack(ack.surface_id, ack.view_rev)]
+        device_id = orchestrator.authorize_surface(connection_id, ack.surface_id)
+        reply = orchestrator.handle_ack(device_id, ack.surface_id, ack.view_rev)
+        if reply["type"] == "surface.ack.ok":
+            pusher.record_ack(device_id, ack.surface_id, websocket, ack.view_rev)
+        return [reply]
     if kind == "ping":
         # v1 keepalive：seq 回显，不带时间戳（跨钟域 RTT 禁止，
         # docs/ui-protocol.md 传输章）。心跳不计入空闲灭屏活动：
         # 灭屏设备必须能一直心跳而不被当作活跃用户
         heartbeat = Heartbeat.model_validate(message)
+        pusher.record_ping(websocket, heartbeat.seq)
         return [{"type": "pong", "seq": heartbeat.seq}]
     if kind == "surface.resync":
         surface_id = message.get("surface_id")
         if not isinstance(surface_id, str) or not surface_id:
             raise ValueError("surface.resync requires a surface_id")
-        snapshot = orchestrator.snapshot(surface_id)
+        device_id = orchestrator.authorize_surface(connection_id, surface_id)
+        snapshot = orchestrator.snapshot(device_id, surface_id)
         return [snapshot] if snapshot is not None else []
     logger.warning("unknown message type %r", kind)
     return [_error("unknown_type")]

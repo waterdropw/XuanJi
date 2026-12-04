@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "scope": "session_surface_dual_qemu",
+  "resolution": [1024, 768],
+  "raster_tolerance": {
+    "max_changed_pixels": 8,
+    "max_changed_ratio": 0.00005,
+    "max_channel_delta": 128,
+    "max_total_channel_delta": 768,
+    "low_delta_max_changed_pixels": 256,
+    "low_delta_max_changed_ratio": 0.0005,
+    "low_delta_max_channel_delta": 32,
+    "low_delta_max_total_channel_delta": 4096
+  }
+}

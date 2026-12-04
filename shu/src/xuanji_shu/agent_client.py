@@ -16,6 +16,11 @@ transport is not closed between calls and is released only by an explicit
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import math
+from collections.abc import Mapping
+
 import httpx
 from pydantic import ValidationError
 
@@ -28,6 +33,33 @@ from .contracts import AgentDecision, AgentRequest
 # spurious "agent unavailable" while the worker is still working.
 DEFAULT_TIMEOUT_SECONDS = 25.0
 
+logger = logging.getLogger(__name__)
+
+
+def resolved_agent_timeout(env: Mapping[str, str]) -> float:
+    """Resolve startup deadlines without reading credentials or provider config.
+
+    Explicit worker deadlines must outlive the model deadline. Directly
+    constructed/injected clients retain their independent timeout contract.
+    """
+    def positive_timeout(name: str, default: float) -> float:
+        raw = env.get(name)
+        try:
+            value = default if raw is None else float(raw)
+        except (ValueError, TypeError, OverflowError):
+            raise ValueError(f"{name} must be finite and positive") from None
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+        return value
+
+    model_timeout = positive_timeout("XUANJI_MODEL_TIMEOUT_S", 20.0)
+    if "SHU_AGENT_TIMEOUT_S" in env:
+        timeout = positive_timeout("SHU_AGENT_TIMEOUT_S", DEFAULT_TIMEOUT_SECONDS)
+        if timeout <= model_timeout:
+            raise ValueError("SHU_AGENT_TIMEOUT_S must exceed XUANJI_MODEL_TIMEOUT_S")
+        return timeout
+    return max(DEFAULT_TIMEOUT_SECONDS, model_timeout + 5.0)
+
 
 class AgentClient:
     """Calls ``POST /v1/agent/decide`` on the agent worker."""
@@ -39,21 +71,29 @@ class AgentClient:
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
+        if (
+            isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or timeout <= 0
+        ):
+            raise ValueError("agent timeout must be finite and positive")
+        self._timeout = float(timeout)
         self._base_url = base_url.rstrip("/")
         self._client = httpx.AsyncClient(timeout=timeout, transport=transport)
 
     async def decide(self, request: AgentRequest) -> AgentDecision:
         try:
-            response = await self._client.post(
-                f"{self._base_url}/v1/agent/decide",
-                json=request.model_dump(),
-            )
-        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            async with asyncio.timeout(self._timeout):
+                response = await self._client.post(
+                    f"{self._base_url}/v1/agent/decide",
+                    json=request.model_dump(),
+                )
+        except (TimeoutError, httpx.HTTPError, httpx.InvalidURL) as exc:
             # ``InvalidURL`` is not an ``HTTPError`` subclass, but a
             # misconfigured base URL is the same degradation for the
             # caller: one explicit AgentUnavailable, never a raw httpx
             # exception escaping the boundary.
-            raise AgentUnavailable(f"agent worker unreachable: {exc}") from exc
+            logger.error("agent worker request failed with %s", type(exc).__name__)
+            raise AgentUnavailable("agent worker unreachable") from exc
         if response.status_code != 200:
             raise AgentUnavailable(
                 f"agent worker returned HTTP {response.status_code}"

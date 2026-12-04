@@ -1,0 +1,43 @@
+#!/bin/sh
+# Local opt-in diagnostics only. Request bytes are data, never shell source.
+umask 077
+reject() {
+    printf 'Status: %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"ok":false}\n' "$1"
+    exit 0
+}
+[ -e /tmp/xuanji-debug ] || reject '403 Forbidden'
+[ "${HTTP_HOST-}" = '127.0.0.1:8088' ] || reject '403 Forbidden'
+# Some browser versions omit Origin on same-origin POST. Never override an
+# explicitly supplied bad Origin with a good Referer. Only the preinstalled
+# shell URLs qualify as a fallback; authority/prefix lookalikes fail closed.
+if [ "${HTTP_ORIGIN+x}" = x ]; then
+    [ "$HTTP_ORIGIN" = 'http://127.0.0.1:8088' ] || reject '403 Forbidden'
+else
+    case "${HTTP_REFERER-}" in
+        'http://127.0.0.1:8088/'|'http://127.0.0.1:8088/'\?*|\
+        'http://127.0.0.1:8088/index.html'|'http://127.0.0.1:8088/index.html'\?*) ;;
+        *) reject '403 Forbidden' ;;
+    esac
+fi
+[ "${REQUEST_METHOD-}" = 'POST' ] || reject '405 Method Not Allowed'
+case "${CONTENT_TYPE-}" in
+    application/json|application/json\;\ charset=utf-8) ;;
+    *) reject '415 Unsupported Media Type' ;;
+esac
+length=${CONTENT_LENGTH-}
+case "$length" in ''|*[!0-9]*) reject '400 Bad Request' ;; esac
+# Avoid octal arithmetic and unbounded numeric conversion from environment.
+[ "${#length}" -le 5 ] || reject '413 Payload Too Large'
+while [ "${length#0}" != "$length" ]; do length=${length#0}; done
+[ -n "$length" ] || reject '400 Bad Request'
+[ "$length" -le 16384 ] || reject '413 Payload Too Large'
+mkdir -p /run/xuanji || reject '500 Internal Server Error'
+tmp=$(mktemp /run/xuanji/.diagnostics.XXXXXX) || reject '500 Internal Server Error'
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+# Read exactly the declared body, bounded to 16 KiB, never interpolate its contents.
+timeout 3 dd bs=1 count="$length" of="$tmp" 2>/dev/null || reject '400 Bad Request'
+actual=$(wc -c < "$tmp")
+[ "$actual" -eq "$length" ] || reject '400 Bad Request'
+mv -f "$tmp" /run/xuanji/diagnostics.json || reject '500 Internal Server Error'
+printf 'Status: 204 No Content\r\nCache-Control: no-store\r\n\r\n'

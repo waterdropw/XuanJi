@@ -26,9 +26,14 @@ records carry class names only.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import math
 import json
 import logging
 import os
+from pathlib import Path
+import tomllib
 from typing import Any
 
 import httpx
@@ -36,11 +41,50 @@ from pydantic import ValidationError
 
 from .agent_runtime import AgentUnavailable
 from .contracts import AgentDecision, AgentRequest
-from .ui import validate_ui_tree
+from .ui import build_snapshot, validate_device_ui_tree
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_SECONDS = 20.0
+# Generation ceiling, including native reasoning where the gateway counts it.
+# The device UI byte/node/text limits are independent and remain unchanged.
+MAX_OUTPUT_TOKENS = 128 * 1024
+DEFAULT_MAX_TOKENS = MAX_OUTPUT_TOKENS
+DEFAULT_MAX_CONCURRENCY = 4
+
+
+def _validate_timeout(value: float) -> float:
+    if (
+        isinstance(value, bool) or not isinstance(value, (int, float))
+        or not math.isfinite(value) or value <= 0
+    ):
+        raise ValueError("model timeout must be finite and positive")
+    return float(value)
+
+
+def _validate_bound(value: int, maximum: int, name: str) -> int:
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise ValueError(f"{name} must be an integer in 1..{maximum}")
+    return value
+
+
+def _provider_limits_from_env() -> dict[str, Any]:
+    limits: dict[str, Any] = {}
+    for name, key, default, maximum in (
+        ("XUANJI_MODEL_TIMEOUT_S", "timeout", DEFAULT_TIMEOUT_SECONDS, None),
+        ("XUANJI_MODEL_MAX_TOKENS", "max_tokens", DEFAULT_MAX_TOKENS, MAX_OUTPUT_TOKENS),
+        ("XUANJI_MODEL_MAX_CONCURRENCY", "max_concurrency", DEFAULT_MAX_CONCURRENCY, 32),
+    ):
+        raw = os.environ.get(name)
+        try:
+            value = default if raw is None else (float(raw) if maximum is None else int(raw))
+            limits[key] = (
+                _validate_timeout(value) if maximum is None
+                else _validate_bound(value, maximum, name)
+            )
+        except (ValueError, OverflowError):
+            raise ValueError(f"{name} has an invalid limit") from None
+    return limits
 
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-5"
@@ -54,11 +98,21 @@ _SYSTEM_PROMPT = (
     "exactly one agent decision. The user message is a JSON envelope; echo "
     "its session_id and run_id back unchanged in your decision. "
     "ui_intent is a UI tree node with exactly three required fields: "
-    "component (a string, one of: {components}), props (a free-form "
-    "object for that component) and children (an array of nested UI "
+    "component (a string, one of: {components}), props (an "
+    "object containing only text (a string), and optionally action on a "
+    "Button with the sole supported value counter.increment) and children (an array of nested UI "
     "tree nodes, each with the same three fields). The field is named "
     "component — never type, name or kind. Never emit markup, scripts "
-    "or component names outside this list."
+    "or component names outside this list. ui_intent must be an actual JSON "
+    "object, never a JSON-encoded string. Always include presentation_request "
+    "and action_request as null unless the user explicitly requests a "
+    "supported capability in allowed_tools. An absent or empty allowed_tools "
+    "list grants no actions. If text is empty or whitespace-only, ask the "
+    "user what they want to do in a TextPanel: do not invent a task, Button, "
+    "props.action, presentation_request or action_request. For touch or wake "
+    "input, display a short helpful message in a TextPanel, without inventing an action. "
+    "No gap, padding, title, label, style or other props are supported. "
+    "Use props.text for all displayed text."
 )
 
 # The shared shape both providers constrain the model with: the
@@ -109,10 +163,11 @@ def _emit_decision_tool(ui_catalog: list[str]) -> dict[str, Any]:
     ``ui_intent`` is pinned to a recursive ``ui_node`` definition with
     required component/props/children and a component enum drawn from
     the request's catalog — the structure is explicit so the model has
-    no reason to invent a ``type`` alias. ``props`` stays free-form:
-    the local whitelist is the security boundary, not the schema.
+    no reason to invent a ``type`` alias. ``props`` describes the current
+    shell's text/action vocabulary; local validation remains the security
+    boundary, not the schema.
     """
-    return {
+    tool = {
         "name": EMIT_DECISION_TOOL_NAME,
         "description": "Emit the agent decision for the current request.",
         "input_schema": {
@@ -136,7 +191,12 @@ def _emit_decision_tool(ui_catalog: list[str]) -> dict[str, Any]:
                         },
                         "props": {
                             "type": "object",
-                            "description": "Free-form props for the component.",
+                            "properties": {
+                                "text": {"type": "string", "maxLength": 8192},
+                                "action": {"type": "string", "enum": ["counter.increment"]},
+                            },
+                            "additionalProperties": False,
+                            "description": "Only text; action only for Button. No layout props.",
                         },
                         "children": {
                             "type": "array",
@@ -149,6 +209,12 @@ def _emit_decision_tool(ui_catalog: list[str]) -> dict[str, Any]:
             },
         },
     }
+    # Inline the root node type: gateways translating tools for GLM can treat
+    # a ref-only parameter as a string. Keep recursive refs for child nodes,
+    # and retain exactly the same local DTO/UI whitelist validation.
+    schema = tool["input_schema"]
+    schema["properties"]["ui_intent"] = dict(schema["$defs"]["ui_node"])
+    return tool
 
 # OpenAI-compatible structured output: the message content must be JSON
 # conforming to the AgentDecision schema. ``strict`` is deliberately
@@ -157,7 +223,7 @@ def _emit_decision_tool(ui_catalog: list[str]) -> dict[str, Any]:
 # for the free-form ``ui_intent`` props tree the protocol mandates (the
 # device UI vocabulary must stay open-ended, not schema-frozen). The
 # schema therefore only *guides* the model; the hard security boundary
-# stays local — ``AgentDecision`` validation plus ``validate_ui_tree``
+# stays local — ``AgentDecision`` validation plus ``validate_device_ui_tree``
 # whitelist enforcement in ``_validated_decision`` reject anything the
 # device cannot render.
 DECISION_RESPONSE_FORMAT: dict[str, Any] = {
@@ -191,7 +257,9 @@ def _validated_decision(payload: Any, request: AgentRequest) -> AgentDecision:
             "model decision does not belong to the originating request"
         )
     try:
-        decision.ui_intent = validate_ui_tree(decision.ui_intent)
+        decision.ui_intent = validate_device_ui_tree(
+            build_snapshot(decision.ui_intent, decision.message)
+        )
     except ValueError as exc:
         raise AgentUnavailable(
             "model decision ui_intent is not whitelisted"
@@ -213,16 +281,44 @@ class _ModelProvider:
         self,
         *,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._client = httpx.AsyncClient(timeout=timeout, transport=transport)
+        self.timeout = _validate_timeout(timeout)
+        self.max_tokens = _validate_bound(max_tokens, MAX_OUTPUT_TOKENS, "max_tokens")
+        self.max_concurrency = _validate_bound(max_concurrency, 32, "max_concurrency")
+        self._in_flight = 0
+        self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport)
+
+    async def decide(self, request: AgentRequest) -> AgentDecision:
+        # Atomic on the serving loop: no await between admission and increment.
+        # No semaphore waiters, retries, or unbounded admission queue.
+        if self._in_flight >= self.max_concurrency:
+            raise AgentUnavailable("model provider concurrency limit reached")
+        self._in_flight += 1
+        try:
+            async with asyncio.timeout(self.timeout):
+                return await self._decide(request)
+        except TimeoutError as exc:
+            logger.error(
+                "model provider %s request failed with %s",
+                type(self).__name__, type(exc).__name__,
+            )
+            raise AgentUnavailable("model provider unreachable") from exc
+        finally:
+            # CancelledError propagates unchanged, also releasing admission.
+            self._in_flight -= 1
+
+    async def _decide(self, request: AgentRequest) -> AgentDecision:
+        raise NotImplementedError
 
     async def _post_json(
         self, url: str, headers: dict[str, str], payload: dict[str, Any]
     ) -> Any:
         try:
             response = await self._client.post(url, json=payload, headers=headers)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # Class names only: transport exceptions can embed URLs and
             # request bodies must never reach the logs.
             logger.error(
@@ -239,6 +335,32 @@ class _ModelProvider:
             return response.json()
         except ValueError as exc:
             raise AgentUnavailable("model provider returned invalid JSON") from exc
+
+    def _truncated(self, request: AgentRequest) -> None:
+        # Distinguish a real HTTP 200 token-limit stop from unreachable/429
+        # failures without recording content. Live contracts require this
+        # evidence; an arbitrary AgentUnavailable is never a truncation PASS.
+        logger.info("model response rejected %s", json.dumps({
+            "name": type(self).__name__, "model": self.model,
+            "session_id": request.session_id, "run_id": request.run_id,
+            "http_status": 200, "reason": "output_truncated",
+        }, sort_keys=True))
+        raise AgentUnavailable("model provider response was truncated")
+
+    def _decision(self, payload: Any, request: AgentRequest) -> AgentDecision:
+        decision = _validated_decision(payload, request)
+        # A validated real HTTP response, not an offline runtime echo. Hash the
+        # UI for acceptance correlation without logging user/response content.
+        ui_hash = hashlib.sha256(json.dumps(
+            build_snapshot(decision.ui_intent, decision.message), ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"),
+        ).encode()).hexdigest()
+        logger.info("model decision verified %s", json.dumps({
+            "name": type(self).__name__, "model": self.model,
+            "session_id": decision.session_id, "run_id": decision.run_id,
+            "ui_sha256": ui_hash, "http_status": 200,
+        }, sort_keys=True))
+        return decision
 
     async def aclose(self) -> None:
         """Release the connection pool and the injected transport."""
@@ -264,13 +386,20 @@ class AnthropicProvider(_ModelProvider):
         base_url: str = DEFAULT_ANTHROPIC_BASE_URL,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         thinking_disabled: bool = False,
     ) -> None:
         if (api_key is None) == (auth_token is None):
             raise ValueError(
                 "exactly one of api_key or auth_token is required"
             )
-        super().__init__(timeout=timeout, transport=transport)
+        if model == "glm-5.3" and thinking_disabled:
+            raise ValueError("glm-5.3 always thinks; disabling thinking is unsupported")
+        super().__init__(
+            timeout=timeout, transport=transport,
+            max_tokens=max_tokens, max_concurrency=max_concurrency,
+        )
         self._api_key = api_key
         self._auth_token = auth_token
         self.model = model
@@ -280,10 +409,10 @@ class AnthropicProvider(_ModelProvider):
         # call path usable. Default False preserves official behavior.
         self.thinking_disabled = thinking_disabled
 
-    async def decide(self, request: AgentRequest) -> AgentDecision:
+    async def _decide(self, request: AgentRequest) -> AgentDecision:
         payload: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": 1024,
+            "max_tokens": self.max_tokens,
             "system": _SYSTEM_PROMPT.format(
                 components=", ".join(request.ui_catalog)
             ),
@@ -306,19 +435,23 @@ class AnthropicProvider(_ModelProvider):
         body = await self._post_json(
             f"{self.base_url}/v1/messages", headers, payload
         )
+        if isinstance(body, dict) and body.get("stop_reason") == "max_tokens":
+            self._truncated(request)
         content = body.get("content") if isinstance(body, dict) else None
         if not isinstance(content, list):
             raise AgentUnavailable("anthropic response has no content list")
-        for block in content:
-            if (
-                isinstance(block, dict)
-                and block.get("type") == "tool_use"
-                and block.get("name") == EMIT_DECISION_TOOL_NAME
-            ):
-                return _validated_decision(block.get("input"), request)
-        raise AgentUnavailable(
-            "anthropic response contains no emit_decision tool_use block"
-        )
+        if any(not isinstance(block, dict) for block in content):
+            raise AgentUnavailable("anthropic response has malformed content")
+        decisions = [
+            block for block in content
+            if block.get("type") == "tool_use"
+            and block.get("name") == EMIT_DECISION_TOOL_NAME
+        ]
+        if len(decisions) != 1:
+            raise AgentUnavailable(
+                "anthropic response must contain exactly one emit_decision tool_use block"
+            )
+        return self._decision(decisions[0].get("input"), request)
 
 
 class OpenAICompatibleProvider(_ModelProvider):
@@ -332,13 +465,18 @@ class OpenAICompatibleProvider(_ModelProvider):
         base_url: str = DEFAULT_OPENAI_BASE_URL,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     ) -> None:
-        super().__init__(timeout=timeout, transport=transport)
+        super().__init__(
+            timeout=timeout, transport=transport,
+            max_tokens=max_tokens, max_concurrency=max_concurrency,
+        )
         self._api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
 
-    async def decide(self, request: AgentRequest) -> AgentDecision:
+    async def _decide(self, request: AgentRequest) -> AgentDecision:
         payload = {
             "model": self.model,
             "messages": [
@@ -351,6 +489,7 @@ class OpenAICompatibleProvider(_ModelProvider):
                 {"role": "user", "content": _user_content(request)},
             ],
             "response_format": DECISION_RESPONSE_FORMAT,
+            "max_completion_tokens": self.max_tokens,
         }
         headers = {"authorization": f"Bearer {self._api_key}"}
         body = await self._post_json(
@@ -359,7 +498,11 @@ class OpenAICompatibleProvider(_ModelProvider):
         choices = body.get("choices") if isinstance(body, dict) else None
         if not isinstance(choices, list) or not choices:
             raise AgentUnavailable("openai-compatible response has no choices")
-        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if len(choices) != 1 or not isinstance(choices[0], dict):
+            raise AgentUnavailable("openai-compatible response has ambiguous choices")
+        if choices[0].get("finish_reason") == "length":
+            self._truncated(request)
+        message = choices[0].get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
             raise AgentUnavailable("openai-compatible response has no content")
@@ -369,7 +512,7 @@ class OpenAICompatibleProvider(_ModelProvider):
             raise AgentUnavailable(
                 "openai-compatible response content is not valid JSON"
             ) from exc
-        return _validated_decision(decision_payload, request)
+        return self._decision(decision_payload, request)
 
 
 _TRUE_FLAGS = {"1", "true", "yes", "on"}
@@ -395,21 +538,71 @@ def _parse_env_flag(name: str) -> bool | None:
     raise ValueError(f"{name} must be a boolean value")
 
 
+def _provider_from_genesis(
+    config_path: str, transport: httpx.AsyncBaseTransport | None,
+    limits: dict[str, Any],
+) -> AnthropicProvider:
+    """Explicit opt-in to a local Genesis profile; never discover secrets.
+
+    An explicit profile wins over inherited generic OPENAI_API_KEY settings.
+    Credentials stay in the existing local OAuth file, not the repository.
+    Errors name the configuration source but never include its contents.
+    """
+    try:
+        config = tomllib.loads(Path(config_path).expanduser().read_text())
+        llm = config["llm"]
+        profile_id = os.environ.get("XUANJI_GENESIS_PROFILE") or llm["default_provider_profile"]
+        profile = next(p for p in llm["providers"] if p["id"] == profile_id)
+        if profile["provider"] != "anthropic" or profile["auth_mode"] != "oauth":
+            raise ValueError("unsupported Genesis provider authentication")
+        oauth_path = Path(profile["oauth_file"]).expanduser()
+        if not oauth_path.is_absolute():
+            oauth_path = Path(config_path).expanduser().parent / oauth_path
+        credential = json.loads(oauth_path.read_text())["anthropic"]
+        token = credential["access"]
+        if credential["type"] != "oauth" or not isinstance(token, str) or not token.strip():
+            raise ValueError("invalid Genesis OAuth credential")
+        model = os.environ.get("XUANJI_ANTHROPIC_MODEL") or profile["default_model"]
+        base_url = profile["base_url"]
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("invalid Genesis model")
+        url = httpx.URL(base_url)
+        if url.scheme not in {"http", "https"} or not url.host or url.userinfo:
+            raise ValueError("invalid Genesis endpoint")
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, httpx.InvalidURL):
+        raise ValueError("XUANJI_GENESIS_CONFIG has no usable Anthropic OAuth profile") from None
+    # Preserve the selected model's native thinking behavior. In particular,
+    # GLM-5.3 always thinks and rejects a disabled-thinking request. Models
+    # that require opt-out for forced tool use can configure it explicitly.
+    flag = _parse_env_flag("XUANJI_ANTHROPIC_DISABLE_THINKING")
+    return AnthropicProvider(
+        auth_token=token, model=model, base_url=base_url, transport=transport,
+        thinking_disabled=bool(flag), **limits,
+    )
+
+
 def provider_from_env(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> _ModelProvider | None:
-    """Build the configured provider from environment variables only.
+    """Build a provider from explicit environment configuration.
 
     Returns ``None`` when no credential is configured — the caller keeps
     the runtime offline and ``AgentRuntime`` serves its deterministic
-    fallback. Credentials are never read from anywhere but the
-    environment, and their values never reach the logs.
+    fallback. By default credentials come only from the environment.
+    XUANJI_GENESIS_CONFIG explicitly opts into an existing local Genesis
+    Anthropic OAuth profile, taking precedence over inherited credentials.
+    No configuration or credential file is ever auto-discovered; credential
+    values never reach the logs.
 
     Anthropic gateways configured the Claude Code way publish
     ``ANTHROPIC_AUTH_TOKEN`` (Bearer auth) instead of an API key; the
     token takes precedence when both are present, matching the Anthropic
     SDK's own ordering. ``transport`` is an injection point for tests.
     """
+    limits = _provider_limits_from_env()
+    genesis_config = os.environ.get("XUANJI_GENESIS_CONFIG")
+    if genesis_config:
+        return _provider_from_genesis(genesis_config, transport, limits)
     anthropic_token = os.environ.get(
         "XUANJI_ANTHROPIC_AUTH_TOKEN"
     ) or os.environ.get("ANTHROPIC_AUTH_TOKEN")
@@ -430,14 +623,14 @@ def provider_from_env(
                 model=model,
                 base_url=base_url,
                 transport=transport,
-                thinking_disabled=thinking_disabled,
+                thinking_disabled=thinking_disabled, **limits,
             )
         return AnthropicProvider(
             api_key=anthropic_key,
             model=model,
             base_url=base_url,
             transport=transport,
-            thinking_disabled=thinking_disabled,
+            thinking_disabled=thinking_disabled, **limits,
         )
     openai_key = os.environ.get(
         "XUANJI_OPENAI_API_KEY"
@@ -449,6 +642,6 @@ def provider_from_env(
             base_url=os.environ.get(
                 "XUANJI_OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL
             ),
-            transport=transport,
+            transport=transport, **limits,
         )
     return None

@@ -1,549 +1,1814 @@
 #!/usr/bin/env python3
-"""璇玑枢全链路 e2e 容器内驱动（scripts/e2e-shu.sh 从宿主调起）。
+"""Real dual-QEMU Shu acceptance; no inspector/CDP or synthetic device traffic.
 
-网络拓扑：guest(QEMU slirp) → 10.0.2.2:8000 → 容器内 TCP 中继 →
-host.docker.internal:8000 → 宿主璇玑枢。中继是唯一跨边界依赖，
-驱动自身的 HTTP 探测/管理调用也走同一条中继。
-
-启动与发现走镜像内原生链路（session-surface-protocol §12.1）：
-  S45xuanji-bootstrap（等网/持久身份/loopback httpd）
-  → xuanji-discovery（shu.conf 静态回退：QEMU slirp 无多播）
-  → 写 /tmp/xuanji-url（http://127.0.0.1:8088/?ws=...）
-  → 重启 S50cog → Cog 加载入口 URL → device.hello → device.ready
-
-验证项（stdout 打 === [n/5] === 进度标记）：
-  1. 原生 bootstrap 断言（持久身份/httpd :8088/入口 URL 下发）+ hello 注册
-  2. 云端 present 下发 → 端侧渲染（QMP screendump 像素变化）
-  3. 触控注入 → input.event → Agent → surface.switch 渲染
-  4. 离线 present → Cog 重启 → 重连重放渲染（boot_id/device_id 不变）
-  5. 空闲灭屏（SHU_IDLE_SECONDS 到期 → surface.blank → 回本地兜底画面）
+SQLite is read-only server truth. Business screenshots cover the full screen;
+fallback animation is not a valid business frame. Diagnostics come from the real
+WS/render paths; missing instrumentation is an error, not a skipped PASS.
 """
 import hashlib
 import json
+import math
 import os
+from pathlib import Path
 import re
+import signal
 import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 
 HOST_TARGET = os.environ.get("SHU_HOST_TARGET", "host.docker.internal:8000")
-SERIAL_SOCK = "/tmp/xj-shu-serial.sock"
-QMP_SOCK = "/tmp/xj-shu-qmp.sock"
-IMAGES = "/output/images"
-SHOTS = "/work/e2e-shu-shots"
-IDLE_SECONDS = int(os.environ.get("SHU_IDLE_SECONDS", "90"))
+IMAGES = Path(os.environ.get("SHU_IMAGES", "/output/images"))
+ARTIFACTS = Path(os.environ.get("SHU_ARTIFACTS", "/artifacts"))
+DB_PATH = os.environ.get("SHU_DB_PATH", "/state/shu.db")
+IDLE_SECONDS = int(os.environ.get("SHU_IDLE_SECONDS", "3600"))
+SOAK_SECONDS = float(os.environ.get("SHU_SOAK_SECONDS", "15"))
+TIMEOUT = float(os.environ.get("SHU_E2E_TIMEOUT", "180"))
 RESTART_CHECKS = int(os.environ.get("SHU_RESTART_CHECKS", "0"))
-
-PASS, FAIL = 0, 0
-
-
-def ok(msg):
-    global PASS
-    PASS += 1
-    print(f"  [PASS] {msg}", flush=True)
+AGENT_REQUIRED = os.environ.get("SHU_AGENT_REQUIRED", "1")
+GUEST_DIAGNOSTICS = os.environ.get(
+    "SHU_GUEST_DIAGNOSTICS_PATH", "/run/xuanji/diagnostics.json")
+ROOT = Path(__file__).resolve().parents[1]
+SPEC_PATH = ROOT / "scripts/e2e-baseline.json"
 
 
-def fail(msg):
-    global FAIL
-    FAIL += 1
-    print(f"  [FAIL] {msg}", flush=True)
+def load_baseline_spec(path=SPEC_PATH):
+    spec = json.loads(Path(path).read_text())
+    keys = {"max_changed_pixels", "max_changed_ratio", "max_channel_delta",
+            "max_total_channel_delta", "low_delta_max_changed_pixels",
+            "low_delta_max_changed_ratio", "low_delta_max_channel_delta",
+            "low_delta_max_total_channel_delta"}
+    if not isinstance(spec, dict):
+        raise ValueError("invalid e2e baseline specification")
+    tolerance = spec.get("raster_tolerance")
+    if (spec.get("schema_version") != 1 or
+            spec.get("scope") != "session_surface_dual_qemu" or
+            spec.get("resolution") != [1024, 768] or
+            not isinstance(tolerance, dict) or set(tolerance) != keys or
+            any(type(value) not in (int, float) or not 0 <= value < float("inf")
+                for value in tolerance.values())):
+        raise ValueError("invalid e2e baseline specification")
+    return spec
 
 
-def step(n, title):
-    print(f"=== [{n}/5] {title} ===", flush=True)
+SPEC = load_baseline_spec()
+# Both the driver and shell report gate consume the versioned specification.
+RASTER_TOLERANCE = SPEC["raster_tolerance"]
+REPORT = {"schema_version": 1, "scope": SPEC["scope"],
+          "resolution": SPEC["resolution"],
+          "accelerator": "tcg", "result": "running", "agent_required": AGENT_REQUIRED == "1",
+          "external_dependencies": {},
+          "devices": [], "checks": [], "latencies": [],
+          "raster_tolerance": RASTER_TOLERANCE, "raster_checks": [],
+          "not_covered": ["malformed WS messages: real shell unit tests required",
+                          "hardware latency target <100ms: not asserted on TCG",
+                          "7x24 endurance: not asserted by a finite soak",
+                          "real hardware DPMS/display power: virtio reports unsupported; bridge ACK only"]}
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def file_identity(path, optional=False):
+    """Streaming hash of consumed bytes; no contents or absolute paths recorded."""
+    path = Path(path)
+    if optional and not path.exists():
+        return {"present": False}
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+            size += len(block)
+    return {"present": True, "sha256": digest.hexdigest(), "size": size}
+
+
+def git_identity(path):
+    path = Path(path).resolve()
+
+    def git(*args):
+        # Command-scoped ownership opt-in for this checkout only. This is a
+        # read-only invocation, not `git config` or a persistent config update.
+        try:
+            return subprocess.run(
+                ["git", "-c", f"safe.directory={path}", "-C", str(path), *args],
+                check=True, capture_output=True, text=True).stdout.strip()
+        except subprocess.CalledProcessError as exc:
+            # stderr is captured, but never copied into logs/report: it may
+            # contain local configuration details. Keep a safe exit-code error.
+            raise RuntimeError(f"Git identity read failed (exit {exc.returncode})") from None
+    return {"commit": git("rev-parse", "HEAD"),
+            "tags": git("tag", "--points-at", "HEAD").splitlines(),
+            "dirty": bool(git("status", "--porcelain", "--untracked-files=normal"))}
+
+
+def source_paths(root):
+    """Enumerate only known code directories/types; never follow symlinks."""
+    root = Path(root)
+    common = "buildroot-external/board/xuanji/common"
+    shell = f"{common}/rootfs-overlay/usr/share/xuanji/shell"
+    paths = {
+        "buildroot-external/configs/xuanji_qemu_aarch64_defconfig",
+        "buildroot-external/configs/xuanji_rpi4_defconfig",
+        f"{shell}/index.html", f"{shell}/cgi-bin/diagnostics",
+        f"{common}/rootfs-overlay/usr/share/fonts/xuanji/xuanji-subset.ttf",
+        "buildroot/package/wqy-zenhei/wqy-zenhei.mk",
+        "buildroot/package/wqy-zenhei/wqy-zenhei.hash",
+        "scripts/e2e-baseline.json", "shu/pyproject.toml", "Makefile", "scripts/test-shell.js",
+    }
+    paths.update(f"{common}/{name}" for name in (
+        "S45xuanji-bootstrap", "S50cog", "cog-supervisor", "xuanji-discovery",
+        "busybox.config.fragment"))
+    # Recursive traversal is limited to these code trees and suffixes. Hidden
+    # directories and directory/file symlinks are not read or traversed.
+    for directory, suffixes in (("shu/src", {".py"}),
+                                ("buildroot-external/patches/cog", {".patch"})):
+        for parent, directories, files in os.walk(root / directory, followlinks=False):
+            directories[:] = sorted(name for name in directories
+                                     if not name.startswith(".") and name != "__pycache__"
+                                     and not (Path(parent) / name).is_symlink())
+            for name in files:
+                path = Path(parent) / name
+                if not name.startswith(".") and path.suffix in suffixes and not path.is_symlink():
+                    paths.add(path.relative_to(root).as_posix())
+    for directory, patterns in (("scripts", ("e2e-shu*.py", "e2e-shu*.sh")),
+                                (shell, ("*.html", "*.js", "*.css"))):
+        for pattern in patterns:
+            paths.update(path.relative_to(root).as_posix()
+                         for path in (root / directory).glob(pattern)
+                         if path.is_file() and not path.is_symlink())
+    return sorted(paths)
+
+
+def source_identities(root):
+    root = Path(root).resolve()
+    result = {}
+    for name in source_paths(root):
+        path = root / name
+        require(not path.is_symlink() and path.resolve().is_relative_to(root),
+                f"source identity refuses symlink or outside-root file: {name}")
+        result[name] = file_identity(path, optional=True)
+    return result
+
+
+def validate_service_sources(sources):
+    roles = {}
+    for role in ("shu", "agent"):
+        path = ARTIFACTS / f"{role}.log"
+        require(path.is_file() and path.stat().st_size <= 2 << 20, "missing or oversized service source log")
+        events = []
+        for line in path.read_text(errors="replace").splitlines():
+            if "service source identity " not in line:
+                continue
+            try:
+                event = json.loads(line.split("service source identity ", 1)[1])
+            except ValueError:
+                raise AssertionError("invalid service source identity JSON") from None
+            require(isinstance(event, dict) and set(event) == {"role", "files"}
+                    and event["role"] == role and isinstance(event["files"], dict)
+                    and event["files"], "invalid service source identity event")
+            for name, digest in event["files"].items():
+                require(isinstance(name, str) and not name.startswith("/")
+                        and ".." not in Path(name).parts and name.endswith(".py")
+                        and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+                        "invalid service source file identity")
+                identity = sources.get(f"shu/src/xuanji_shu/{name}", {})
+                require(identity.get("present") is True and identity.get("sha256") == digest,
+                        "service source differs from baseline source bytes")
+            events.append(event)
+        require(events, f"missing {role} service source identity")
+        require(all(event == events[0] for event in events), "service restart source identity changed")
+        roles[role] = events[0]
+    return roles
+
+
+def validate_source_start(sources):
+    snapshot = json.loads((ARTIFACTS / "source-start.json").read_text())
+    require(snapshot == sources, "source bytes changed between host startup and baseline collection")
+    return validate_service_sources(sources)
+
+
+def validate_source_end(sources, root=ROOT):
+    require(source_identities(root) == sources, "source bytes changed during acceptance")
+    validate_service_sources(sources)
+    return {"result": "passed"}
+
+
+QEMU_RUNTIME = {"accelerator": "tcg", "machine": "virt", "cpu": "cortex-a57",
+                "smp": 4, "memory_mib": 1024}
+
+
+def qemu_runtime_args():
+    """Single source for actual launch flags and recorded hardware identity."""
+    return ["-accel", QEMU_RUNTIME["accelerator"], "-machine", QEMU_RUNTIME["machine"],
+            "-cpu", QEMU_RUNTIME["cpu"], "-smp", str(QEMU_RUNTIME["smp"]),
+            "-m", str(QEMU_RUNTIME["memory_mib"])]
+
+
+def configured_model_provider():
+    """Read only this run's bounded startup log; return allowlisted metadata."""
+    path = ARTIFACTS / "agent.log"
+    if not path.is_file():
+        require(AGENT_REQUIRED == "0", "required model provider configuration missing")
+        return None
+    require(path.stat().st_size <= 2 << 20, "model provider startup log exceeds limit")
+    events = []
+    offline = False
+    with path.open("r", encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if "model provider configured " in line:
+                try:
+                    events.append(json.loads(line.split("model provider configured ", 1)[1]))
+                except ValueError:
+                    raise AssertionError("invalid model provider configuration JSON") from None
+            if line.strip() == "model provider offline":
+                offline = True
+    require(len(events) <= 1 and not (events and offline),
+            "ambiguous model provider startup configuration")
+    if not events:
+        require(AGENT_REQUIRED == "0", "required model provider configuration missing or offline")
+        return None
+    config = events[0]
+    keys = {"name", "model", "max_tokens", "timeout_seconds", "max_concurrency",
+            "thinking_disabled", "endpoint_sha256"}
+    require(isinstance(config, dict) and set(config) == keys,
+            "invalid model provider configuration keys")
+    require(isinstance(config["name"], str) and
+            config["name"] in {"AnthropicProvider", "OpenAICompatibleProvider"},
+            "invalid model provider type")
+    require(isinstance(config["model"], str) and 0 < len(config["model"]) <= 256
+            and config["model"].strip() == config["model"]
+            and not any(ord(char) < 32 for char in config["model"]), "invalid configured model")
+    for key, upper in (("max_tokens", 131072), ("max_concurrency", 32)):
+        require(type(config[key]) is int and 0 < config[key] <= upper,
+                f"invalid model provider {key}")
+    timeout = config["timeout_seconds"]
+    require(type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0,
+            "invalid model provider timeout_seconds")
+    require(type(config["thinking_disabled"]) is bool, "invalid model thinking flag")
+    require(isinstance(config["endpoint_sha256"], str) and
+            re.fullmatch(r"[0-9a-f]{64}", config["endpoint_sha256"]), "invalid model endpoint identity")
+    return config
+
+
+def collect_provenance(root=ROOT, images=IMAGES, output_config=Path("/output/.config"),
+                       docker_image_id=None):
+    model_provider = configured_model_provider()
+    root, images = Path(root), Path(images)
+    sources = source_identities(root)
+    image_id = docker_image_id or os.environ.get("SHU_DOCKER_IMAGE_ID", "")
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", image_id), "missing actual Docker image ID")
+    return {"schema_version": 1, "docker_image_id": image_id,
+            "model_provider": model_provider,
+            "images": {name: file_identity(images / name)
+                       for name in ("Image", "rootfs.ext2", "data.ext4")},
+            "output_config": file_identity(output_config, optional=True),
+            "source_files": sources,
+            "built_font": file_identity(
+                images.parent / "target/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+                optional=True),
+            "buildroot": git_identity(root / "buildroot"),
+            "repository": git_identity(root),
+            "spec": file_identity(root / "scripts/e2e-baseline.json"),
+            "uv_lock": file_identity(root / "shu/uv.lock"),
+            # Deliberate allowlist: never dump env, endpoints, profiles or secrets.
+            "runtime": {**QEMU_RUNTIME, "resolution": SPEC["resolution"],
+                        "idle_seconds": IDLE_SECONDS, "soak_seconds": SOAK_SECONDS,
+                        "timeout_seconds": TIMEOUT, "restart_checks": RESTART_CHECKS,
+                        "restart_service": os.environ.get("SHU_RESTART_SERVICE", "0") == "1",
+                        "agent_required": AGENT_REQUIRED == "1", "mdns": False}}
+
+
+def validate_manifest(provenance, manifest_path):
+    """Require a passed report's code/lock/image bytes; ignore Git metadata."""
+    manifest = json.loads(Path(manifest_path).read_text())
+    require(isinstance(manifest, dict), "baseline manifest must be a report object")
+    require(manifest.get("result") == "passed", "baseline manifest report was not passed")
+    expected = manifest.get("provenance")
+    require(isinstance(expected, dict), "baseline manifest missing provenance")
+    keys = ("spec", "docker_image_id", "images", "source_files", "uv_lock", "model_provider")
+    for key in keys:
+        require(key in expected and expected[key] == provenance[key],
+                f"baseline manifest mismatch: {key}")
+    return {"result": "passed", "manifest": file_identity(manifest_path),
+            "validated": list(keys)}
+
+
+def font_codepoints(charset):
+    """Parse the real fontconfig charset, not a family-name/load-success claim."""
+    points = set()
+    for token in charset.split():
+        bounds = token.split("-")
+        require(1 <= len(bounds) <= 2 and all(re.fullmatch(r"[0-9a-fA-F]+", value)
+                                           for value in bounds), "invalid font charset")
+        start, end = int(bounds[0], 16), int(bounds[-1], 16)
+        require(0 <= start <= end <= 0x10ffff, "invalid font codepoint range")
+        points.update(range(start, end + 1))
+    return points
+
+
+def compare_crops(actual, expected):
+    """Bounded pixel noise only; no resizing, blur, masking or perceptual score."""
+    result = {"actual_crop_sha256": actual["sha256"],
+              "expected_crop_sha256": expected["sha256"],
+              "dimensions_match": (actual["width"], actual["height"], actual["crop_bounds"]) ==
+                                  (expected["width"], expected["height"], expected["crop_bounds"]),
+              "equivalent": False}
+    if not result["dimensions_match"]:
+        return result
+    a, b = actual["crop"], expected["crop"]
+    require(len(a) == len(b) and len(a) > 0 and len(a) % 3 == 0, "invalid crop pixels")
+    changed = set()
+    total_delta = max_delta = 0
+    if a != b:
+        for index, (left, right) in enumerate(zip(a, b)):
+            delta = abs(left - right)
+            if delta:
+                changed.add(index // 3)
+                total_delta += delta
+                max_delta = max(max_delta, delta)
+    left, top, right, _ = actual["crop_bounds"]
+    crop_width = right - left
+    ratio = len(changed) / (len(a) // 3)
+    sparse = (len(changed) <= RASTER_TOLERANCE["max_changed_pixels"] and
+              ratio <= RASTER_TOLERANCE["max_changed_ratio"] and
+              max_delta <= RASTER_TOLERANCE["max_channel_delta"] and
+              total_delta <= RASTER_TOLERANCE["max_total_channel_delta"])
+    low_delta = (len(changed) <= RASTER_TOLERANCE["low_delta_max_changed_pixels"] and
+                 ratio <= RASTER_TOLERANCE["low_delta_max_changed_ratio"] and
+                 max_delta <= RASTER_TOLERANCE["low_delta_max_channel_delta"] and
+                 total_delta <= RASTER_TOLERANCE["low_delta_max_total_channel_delta"])
+    result.update({"changed_pixels": len(changed), "changed_ratio": ratio,
+                   "max_channel_delta": max_delta, "total_channel_delta": total_delta,
+                   "sample_positions": [[left + index % crop_width, top + index // crop_width]
+                                        for index in sorted(changed)[:16]],
+                   "matched_tolerance": "exact" if not changed else (
+                       "sparse_aa" if sparse else "low_delta_aa" if low_delta else None),
+                   "equivalent": sparse or low_delta})
+    return result
+
+
+def ok(message):
+    REPORT["checks"].append(message)
+    print(f"  [PASS] {message}", flush=True)
+
+
+def wait_for(label, probe, predicate=bool, timeout=TIMEOUT):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            last = probe()
+            if predicate(last):
+                return last
+        except (OSError, ValueError, RuntimeError) as exc:
+            last = str(exc)
+        time.sleep(1)
+    raise TimeoutError(f"{label} timeout; last={last!r}")
 
 
 def http(method, path, body=None, timeout=10):
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(
+    request = urllib.request.Request(
         f"http://127.0.0.1:8000{path}", data=data, method=method,
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
 
 
-# -- TCP 中继：127.0.0.1:8000 → 宿主璇玑枢 ------------------------------------
+def rows(sql, args=()):
+    # Open a new read-only connection for each probe so no stale transaction or
+    # WAL checkpoint assumptions survive a server restart.
+    uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
+    with sqlite3.connect(uri, uri=True, timeout=10) as db:
+        db.row_factory = sqlite3.Row
+        result = [dict(row) for row in db.execute(sql, args)]
+    return result
 
-def _pump(src, dst):
-    try:
-        while True:
-            chunk = src.recv(65536)
-            if not chunk:
-                break
-            dst.sendall(chunk)
-    except OSError:
-        pass
-    finally:
+
+def view(device):
+    result = rows("SELECT * FROM surface_views WHERE device_id=? AND surface_id='main'",
+                  (device.device_id,))
+    require(len(result) == 1, f"missing composite view for {device.name}")
+    state = result[0]
+    state["ui"] = json.loads(state["ui"]) if state["ui"] else None
+    return state
+
+
+class Relay:
+    """One owned listener; close its connections and threads on all exit paths."""
+    def __init__(self):
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.connections = set()
+        self.server = socket.socket()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 8000))
+        self.server.listen(64)
+        self.server.settimeout(0.5)
+        self.thread = threading.Thread(target=self.accept, daemon=True)
+        self.thread.start()
+
+    def accept(self):
+        host, port = HOST_TARGET.rsplit(":", 1)
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            try:
+                remote = socket.create_connection((host, int(port)), timeout=5)
+            except OSError:
+                conn.close()
+                continue
+            remote.settimeout(None)
+            with self.lock:
+                if self.stop.is_set():
+                    conn.close()
+                    remote.close()
+                    return
+                self.connections.update((conn, remote))
+            threading.Thread(target=self.forward, args=(conn, remote), daemon=True).start()
+            threading.Thread(target=self.forward, args=(remote, conn), daemon=True).start()
+
+    def forward(self, src, dst):
         try:
-            dst.shutdown(socket.SHUT_WR)
+            while not self.stop.is_set():
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
         except OSError:
             pass
+        finally:
+            with self.lock:
+                self.connections.discard(src)
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            src.close()
 
-
-def relay_loop(listen_port=8000, target=None):
-    host, port = (target or HOST_TARGET).rsplit(":", 1)
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", listen_port))
-    srv.listen(64)
-    while True:
-        conn, _ = srv.accept()
-        try:
-            remote = socket.create_connection((host, int(port)), timeout=10)
-        except OSError as exc:
-            print(f"relay:{listen_port} 回连宿主失败 {exc}", flush=True)
-            conn.close()
-            continue
-        threading.Thread(target=_pump, args=(conn, remote), daemon=True).start()
-        threading.Thread(target=_pump, args=(remote, conn), daemon=True).start()
-
-
-# -- QEMU / 串口 / QMP --------------------------------------------------------
-
-def qemu_start():
-    return subprocess.Popen(
-        ["qemu-system-aarch64",
-         "-machine", "virt", "-cpu", "cortex-a57", "-smp", "4", "-m", "1024",
-         "-device", "virtio-gpu-pci", "-device", "virtio-tablet-pci",
-         # -display none 下 input-send-event 会静默丢弃（QEMU 6.2，e2e-m2 实测）：
-         # 叠加 VNC console 提供可绑定/可截屏的图形 console，无需客户端连接
-         "-display", "none", "-vnc", ":0",
-         "-serial", f"unix:{SERIAL_SOCK},server,nowait",
-         "-qmp", f"unix:{QMP_SOCK},server,nowait",
-         "-kernel", f"{IMAGES}/Image",
-         "-append", "root=/dev/vda ro console=ttyAMA0",
-         "-drive", f"file={IMAGES}/rootfs.ext2,format=raw,if=virtio",
-         "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,romfile="],
-        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    def close(self):
+        self.stop.set()
+        self.server.close()
+        with self.lock:
+            for conn in self.connections:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                conn.close()
+            self.connections.clear()
+        self.thread.join(timeout=6)
 
 
 class Serial:
-    """串口 unix socket 驱动：常驻后台线程无条件持续排空 socket。
-
-    console（serial unix socket）缓冲写满会阻塞 guest 内一切写 console
-    的进程（dev 镜像 Cog 调试日志直写 console 时，等待期无人读串口 →
-    渲染进程被自己的日志卡死）。因此排空是本对象的常驻行为（pump 线程），
-    调用方任意 sleep 都安全，不存在"记得排一下"的人肉约定。
-    expect/run 只消费 pump 累积的 buf，自身不做 recv。
-    """
-
-    BUF_KEEP = 1 << 18  # buf 只留尾部 256KB，防长跑下内核日志无限增长
-
-    def __init__(self):
+    """Always drain the console, including during long TCG rendering waits."""
+    def __init__(self, path, logfile):
         self.buf = b""
-        self._lock = threading.Lock()
+        self.lock = threading.Lock()
         self.dead = False
-        for _ in range(30):
-            try:
-                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self.s.connect(SERIAL_SOCK)
-                self.s.settimeout(0.5)
-                break
-            except OSError:
-                time.sleep(1)
-        else:
-            raise RuntimeError("串口 socket 连接失败")
-        threading.Thread(target=self._pump, daemon=True).start()
+        self.log = open(logfile, "ab", buffering=0)
+        self.log_remaining = max(0, (2 << 20) - self.log.tell())
+        try:
+            self.s = wait_for("serial socket", lambda: self.connect(path), timeout=40)
+        except BaseException:
+            self.log.close()
+            raise
+        self.s.settimeout(0.5)
+        self.thread = threading.Thread(target=self.pump, daemon=True)
+        self.thread.start()
 
-    def _pump(self):
-        while True:
+    @staticmethod
+    def connect(path):
+        conn = socket.socket(socket.AF_UNIX)
+        try:
+            conn.connect(str(path))
+            return conn
+        except OSError:
+            conn.close()
+            raise
+
+    def pump(self):
+        while not self.dead:
             try:
                 data = self.s.recv(65536)
             except socket.timeout:
-                continue  # 空闲期正常超时；OSError 是其父类，必须先拦
+                continue
             except OSError:
-                return
+                break
             if not data:
-                self.dead = True  # QEMU 已退出
-                return
-            with self._lock:
-                self.buf += data
-                if len(self.buf) > self.BUF_KEEP:
-                    self.buf = self.buf[-self.BUF_KEEP:]
+                break
+            if self.log_remaining:
+                retained = data[:self.log_remaining]
+                self.log.write(retained)
+                self.log_remaining -= len(retained)
+            with self.lock:
+                self.buf = (self.buf + data)[-(1 << 19):]
+        self.dead = True
 
-    def _scan(self):
-        with self._lock:
-            return self.buf
-
-    def _consume(self):
-        with self._lock:
-            self.buf = b""
+    def scan(self):
+        with self.lock:
+            return self.buf.decode("utf-8", "replace")
 
     def send(self, text):
         self.s.sendall((text + "\n").encode())
 
     def expect(self, pattern, timeout=300):
-        end = time.time() + timeout
-        while time.time() < end:
-            raw = self._scan()
-            if re.search(pattern, raw.decode("utf-8", "replace")):
-                self._consume()
-                return True
-            time.sleep(0.1)
-        tail = raw.decode("utf-8", "replace")[-2000:]
-        raise TimeoutError(f"等待 {pattern!r} 超时；串口尾部：\n{tail}")
+        wait_for(f"console {pattern}", self.scan,
+                 lambda text: re.search(pattern, text), timeout)
+        with self.lock:
+            self.buf = b""
 
-    def run(self, cmdline, sec=30):
-        n = f"x{threading.get_ident() % 10000}"
-        self.send(f"{cmdline} > /tmp/drv-out.txt 2>&1")
-        self.send(f"echo ==D{n}S==; cat /tmp/drv-out.txt; echo ==D{n}E==")
-        pat = re.compile(rf"(?s)(?m)^==D{n}S==\s*\n(.*?)==D{n}E==")
-        end = time.time() + sec
-        while time.time() < end:
-            m = pat.search(self._scan().decode("utf-8", "replace"))
-            if m:
-                self._consume()
-                return m.group(1)
-            time.sleep(0.1)
-        raise TimeoutError(f"命令超时：{cmdline}")
+    def run(self, command, timeout=30):
+        # Group redirection captures every command; unique markers avoid echoed
+        # console commands and previous output. Preserve guest exit status.
+        token = uuid.uuid4().hex
+        self.send(f"( {command} ) > /tmp/e2e-out 2>&1; rc=$?; "
+                  f"printf '\\nBEGIN-{token}\\n'; cat /tmp/e2e-out; "
+                  f"printf '\\nEND-{token}:%s\\n' \"$rc\"")
+        pattern = re.compile(rf"(?m)^BEGIN-{token}\r?\n(.*?)^END-{token}:(\d+)\r?$", re.S)
+        text = wait_for(f"guest command {command}", self.scan,
+                        lambda output: pattern.search(output), timeout)
+        match = pattern.search(text)
+        with self.lock:
+            self.buf = b""
+        if int(match[2]):
+            raise RuntimeError(f"guest exit={match[2]}: {command}: {match[1]}")
+        return match[1].strip()
+
+    def close(self):
+        self.dead = True
+        try:
+            self.s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.s.close()
+        self.thread.join(timeout=2)
+        self.log.close()
 
 
 class Qmp:
-    def __init__(self):
-        for _ in range(30):
-            try:
-                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self.s.connect(QMP_SOCK)
-                self.s.settimeout(120)
-                self.fo = self.s.makefile("rw")
-                break
-            except OSError:
-                time.sleep(1)
+    def __init__(self, path, name):
+        self.name = name
+        self.s = wait_for("QMP socket", lambda: Serial.connect(path), timeout=40)
+        self.s.settimeout(120)
+        self.file = self.s.makefile("rw")
+        try:
+            require("QMP" in json.loads(self.file.readline()), "invalid QMP greeting")
+            self.cmd("qmp_capabilities")
+        except BaseException:
+            self.close()
+            raise
+
+    def cmd(self, execute, arguments=None):
+        token = uuid.uuid4().hex
+        request = {"execute": execute, "id": token}
+        if arguments is not None:
+            request["arguments"] = arguments
+        self.file.write(json.dumps(request) + "\n")
+        self.file.flush()
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            self.s.settimeout(max(0.01, deadline - time.monotonic()))
+            line = self.file.readline()
+            require(line, "QMP disconnected")
+            response = json.loads(line)
+            if response.get("id") == token:
+                if "error" in response:
+                    raise RuntimeError(f"QMP {execute}: {response['error']}")
+                return response["return"]
+        raise TimeoutError(f"QMP {execute} timeout")
+
+    def tap(self, x, y, width, height):
+        # Exactly one down/up pair, never a grid of taps that may increment twice.
+        require(0 <= x < width and 0 <= y < height, "tap outside screenshot")
+        self.cmd("input-send-event", {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / width)}},
+            {"type": "abs", "data": {"axis": "y", "value": int(y * 32767 / height)}},
+            {"type": "btn", "data": {"down": True, "button": "left"}},
+            {"type": "btn", "data": {"down": False, "button": "left"}}]})
+        # Park the pointer outside the stable business crop after releasing it.
+        # Motion only: no second click/input action. Blank still checks every
+        # pixel, so a visible corner cursor must be fixed by the native layer.
+        self.cmd("input-send-event", {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": 0}},
+            {"type": "abs", "data": {"axis": "y", "value": 0}}]})
+
+    def shot(self, label, blank=False):
+        path = ARTIFACTS / f"{self.name}-{label}.ppm"
+        self.cmd("screendump", {"filename": str(path)})
+        raw = path.read_bytes()
+        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", raw)
+        require(header is not None, "expected 8-bit P6 PPM")
+        width, height = map(int, header.groups())
+        require([width, height] == SPEC["resolution"], "screenshot resolution differs from baseline")
+        pixels = raw[header.end():]
+        require(len(pixels) == width * height * 3, "incomplete screenshot")
+        # The opaque business layer covers the entire screen. Compare all
+        # pixels: never crop away wrong layout, fallback content or old glyphs.
+        left, top, right, bottom = 0, 0, width, height
+        crop = pixels
+        if blank:
+            # Blank means a black overlay, not a different fallback screenshot.
+            if not (sum(pixels) / len(pixels) < 3 and max(pixels) <= 12):
+                raise RuntimeError("blank is not yet a black overlay")
         else:
-            raise RuntimeError("QMP socket 连接失败")
-        self._drain_greeting()
-        self.cmd({"execute": "qmp_capabilities"})
+            if not (sum(crop) / len(crop) > 8 and max(crop) - min(crop) > 8):
+                raise RuntimeError("non-blank step has no visible nonuniform panel content")
+        return {"sha256": hashlib.sha256(crop).hexdigest(),
+                "width": width, "height": height, "crop": crop,
+                "crop_bounds": [left, top, right, bottom], "path": path.name}
 
-    def _drain_greeting(self):
-        while True:
-            line = self.fo.readline()
-            if not line:
-                raise SystemExit("QMP 断开")
-            # 问候语只含 "QMP" 字段（无 return/error），必须按它判定，
-            # 否则会在 qmp_capabilities 发出前阻塞 readline（死锁，e2e 踩坑）
-            if '"QMP"' in line:
-                return
+    def stable_shot(self, label, blank=False, different=None, same=None):
+        previous, count, comparisons = None, 0, {}
 
-    def cmd(self, obj, timeout=120):
-        deadline = time.monotonic() + timeout
-        self.s.settimeout(timeout)
-        self.fo.write(json.dumps(obj) + "\n")
-        self.fo.flush()
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("QMP 命令超时")
-            self.s.settimeout(remaining)
-            line = self.fo.readline()
-            if not line:
-                raise SystemExit("QMP 断开")
-            r = json.loads(line)
-            if "return" in r or "error" in r:
-                return r
+        def probe():
+            nonlocal previous, count, comparisons
+            try:
+                shot = self.shot(label, blank=blank)
+            except (OSError, ValueError, RuntimeError):
+                previous, count, comparisons = None, 0, {}
+                raise
+            digest = shot["sha256"]
+            comparisons = {}
+            count = count + 1 if digest == previous else 1
+            previous = digest
+            if count < 3:
+                return None
+            comparisons = {}
+            if different is not None:
+                comparisons["different"] = compare_crops(shot, different)
+            if same is not None:
+                comparisons["same"] = compare_crops(shot, same)
+            # A noisy old frame is still old. Do not weaken the freshness gate.
+            if (different is not None and (
+                    not comparisons["different"]["dimensions_match"] or
+                    comparisons["different"]["equivalent"])) or (
+                    same is not None and not comparisons["same"]["equivalent"]):
+                return None
+            return shot
 
-    MAX = 0x7FFF
-
-    def inject_tap(self, x, y):
-        ax, ay = x * self.MAX // 1024, y * self.MAX // 768
-        events = [{"type": "abs", "data": {"axis": "x", "value": ax}},
-                  {"type": "abs", "data": {"axis": "y", "value": ay}},
-                  {"type": "btn", "data": {"down": True, "button": "left"}},
-                  {"type": "btn", "data": {"down": False, "button": "left"}}]
-        self.cmd({"execute": "input-send-event",
-                  "arguments": {"events": events}})
-
-    def screendump(self, name, timeout=120):
-        # QEMU 6.2 writes P6 PPM regardless of the filename extension.
-        path = f"{SHOTS}/{name}.ppm"
-        r = self.cmd({"execute": "screendump", "arguments": {"filename": path}}, timeout)
-        if "error" in r:
-            raise RuntimeError(f"screendump 失败：{r}")
-        with open(path, "rb") as f:
-            raw = f.read()
-        match = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", raw)
-        if not match:
-            raise RuntimeError("截屏不是预期的 8-bit P6 PPM")
-        width, height = map(int, match.groups())
-        pixels = raw[match.end():]
-        if len(pixels) != width * height * 3:
-            raise RuntimeError("截屏像素数据不完整")
-        samples = [(pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3
-                   for i in range(0, len(pixels), 3 * 97)]
-        luma = sum(samples) / len(samples)
-        # All expected e2e views contain visible, nonuniform content.
-        # Black/white startup frames must never pass a hash-change assertion.
-        if luma < 8 or luma > 247 or max(samples) - min(samples) < 8:
-            raise RuntimeError(f"截屏没有有效内容（亮度={luma:.1f}）")
-        return hashlib.md5(raw).hexdigest()
-
-
-def wait_visible(qmp, name, timeout=60, different_from=None):
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
+        evidence = {"instance": self.name, "operation": label, "blank": blank,
+                    "expected_screenshot": same["path"] if same is not None else None,
+                    "rejected_screenshot": different["path"] if different is not None else None}
         try:
-            digest = qmp.screendump(name, timeout=deadline - time.monotonic())
-            if digest == different_from:
-                raise RuntimeError("仍是重启前的画面")
-            return digest
-        except RuntimeError as exc:
-            last = exc
-            time.sleep(2)
-    raise TimeoutError(f"等待有效画面 {name} 超时：{last}")
-
-
-def check_restart_ownership(ser, qmp):
-    """Hold the old WebProcess alive to expose primary DRM fd inheritance."""
-    if RESTART_CHECKS:
-        ser.run("mount -t debugfs debugfs /sys/kernel/debug", 15)
-    for index in range(RESTART_CHECKS):
-        cog = ser.run("pidof cog", 15).strip()
-        children = []
-        for pid in ser.run("pidof WPEWebProcess", 15).split():
-            stat = ser.run(f"cat /proc/{pid}/stat", 15).split()
-            if len(stat) > 21 and stat[3] == cog and stat[2] != "Z":
-                children.append((pid, stat[21]))
-        if len(children) != 1:
-            raise RuntimeError(f"预期 Cog {cog} 的一个 WebProcess，实际={children}")
-        child, identity = children[0]
-        before = wait_visible(qmp, f"restart-{index + 1}-before")
-        try:
-            ser.run(f"kill -STOP {child}", 15)
-            stat = ser.run(f"cat /proc/{child}/stat", 15).split()
-            if stat[2] != "T" or stat[21] != identity:
-                raise RuntimeError("旧 WebProcess 未成功冻结")
-            ser.run("/etc/init.d/S50cog restart", 40)
-            http("POST", "/v1/surfaces/main/present", {
-                "event_id": f"e2e-restart-{index}", "session_id": "s-e2e",
-                "display": "on",
-                "ui": {"component": "TextPanel",
-                       "props": {"text": f"DRM restart ownership {index + 1}"},
-                       "children": []},
-            })
-            wait_visible(qmp, f"restart-{index + 1}", different_from=before)
-            stat = ser.run(f"cat /proc/{child}/stat", 15).split()
-            if stat[2] != "T" or stat[21] != identity:
-                raise RuntimeError("回归前提失效：旧 WebProcess 已退出或恢复")
-            cog = ser.run("pidof cog", 15).strip()
-            clients = ser.run("cat /sys/kernel/debug/dri/0/clients", 15)
-            if not re.search(rf"(?m)^\s*cog\s+{re.escape(cog)}\s+\d+\s+y\s", clients):
-                raise RuntimeError(f"新 Cog 没有 DRM master：{clients}")
-            ok(f"restart#{index + 1}：旧 WebProcess 冻结，新 Cog 获得 master 并渲染新画面")
-        finally:
-            ser.run(f"kill -CONT {child}", 15)
-
-
-def wait_health(what, predicate, timeout):
-    end = time.time() + timeout
-    last = None
-    while time.time() < end:
-        try:
-            last = http("GET", "/health")
-            if predicate(last):
-                return last
-        except OSError as exc:
-            last = str(exc)
-        time.sleep(2)
-    raise TimeoutError(f"等待 {what} 超时；最后状态：{last}")
-
-
-def wait_native_entry(ser):
-    """断言原生 bootstrap 链路产物（session-surface-protocol §12.1）。
-
-    轮询等待发现循环写出入口 URL（S45 后台 spawn，时序与 shell 提示符
-    无关），并校验持久身份、boot_id、loopback httpd 与 URL 内容：
-    file:// 兜底页仍会先跑（v1 协议、连不上即重试），URL 写出后
-    发现循环重启 Cog 切到 http 入口——因此此处只认非空 URL。
-    返回 (device_id, boot_id, url)。
-    """
-    # 注意：run() 追加的重定向只绑定最后一条简单命令，读取命令必须保持
-    # 纯命令（不能以 '; true' 收尾），否则输出直接落串口、抓不到（历史坑）
-    dev = ser.run("cat /run/xuanji/device_id", 15).strip()
-    boot = ser.run("cat /run/xuanji/boot_id", 15).strip()
-    if not dev or not boot:
-        raise SystemExit(f"FAIL：S45 身份缺失 device={dev!r} boot={boot!r}")
-
-    url = ""
-    for _ in range(30):  # 发现循环首轮即解析（shu.conf 静态回退），≤60s
-        url = ser.run("cat /tmp/xuanji-url", 15).strip()
-        if url.startswith("http://127.0.0.1:8088/?ws="):
-            break
-        time.sleep(2)
-    if not url.startswith("http://127.0.0.1:8088/?ws="):
-        raise SystemExit(f"FAIL：发现循环未下发入口 URL，实际 {url!r}")
-    m = re.search(r"device=([^&]*)&boot=([^&\s]*)", url)
-    if not m or m.group(1) != dev or m.group(2) != boot:
-        raise SystemExit(f"FAIL：URL 身份参数与 S45 不符 url={url!r} dev={dev!r} boot={boot!r}")
-
-    persistent = ser.run("cat /data/identity/device_id", 15).strip()
-    if persistent.startswith("cat:"):
-        print("  [WARN] /data 未挂载，设备身份退回 tmpfs（仅限开发镜像）", flush=True)
-    elif persistent != dev:
-        raise SystemExit(f"FAIL：/data/identity/device_id={persistent!r} 与 /run 不一致 {dev!r}")
-
-    # grep 判定而非 head 取前缀：串口 console 上 Cog 的异步调试日志会
-    # 混进命令输出（G_MESSAGES_DEBUG 直写 console），按前缀比较会误判
-    probe = ser.run(
-        "wget -q -O- http://127.0.0.1:8088/ | "
-        "grep -m1 '<!DOCTYPE html>' | head -c 15", 20).strip()
-    if probe != "<!DOCTYPE html>":
-        raise SystemExit(f"FAIL：loopback httpd 壳页面不可达，实际 {probe!r}")
-    return dev, boot, url
-
-
-def dump_device_state(ser):
-    """注册超时时转储端侧现场（降级标记/Cog 实况/连接表）。"""
-    for label, cmd in (
-        ("降级标记", "ls /run/cog.degraded 2>&1"),
-        ("cog 进程数", "pidof cog | wc -w"),
-        ("cog cmdline", "for p in $(pidof cog); do "
-         "cat /proc/$p/cmdline | tr '\\0' ' '; echo; done"),
-        ("TCP 连接", "netstat -tn 2>/dev/null | head -8"),
-    ):
-        try:
-            print(f"  [{label}] {ser.run(cmd, 10)[:300]}".rstrip(), flush=True)
+            shot = wait_for(f"stable screenshot {self.name}/{label}", probe)
+            source = ARTIFACTS / shot["path"]
+            retained = source.with_name(f"{source.stem}-{shot['sha256'][:12]}.ppm")
+            retained.write_bytes(source.read_bytes())
+            shot["path"] = retained.name
+            REPORT["raster_checks"].append({**evidence, "screenshot": shot["path"],
+                                           "crop_sha256": shot["sha256"],
+                                           "consecutive_frames": count,
+                                           "comparisons": comparisons, "result": "passed"})
+            return shot
         except TimeoutError as exc:
-            print(f"  [{label}] 串口超时：{exc}"[:200], flush=True)
+            REPORT["raster_checks"].append({**evidence, "crop_sha256": previous,
+                                           "consecutive_frames": count,
+                                           "comparisons": comparisons, "result": "failed"})
+            raise TimeoutError(
+                f"{exc}; last_crop_sha256={previous}; consecutive_frames={count}; "
+                f"crop_comparisons={comparisons}"
+            ) from exc
+
+    def close(self):
+        self.file.close()
+        self.s.close()
+
+
+class Device:
+    def __init__(self, index, directory):
+        self.name = f"qemu-{index + 1}"
+        self.index = index
+        self.directory = Path(directory) / self.name
+        self.directory.mkdir()
+        self.serial_path = Path(os.environ.get(
+            f"SHU_QEMU_{index + 1}_SERIAL", str(self.directory / "serial.sock")))
+        self.qmp_path = Path(os.environ.get(
+            f"SHU_QEMU_{index + 1}_QMP", str(self.directory / "qmp.sock")))
+        self.vnc = os.environ.get(f"SHU_QEMU_{index + 1}_VNC", f"127.0.0.1:{index}")
+        self.process = self.serial = self.qmp = self.log = None
+        self.owns_sockets = False
+        self.device_id = self.boot_id = None
+        self.last_diagnostic = None
+        self.record = {"instance": self.name, "vnc": self.vnc, "samples": []}
+        REPORT["devices"].append(self.record)
+
+    def start(self):
+        for base in ("rootfs.ext2", "data.ext4"):
+            backing = (IMAGES / base).resolve()
+            require(backing.is_file(), f"required existing image missing: {backing}")
+            overlay = self.directory / f"{base}.qcow2"
+            if not overlay.exists():
+                subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw",
+                                "-b", str(backing), str(overlay)],
+                               check=True, stdout=subprocess.DEVNULL)
+        for path in (self.serial_path, self.qmp_path):
+            require(not path.exists(), f"refusing to replace existing socket: {path}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+        self.log = open(ARTIFACTS / f"{self.name}-qemu.log", "ab")
+        self.started = time.monotonic()
+        self.process = subprocess.Popen([
+            "qemu-system-aarch64", *qemu_runtime_args(),
+            "-device", "virtio-gpu-pci", "-device", "virtio-tablet-pci",
+            "-display", "none", "-vnc", self.vnc,
+            "-serial", f"unix:{self.serial_path},server,nowait",
+            "-qmp", f"unix:{self.qmp_path},server,nowait",
+            "-kernel", str(IMAGES / "Image"),
+            "-append", "root=/dev/vda ro console=ttyAMA0",
+            "-drive", f"file={self.directory}/rootfs.ext2.qcow2,format=qcow2,if=virtio,readonly=on",
+            # The data image keeps its built UUID for fstab; different qcow2
+            # overlays are the only writable media. It is the second disk, vdb.
+            "-drive", f"file={self.directory}/data.ext4.qcow2,format=qcow2,if=virtio",
+            "-netdev", "user,id=n0", "-device",
+            f"virtio-net-pci,netdev=n0,romfile=,mac=52:54:00:12:34:{self.index + 1:02x}"],
+            stdout=self.log, stderr=subprocess.STDOUT)
+        self.owns_sockets = True
+        # Attach before starting/bootstraping the next instance: nowait serial
+        # drops early output with no client, including the one-time shell prompt.
+        # The pump keeps draining both consoles throughout serial bootstrap.
+        self.serial = Serial(self.serial_path, ARTIFACTS / f"{self.name}-serial.log")
+
+    def bootstrap(self):
+        self.qmp = Qmp(self.qmp_path, self.name)
+        # An already-booted shell prints a fresh prompt; during early boot the
+        # eventual getty prompt is still captured by the attached serial pump.
+        self.serial.send("")
+        self.serial.expect(r"(?m)^# [ \t]*\r?$", timeout=300)
+        self.serial.run("stty columns 1000")
+        font = "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc"
+        self.serial.run(f"test -s {font} && test ! -e /usr/share/fonts/xuanji/xuanji-subset.ttf")
+        charset = self.serial.run(f"fc-query --format '%{{charset}}\\n' {font}")
+        points = font_codepoints(charset)
+        required_text = "服务暂时不可用，请稍后重试"
+        missing = sorted(set(required_text) - {chr(point) for point in points})
+        require(not missing, f"full CJK font missing UI characters: {missing}")
+        self.record["font_coverage"] = {"font": font, "codepoint_count": len(points),
+                                         "required_text": required_text, "missing": missing,
+                                         "subset_absent": True}
+        mounts = self.serial.run("cat /proc/mounts")
+        require(re.search(r"(?m)^/dev/vdb /data ext4 rw[, ]", mounts),
+                f"{self.name}: /data must be real rw vdb ext4; got {mounts}")
+        # Linux may expose the root source as /dev/root (or rootfs). Verify
+        # the mounted filesystem's actual major:minor, not its display name.
+        mountinfo = self.serial.run("cat /proc/self/mountinfo")
+        root_mounts = [line.split() for line in mountinfo.splitlines()
+                       if len(line.split()) >= 10 and line.split()[4] == "/"]
+        require(len(root_mounts) == 1, f"expected one root mount: {mountinfo}")
+        root_mount = root_mounts[0]
+        vda_dev = self.serial.run("cat /sys/class/block/vda/dev")
+        require(root_mount[2] == vda_dev and "ro" in root_mount[5].split(","),
+                f"root must be read-only vda ({vda_dev}): {root_mount}")
+        separator = root_mount.index("-")
+        require("ro" in root_mount[separator + 3].split(","),
+                "root filesystem superblock is not read-only")
+        self.record["root_mount"] = {"source": root_mount[separator + 2],
+                                     "major_minor": vda_dev, "options": root_mount[5]}
+        self.device_id = self.serial.run("cat /run/xuanji/device_id")
+        self.boot_id = self.serial.run("cat /run/xuanji/boot_id")
+        require(re.fullmatch(r"[a-zA-Z0-9_-]+", self.device_id), "invalid device identity")
+        require(self.boot_id and self.serial.run("cat /data/identity/device_id") == self.device_id,
+                "bootstrap persistent identity differs from runtime identity")
+        marker = self.record.get("owner_marker")
+        if marker is None:
+            marker = uuid.uuid4().hex
+            self.serial.run(f"printf '%s' '{marker}' > /data/e2e-owner; sync")
+            self.record["bootstrap_seconds"] = time.monotonic() - self.started
+        else:
+            require(self.serial.run("cat /data/e2e-owner") == marker,
+                    "QEMU reboot lost its persistent /data marker")
+        self.record.update(device_id=self.device_id, boot_id=self.boot_id,
+                           data_mount="/dev/vdb", owner_marker=marker)
+        url = wait_for("native discovery URL", lambda: self.serial.run("cat /tmp/xuanji-url"),
+                       lambda text: text.startswith("http://127.0.0.1:8088/?ws="), 90)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        require(query.get("device") == [self.device_id] and query.get("boot") == [self.boot_id],
+                f"native entry identity mismatch: {url}")
+        self.serial.run("wget -q -O- http://127.0.0.1:8088/ | grep -q '<!DOCTYPE html>'")
+        device = wait_for("identity-specific registration", lambda: rows(
+            "SELECT * FROM devices WHERE device_id=? AND boot_id=? AND connection_id IS NOT NULL",
+            (self.device_id, self.boot_id)), timeout=360)
+        require(rows("SELECT * FROM surfaces WHERE device_id=? AND surface_id='main'",
+                     (self.device_id,)), "main capability not registered")
+        self.record.setdefault("native_ready_seconds", time.monotonic() - self.started)
+        self.record["native_connection_id"] = device[0]["connection_id"]
+        # Explicit opt-in diagnostics on the real page, not JS evaluation/mock.
+        # One initial instrumentation restart is excluded from native boot time.
+        # Native discovery owns the URL. Opt in through its product marker;
+        # never assemble or overwrite /tmp/xuanji-url from the driver.
+        self.serial.run("touch /tmp/xuanji-debug /tmp/xuanji-diagnostics")
+        self.serial.run("/usr/lib/xuanji/xuanji-discovery once", timeout=45)
+
+        def native_diagnostics_url(text):
+            parsed = urllib.parse.urlsplit(text)
+            params = urllib.parse.parse_qs(parsed.query)
+            return (parsed.scheme == "http" and parsed.netloc == "127.0.0.1:8088" and
+                    params.get("diagnostics") == ["1"] and
+                    params.get("device") == [self.device_id] and
+                    params.get("boot") == [self.boot_id] and bool(params.get("ws")))
+
+        wait_for("native diagnostics URL", lambda: self.serial.run("cat /tmp/xuanji-url"),
+                 native_diagnostics_url, timeout=45)
+        self.serial.run("/etc/init.d/S50cog restart", timeout=45)
+        wait_for("native diagnostics URL after restart", lambda: self.serial.run("cat /tmp/xuanji-url"),
+                 native_diagnostics_url, timeout=45)
+        wait_for(f"{self.name} instrumented WS ready", self.status,
+                 lambda item: item["connected"])
+        wait_for(f"{self.name} real-page diagnostics ready", self.guest,
+                 lambda item: item["connected"])
+        # Discovery may perform one additional serialized restart. Capture the
+        # final browser identity only after a short stable, live-page interval.
+        previous, stable_since = None, time.monotonic()
+
+        def settled():
+            nonlocal previous, stable_since
+            identity = self.cog_identity()
+            live = self.guest()
+            if identity != previous or not live["connected"]:
+                previous, stable_since = identity, time.monotonic()
+            return identity if live["connected"] and time.monotonic() - stable_since >= 5 else None
+
+        identity = wait_for("final diagnostic Cog identity", settled, timeout=60)
+        require(self.serial.run("cat /run/xuanji/device_id") == self.device_id and
+                self.serial.run("cat /run/xuanji/boot_id") == self.boot_id,
+                "discovery changed native runtime identity")
+        self.record["diagnostics_cog_identity"] = identity
+        self.record["diagnostics_ready_seconds"] = time.monotonic() - self.started
+        ok(f"{self.name}: native bootstrap, rw /data, persistent identity, actual registration")
+
+    @property
+    def prefix(self):
+        return f"/v1/devices/{self.device_id}"
+
+    def status(self):
+        # Required main-agent contract: status is derived from actual live WS,
+        # ACK and ping paths, not devices.last_seen (only updated at hello).
+        try:
+            state = http("GET", self.prefix + "/status")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise AssertionError("missing real-WS observability: GET /v1/devices/{dev}/status; "
+                                     "need connected, connection_id, boot_id, ping_seq, ack.main") from exc
+            raise
+        require({"connected", "connection_id", "boot_id", "ping_seq", "ack"} <= state.keys(),
+                f"incomplete real-WS diagnostics: {state}")
+        require(state["boot_id"] == self.boot_id, "status boot identity mismatch")
+        return state
+
+    def guest(self):
+        # No cross-clock timestamp subtraction: prove liveness by observing a
+        # new snapshot within ten host seconds. A new document must advance too.
+        deadline = time.monotonic() + 10
+        previous = self.last_diagnostic
+        last = None
+        while time.monotonic() < deadline:
+            try:
+                state = json.loads(self.serial.run(
+                    f"cat {GUEST_DIAGNOSTICS}", timeout=max(0.01, deadline - time.monotonic())))
+                require({"connected", "business_visible", "session_id", "view_rev", "display",
+                         "diag_seq", "page_id", "sent_at"} <= state.keys(),
+                        f"incomplete guest diagnostics: {state}")
+                require(type(state["diag_seq"]) is int and state["diag_seq"] >= 0 and
+                        isinstance(state["page_id"], str) and bool(state["page_id"]) and
+                        state["sent_at"] is not None, "invalid diagnostic freshness metadata")
+                if previous is not None and state["page_id"] == previous["page_id"]:
+                    require(state["diag_seq"] >= previous["diag_seq"], "diagnostic sequence regressed")
+                    if (state["diag_seq"] > previous["diag_seq"] and
+                            state["sent_at"] != previous["sent_at"]):
+                        self.last_diagnostic = state
+                        return state
+                else:
+                    previous = state  # Never trust the first file/new page alone.
+                last = state
+            except (OSError, ValueError, RuntimeError) as exc:
+                last = str(exc)
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        raise RuntimeError(f"fresh real-page diagnostics unavailable within 10s: {last!r}")
+
+    def ack(self, revision, session=None, connection=None):
+        def probe():
+            state = self.status()
+            ack = state["ack"].get("main", {})
+            polled = http("GET", self.prefix + "/surfaces/main")
+            require({"view_rev", "acked_view_rev", "session_id", "ui"} <= polled.keys(),
+                    f"incomplete surface poll API: {polled}")
+            return state if polled["view_rev"] == revision and polled["acked_view_rev"] == revision and (
+                state["connected"] and ack.get("view_rev") == revision) and (
+                ack.get("connection_id") == state["connection_id"] and
+                (connection is None or state["connection_id"] != connection)) else None
+        state = wait_for(f"{self.name} actual render ACK rev={revision}", probe)
+        diagnostic = wait_for(f"{self.name} actual DOM rev={revision}", self.guest,
+                              lambda item: item["connected"] and item["view_rev"] == revision and (
+                                  session is None or item["session_id"] == session))
+        return state, diagnostic
+
+    def present(self, text, session=None):
+        session = session or f"s-{self.name}"
+        return http("POST", self.prefix + "/surfaces/main/present", {
+            "event_id": uuid.uuid4().hex, "session_id": session, "display": "on",
+            "ui": {"component": "TextPanel", "props": {"text": text}, "children": []}})
+
+    def rendered(self, message, label, different=None, same=None):
+        identity = self.cog_identity()
+        start = time.monotonic()
+        state = view(self)
+        require(state["view_rev"] == message["view_rev"], "unexpected persisted revision")
+        require(state["session_id"] == message["session_id"], "unexpected persisted session")
+        if "ui" in message:
+            require(state["ui"] == message["ui"], "unexpected persisted UI")
+        if "display" in message:
+            require(state["display"] == message["display"], "unexpected persisted display")
+        _, diagnostic = self.ack(message["view_rev"], message["session_id"])
+        require(state["display"] == "on" and diagnostic["business_visible"],
+                f"{label}: fallback/blank is not a business frame")
+        acknowledged = time.monotonic()
+        shot = self.qmp.stable_shot(label, different=different, same=same)
+        REPORT["raster_checks"][-1]["expected_view"] = {
+            "device_id": self.device_id, "session_id": message["session_id"],
+            "view_rev": message["view_rev"], "display": state["display"], "ui": state["ui"]}
+        require(self.cog_identity() == identity, f"Cog restarted while rendering {label}")
+        REPORT["latencies"].append({"instance": self.name, "operation": label,
+                                    "view_rev": state["view_rev"],
+                                    "post_response_ack_poll_seconds": acknowledged - start,
+                                    "ack_and_stable_crop_seconds": time.monotonic() - start})
+        return shot
+
+    def cog_identity(self):
+        pid = self.serial.run("pidof cog")
+        require(re.fullmatch(r"\d+", pid), f"expected exactly one Cog: {pid}")
+        stat = self.serial.run(f"cat /proc/{pid}/stat")
+        return pid, stat[stat.rfind(")") + 2:].split()[19]
+
+    def link(self, up):
+        self.qmp.cmd("set_link", {"name": "n0", "up": up})
+
+    def offline(self):
+        wait_for(f"{self.name} server disconnected", self.status,
+                 lambda item: not item["connected"], timeout=TIMEOUT)
+        wait_for(f"{self.name} stale business DOM removed", self.guest,
+                 lambda item: not item["connected"] and not item["business_visible"])
+
+    def sample(self, label):
+        raw = self.serial.run(
+            "printf 'MEM\\n'; cat /proc/meminfo; printf 'CPU\\n'; cat /proc/stat; "
+            "printf 'UPTIME\\n'; cat /proc/uptime; "
+            "for p in $(pidof cog WPEWebProcess WPENetworkProcess); do "
+            "printf 'PROC:%s\\n' \"$p\"; cat /proc/$p/stat; "
+            "cat /proc/$p/status; done")
+        require("MemAvailable:" in raw and re.search(r"(?m)^cpu \s*\d+", raw),
+                "invalid /proc resource sample")
+        (ARTIFACTS / f"{self.name}-{label}-proc.txt").write_text(raw)
+        mem = {key: int(value) for key, value in re.findall(r"(?m)^(\w+):\s+(\d+) kB", raw)}
+        cpu = [int(value) for value in re.search(r"(?m)^cpu\s+(.+)$", raw)[1].split()]
+        processes = []
+        for block in raw.split("PROC:")[1:]:
+            lines = block.splitlines()
+            stat = lines[1]
+            fields = stat[stat.rfind(")") + 2:].split()
+            rss = re.search(r"(?m)^VmRSS:\s+(\d+) kB", block)
+            require(rss is not None, f"missing live process RSS: {lines[0]}")
+            processes.append({"pid": int(lines[0]), "start_ticks": int(fields[19]),
+                              "cpu_ticks": int(fields[11]) + int(fields[12]),
+                              "rss_kib": int(rss[1])})
+        require(processes, "no guest browser processes sampled")
+        host_stat = Path(f"/proc/{self.process.pid}/stat").read_text()
+        host_fields = host_stat[host_stat.rfind(")") + 2:].split()
+        host_status = Path(f"/proc/{self.process.pid}/status").read_text()
+        host_rss = re.search(r"(?m)^VmRSS:\s+(\d+) kB", host_status)
+        require(host_rss is not None, "missing owned QEMU RSS")
+        self.record["samples"].append({"label": label, "host_monotonic": time.monotonic(),
+                                       "memory_kib": mem, "cpu_ticks": cpu,
+                                       "processes": processes, "rss_kib": sum(p["rss_kib"] for p in processes),
+                                       "qemu_host": {"pid": self.process.pid,
+                                                     "rss_kib": int(host_rss[1]),
+                                                     "cpu_ticks": int(host_fields[11]) + int(host_fields[12])}})
+
+    def dump_failure(self):
+        """Bounded best-effort guest evidence, never replace the original error."""
+        if self.serial is None or self.serial.dead:
+            return
+        probes = {
+            "cog": "tail -c 65536 /tmp/cog.log",
+            "native-url": "cat /tmp/xuanji-url; cat /run/xuanji/device_id; cat /run/xuanji/boot_id",
+            "httpd": "pidof httpd; ps; wget -T 3 -S -O /dev/null http://127.0.0.1:8088/; "
+                     "ls -l /tmp/xuanji-debug /tmp/xuanji-diagnostics; "
+                     "ls -l /usr/share/xuanji/shell /usr/share/xuanji/shell/cgi-bin",
+            "diagnostics": f"ls -l {GUEST_DIAGNOSTICS}; tail -c 65536 {GUEST_DIAGNOSTICS}",
+            "httpd-config": "for f in /etc/httpd.conf /etc/busybox/httpd.conf "
+                            "/usr/share/xuanji/shell/httpd.conf /tmp/httpd.conf; do "
+                            "if test -f \"$f\"; then printf '\\nCONFIG:%s\\n' \"$f\"; "
+                            "tail -c 8192 \"$f\"; fi; done; "
+                            "tail -c 32768 /etc/init.d/S45xuanji-bootstrap; true",
+        }
+        for label, command in probes.items():
+            try:
+                # Cap the serial frame as well as the artifact. Preserve stderr
+                # while allowing absent files/404 to remain useful evidence.
+                output = self.serial.run(
+                    f"{{ {command}; }} 2>&1 | tail -c 65536; true", timeout=8)
+                (ARTIFACTS / f"{self.name}-failure-{label}.txt").write_text(output[-65536:])
+            except BaseException as exc:
+                REPORT.setdefault("failure_diagnostic_errors", []).append(
+                    {"instance": self.name, "probe": label, "error": f"{type(exc).__name__}: {exc}"})
+
+    def close(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=10)
+        errors = []
+        for resource in (self.qmp, self.serial, self.log):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception as exc:
+                    errors.append(str(exc))
+        self.process = self.serial = self.qmp = self.log = None
+        if self.owns_sockets:
+            for path in (self.serial_path, self.qmp_path):
+                if path.exists() and path.is_socket():
+                    path.unlink()
+            self.owns_sockets = False
+        require(not errors, f"{self.name} resource cleanup: {errors}")
+
+    def reboot(self):
+        old_device, old_boot = self.device_id, self.boot_id
+        self.serial.run("sync")
+        self.close()
+        self.start()
+        self.bootstrap()
+        require(self.device_id == old_device and self.boot_id != old_boot,
+                "full QEMU reboot must preserve device_id and change boot_id")
+        self.record.setdefault("reboots", []).append({
+            "previous_boot_id": old_boot, "boot_id": self.boot_id,
+            "ready_seconds": time.monotonic() - self.started})
+
+
+def unchanged(device, baseline, shot):
+    require(view(device) == baseline, f"cross-device DB mutation: {device.name}")
+    device.ack(baseline["view_rev"], baseline["session_id"])
+    device.qmp.stable_shot("isolation", same=shot)
+
+
+def resync_check(device, peer):
+    """A real debug-button tap must recover an unchanged-version snapshot."""
+    before = view(device)
+    raster = device.rendered(before, "resync-before")
+    cog = device.cog_identity()
+    connection = device.status()["connection_id"]
+    peer_view = view(peer)
+    peer_raster = peer.rendered(peer_view, "resync-peer-before")
+    peer_cog = peer.cog_identity()
+    peer_connection = peer.status()["connection_id"]
+    watermarks = rows("SELECT * FROM input_watermarks ORDER BY device_id, boot_id")
+    diagnostic = device.guest()
+    count = diagnostic.get("resync_count")
+    require(type(count) is int and count >= 0, "real shell resync_count required")
+
+    def pending(item):
+        # Both names describe the real shell's reported resync state; no
+        # default false, which could turn missing instrumentation into PASS.
+        value = item.get("resync_pending", item.get("pending"))
+        require(type(value) is bool, "real shell boolean resync pending required")
+        return value
+
+    require(not pending(diagnostic), "resync already pending before test")
+    bounds = diagnostic.get("button_bounds", {}).get("surface.resync")
+    require(bounds and all(key in bounds for key in ("x", "y", "width", "height")),
+            "real DOM surface.resync button bounds required")
+    require(bounds["width"] > 0 and bounds["height"] > 0, "empty resync button")
+    start = time.monotonic()
+    device.qmp.tap(bounds["x"] + bounds["width"] / 2,
+                   bounds["y"] + bounds["height"] / 2, raster["width"], raster["height"])
+
+    def completed(item):
+        current = item.get("resync_count")
+        require(type(current) is int and count <= current <= count + 1,
+                f"resync counter reset or duplicate request: {item}")
+        return (current == count + 1 and not pending(item) and item["connected"] and
+                item["view_rev"] == before["view_rev"] and
+                item["session_id"] == before["session_id"] and item["business_visible"])
+
+    # Pending may begin and end between CGI polls. Count + completion, actual
+    # same-revision ACK and stable pixels are required; observing pending=true
+    # is not required and would be a race on a fast server.
+    wait_for(f"{device.name} same-version resync complete", device.guest, completed)
+    device.ack(before["view_rev"], before["session_id"])
+    device.qmp.stable_shot("resync-same-version", same=raster)
+    require(view(device) == before, "resync changed persisted view, revision or timestamp")
+    require(device.cog_identity() == cog and device.status()["connection_id"] == connection,
+            "resync restarted Cog or reconnected WS")
+    require(completed(device.guest()), "late resync duplication or pending state")
+    require(rows("SELECT * FROM input_watermarks ORDER BY device_id, boot_id") == watermarks,
+            "debug resync tap leaked into business input")
+    unchanged(peer, peer_view, peer_raster)
+    require(peer.cog_identity() == peer_cog and peer.status()["connection_id"] == peer_connection,
+            "resync disturbed peer Cog or WS")
+    REPORT.setdefault("resync", []).append({
+        "device_id": device.device_id, "view_rev": before["view_rev"],
+        "resync_count_before": count, "resync_count_after": count + 1,
+        "same_crop_sha256": raster["sha256"],
+        "tap_to_ack_and_stable_crop_seconds": time.monotonic() - start})
+    ok(f"{device.name}: real resync button, same revision ACK/crop, unchanged DB view/Cog/WS/peer")
+
+
+def agent_log_offsets():
+    # Each interaction must have its own new evidence, never reuse a previous
+    # request's 503 or provider failure. Host logs are real bind-mounted files.
+    return {name: (ARTIFACTS / name).stat().st_size
+            for name in ("agent.log", "shu.log")}
+
+
+def agent_failure_evidence(offsets):
+    logs = {}
+    for name, offset in offsets.items():
+        with (ARTIFACTS / name).open("rb") as stream:
+            require(os.fstat(stream.fileno()).st_size >= offset, "Agent evidence log truncated")
+            stream.seek(offset)
+            logs[name] = stream.read(65536).decode("utf-8", "replace")
+    provider = re.search(r"model provider (\w+) request failed with (\w+)", logs["agent.log"])
+    response = re.search(r'POST /v1/agent/decide HTTP/1\.[01]" 503(?:\s|$)', logs["agent.log"])
+    refused = "failed with AgentUnavailable; refusing to answer" in logs["agent.log"]
+    controlled = "agent decision failed with AgentUnavailable; showing the error UI" in logs["shu.log"]
+    if not (provider and response and refused and controlled):
+        return None
+    return {"name": provider[1], "result": "unavailable",
+            "reason": f"provider request failed with {provider[2]}; real Agent HTTP 503; Shu AgentUnavailable controlled UI",
+            "http_status": 503, "log_offsets": offsets,
+            "evidence": [line for text in logs.values() for line in text.splitlines()
+                         if "request failed with" in line or "AgentUnavailable" in line or
+                         'POST /v1/agent/decide HTTP/' in line]}
+
+
+def agent_success_evidence(state, offsets):
+    with (ARTIFACTS / "agent.log").open("rb") as stream:
+        require(os.fstat(stream.fileno()).st_size >= offsets["agent.log"],
+                "Agent evidence log truncated")
+        stream.seek(offsets["agent.log"])
+        text = stream.read(65536).decode("utf-8", "replace")
+    ui_hash = hashlib.sha256(json.dumps(
+        state["ui"], ensure_ascii=False, sort_keys=True,
+        separators=(",", ":"),
+    ).encode()).hexdigest()
+    decisions = []
+    for line in text.splitlines():
+        if "model decision verified " in line:
+            try:
+                decisions.append(json.loads(line.split("model decision verified ", 1)[1]))
+            except ValueError:
+                continue
+    valid = [item for item in decisions if isinstance(item, dict)
+             and item.get("name") in {"AnthropicProvider", "OpenAICompatibleProvider"}
+             and item.get("session_id") == state["session_id"]
+             and item.get("ui_sha256") == ui_hash and item.get("http_status") == 200
+             and isinstance(item.get("model"), str) and item["model"]
+             and isinstance(item.get("run_id"), str) and item["run_id"]]
+    if len(valid) != 1 or not re.search(
+            r'POST /v1/agent/decide HTTP/1\.[01]" 200(?:\s|$)', text):
+        return None
+    config = REPORT.get("provenance", {}).get("model_provider")
+    require(config is not None, "real Agent success requires configured model provenance")
+    require(valid[0]["name"] == config["name"] and valid[0]["model"] == config["model"],
+            "real Agent response differs from configured provider/model")
+    return {**valid[0], "result": "available", "log_offsets": offsets}
+
+
+def classify_agent_response(device, state, operation, offsets):
+    fallback = "服务暂时不可用" in json.dumps(state["ui"], ensure_ascii=False)
+
+    def probe():
+        # Business text is not an error classification. Fresh session/UI-hash
+        # verified HTTP 200 evidence wins, even if the model quotes the notice.
+        success = agent_success_evidence(state, offsets)
+        failure = agent_failure_evidence(offsets)
+        require(not (success and failure), "ambiguous Agent response: fresh success and failure evidence")
+        if success:
+            return "success", success
+        if fallback and failure:
+            return "failure", failure
+        return None
+
+    outcome, evidence = wait_for(
+        "fresh verified Agent HTTP 200 or controlled HTTP 503 evidence", probe, timeout=10)
+    if outcome == "success":
+        REPORT["external_dependencies"]["agent"] = evidence
+        REPORT.setdefault("agent_interactions", []).append({
+            "device_id": device.device_id, "operation": operation,
+            "view_rev": state["view_rev"], "result": "real_agent_response",
+            "ai_answer_verified": True, "dependency_evidence": evidence})
+        return False
+    # Record the blocked dependency even when strict mode then fails. Absence
+    # of actual 503/provider evidence is a failure in both modes.
+    REPORT["external_dependencies"]["agent"] = evidence
+    REPORT["external_dependency_status"] = "blocked"
+    missing = "real Agent/model answer: external dependency unavailable (actual provider failure and HTTP 503)"
+    if missing not in REPORT["not_covered"]:
+        REPORT["not_covered"].append(missing)
+    REPORT.setdefault("agent_interactions", []).append({
+        "device_id": device.device_id, "operation": operation, "view_rev": state["view_rev"],
+        "result": "wake_controlled_degradation" if operation == "wake" else "controlled_degradation",
+        "ai_answer_verified": False, "dependency_evidence": evidence})
+    require(AGENT_REQUIRED == "0", "required real Agent answer unavailable (verified provider failure / HTTP 503)")
+    return True
+
+
+def independent_checks(device, peer):
+    print(f"=== independent present/patch/touch/replay/blank: {device.name} ===", flush=True)
+    peer_view = view(peer)
+    peer_shot = peer.rendered(peer_view, "peer-baseline")
+    before_present = device.rendered(view(device), "present-before")
+    message = device.present(f"{device.name} PRESENT 1111111111111111")
+    present = device.rendered(message, "present", different=before_present)
+    unchanged(peer, peer_view, peer_shot)
+    ui = {"component": "TextPanel", "props": {"text": f"{device.name} PATCH WWWWWWWWWWWWWWWW"},
+          "children": []}
+    patch_body = {"session_id": message["session_id"], "base_view_rev": message["view_rev"],
+                  "ops": [{"path": [], "ui": ui}], "display": "on"}
+    patch = http("POST", device.prefix + "/surfaces/main/patch", patch_body)
+    require(patch["view_rev"] == message["view_rev"] + 1 and view(device)["ui"] == ui,
+            "patch did not persist replacement at next revision")
+    patched = device.rendered(patch, "patch", different=present)
+    # Stale patch must be rejected, with no mutation on either device.
+    before = view(device)
+    try:
+        http("POST", device.prefix + "/surfaces/main/patch", patch_body)
+    except urllib.error.HTTPError as exc:
+        require(exc.code == 409, f"stale patch status={exc.code}")
+    else:
+        raise AssertionError("stale patch accepted")
+    require(view(device) == before, "rejected patch mutated DB")
+    unchanged(peer, peer_view, peer_shot)
+    seq = rows("SELECT input_seq FROM input_watermarks WHERE device_id=? AND boot_id=?",
+               (device.device_id, device.boot_id))
+    old_seq = seq[0]["input_seq"] if seq else 0
+    agent_offsets = agent_log_offsets()
+    device.qmp.tap(patched["width"] // 2, patched["height"] // 2,
+                   patched["width"], patched["height"])
+    agent_view = wait_for("touch through real Agent", lambda: view(device),
+                          lambda state: state["view_rev"] > patch["view_rev"] and
+                          state["ui"] != ui)
+    seq = rows("SELECT input_seq FROM input_watermarks WHERE device_id=? AND boot_id=?",
+               (device.device_id, device.boot_id))
+    require(seq and seq[0]["input_seq"] == old_seq + 1, "one touch did not produce exactly one input")
+    require(agent_view["view_rev"] == patch["view_rev"] + 1,
+            "single touch must advance surface revision exactly once")
+    degraded = classify_agent_response(device, agent_view, "touch", agent_offsets)
+    touched = device.rendered(agent_view, "agent-controlled-degradation" if degraded else "agent",
+                              different=patched)
+    unchanged(peer, peer_view, peer_shot)
+    if degraded:
+        ok(f"{device.name}: 触控→枢→真实Agent503→受控降级（非AI答复；单输入/版本/DOM/peer验收）")
+    else:
+        ok(f"{device.name}: touch through real Agent answer, exact input/revision and isolated DOM")
+
+    # Stop the real browser (not QEMU) and stage the next snapshot offline.
+    old_connection = device.status()["connection_id"]
+    device.serial.run("/etc/init.d/S50cog stop", timeout=45)
+    wait_for("Cog stopped/disconnected", device.status, lambda state: not state["connected"])
+    replay = device.present(f"{device.name} OFFLINE REPLAY 888888888888")
+    require(view(device)["view_rev"] == replay["view_rev"], "offline snapshot not committed")
+    unchanged(peer, peer_view, peer_shot)
+    device.serial.run("/etc/init.d/S50cog start", timeout=45)
+    device.ack(replay["view_rev"], replay["session_id"], connection=old_connection)
+    replay_shot = device.rendered(replay, "replay", different=touched)
+    require(device.serial.run("cat /run/xuanji/device_id") == device.device_id and
+            device.serial.run("cat /run/xuanji/boot_id") == device.boot_id and
+            device.serial.run("cat /data/e2e-owner") == device.record["owner_marker"],
+            "Cog restart changed persistent/boot identity")
+    unchanged(peer, peer_view, peer_shot)
+
+    cog = device.cog_identity()
+    device.link(False)
+    try:
+        device.offline()
+        fallback = device.qmp.shot("network-fallback")
+        require(not compare_crops(fallback, replay_shot)["equivalent"], "stale business screenshot offline")
+        latest = device.present(f"{device.name} NETWORK LATEST MMMMMMMMMMMMMMMM")
+        unchanged(peer, peer_view, peer_shot)
+    finally:
+        device.link(True)
+    latest_shot = device.rendered(latest, "network-latest", different=replay_shot)
+    require(device.cog_identity() == cog, "network reconnect restarted Cog")
+
+    blank_cog = device.cog_identity()
+    power_before = device.guest()
+    power_count = power_before.get("power_ack_count")
+    require(type(power_count) is int and power_count >= 0,
+            "real native power_ack_count required before blank")
+    blank = http("POST", device.prefix + "/surfaces/main/blank", {"reason": "e2e", "wake_mask": ["touch"]})
+    require(view(device)["ui"] is None and view(device)["display"] == "off", "blank not committed")
+    device.ack(blank["view_rev"])
+
+    def native_blank_ack(item):
+        count = item.get("power_ack_count")
+        require(item["page_id"] == power_before["page_id"],
+                "blank unexpectedly replaced the page instead of native bridge ACK")
+        require(type(count) is int and count >= power_count,
+                "missing/regressed real native power ACK counter")
+        return (count > power_count and item.get("power_mode") == "unsupported" and
+                item["view_rev"] == blank["view_rev"] and item["display"] == "off")
+
+    power_after = wait_for("blank real postMessage/native/JS ACK", device.guest, native_blank_ack)
+    REPORT.setdefault("power_bridge", []).append({
+        "device_id": device.device_id, "view_rev": blank["view_rev"],
+        "power_ack_count_before": power_count,
+        "power_ack_count_after": power_after["power_ack_count"],
+        "power_mode": power_after["power_mode"], "hardware_dpms_verified": False})
+    device.qmp.stable_shot("blank", blank=True)
+    unchanged(peer, peer_view, peer_shot)
+    # Stay blank across multiple heartbeat periods, beyond the server's 75s sweep.
+    keepalive(device, duration=85)
+    require(view(device)["view_rev"] == blank["view_rev"], "heartbeat churned blank revision")
+    device.qmp.stable_shot("blank-kept", blank=True)
+    require(device.cog_identity() == blank_cog, "blank/keepalive restarted Cog")
+    wake_offsets = agent_log_offsets()
+    wake_seq = rows("SELECT input_seq FROM input_watermarks WHERE device_id=? AND boot_id=?",
+                    (device.device_id, device.boot_id))
+    wake_old_seq = wake_seq[0]["input_seq"] if wake_seq else 0
+    device.qmp.tap(latest_shot["width"] // 2, latest_shot["height"] // 2,
+                   latest_shot["width"], latest_shot["height"])
+    woke = wait_for("blank touch wakes visible content", lambda: view(device),
+                    lambda item: item["view_rev"] > blank["view_rev"] and
+                    item["display"] == "on" and item["ui"] is not None)
+    require(woke["view_rev"] == blank["view_rev"] + 1, "single wake must advance revision once")
+    wake_seq = rows("SELECT input_seq FROM input_watermarks WHERE device_id=? AND boot_id=?",
+                    (device.device_id, device.boot_id))
+    require(wake_seq and wake_seq[0]["input_seq"] == wake_old_seq + 1, "wake must produce one real input")
+    wake_degraded = classify_agent_response(device, woke, "wake", wake_offsets)
+    woke_shot = device.rendered(woke, "wake-controlled-degradation" if wake_degraded else "touch-wake")
+    require(device.guest()["business_visible"], "touch wake did not restore content")
+    if wake_degraded:
+        ok(f"{device.name}: wake_controlled_degradation，真实Agent503后受控错误UI可见（非AI答复）")
+    unchanged(peer, peer_view, peer_shot)
+    restored = device.present(f"{device.name} RESTORED CONTENT 222222222222")
+    device.rendered(restored, "restore-on", different=woke_shot)
+    require(device.guest()["business_visible"] and view(device)["display"] == "on", "restore-on empty")
+    unchanged(peer, peer_view, peer_shot)
+    saved, saved_shot = view(device), device.rendered(view(device), "pre-reboot")
+    device.reboot()
+    require(view(device) == saved, "QEMU reboot mutated persisted snapshot")
+    device.rendered(saved, "boot-replay", same=saved_shot)
+    unchanged(peer, peer_view, peer_shot)
+    ok(f"{device.name}: isolated present/patch/touch routing/Cog replay/WS fallback/blank/wake/QEMU boot replay; "
+       f"Agent answer={'externaldependencyblocked' if degraded or wake_degraded else 'verified'}")
+
+
+def keepalive(device, duration):
+    initial = device.status()
+    require(initial["connected"], "keepalive starts disconnected")
+    require(isinstance(initial["ping_seq"], int), "real ping sequence must be observable")
+    deadline = time.monotonic() + duration
+    last = initial
+    while time.monotonic() < deadline:
+        time.sleep(5)
+        last = device.status()
+        require(last["connected"] and last["connection_id"] == initial["connection_id"],
+                "heartbeat failed: connection expired or reconnected")
+    require(last["ping_seq"] > initial["ping_seq"], "no real heartbeat progression")
+    ok(f"{device.name}: heartbeat held same WS for {duration}s (including display off)")
+
+
+def tap_counter(device):
+    diagnostic = device.guest()
+    bounds = diagnostic.get("button_bounds", {}).get("counter.increment")
+    require(bounds and all(key in bounds for key in ("x", "y", "width", "height")),
+            "real DOM counter.increment button bounds required; refusing blind multi-tap")
+    shot = device.qmp.stable_shot("counter-before-tap")
+    require(bounds["width"] > 0 and bounds["height"] > 0, "empty button bounds")
+    start = time.monotonic()
+    device.qmp.tap(bounds["x"] + bounds["width"] / 2,
+                   bounds["y"] + bounds["height"] / 2, shot["width"], shot["height"])
+    return start
+
+
+def shared_checks(devices):
+    print("=== two screens, one shared counter ===", flush=True)
+    initial = http("POST", "/v1/shared/counters/demo")
+    require(initial == {"key": "demo", "value": 0, "state_rev": 0}, "counter DB is not fresh")
+    before = [device.rendered(view(device), "shared-before") for device in devices]
+    for device in devices:
+        http("POST", "/v1/shared/counters/demo/subscribe", {
+            "device_id": device.device_id, "surface_id": "main", "session_id": "s-shared"})
+        subscribed = view(device)
+        require(subscribed["session_id"] == "s-shared" and
+                subscribed["ui"]["children"][0]["props"]["text"] == "0",
+                "shared initial session/counter incorrect")
+    # A render ACK describes DOM submission, not the current DRM framebuffer.
+    # Exclude each old private view and require both fresh static crops to match.
+    shots = [devices[0].rendered(
+        view(devices[0]), "shared-zero", different=before[0])]
+    shots.append(devices[1].rendered(
+        view(devices[1]), "shared-zero", different=before[1], same=shots[0]))
+    REPORT["shared_initial"] = {
+        "previous_crop_sha256": [shot["sha256"] for shot in before],
+        "shared_crop_sha256": [shot["sha256"] for shot in shots], "raster_verified": True}
+    REPORT["shared_initial"]["comparison"] = compare_crops(shots[1], shots[0])
+    require(REPORT["shared_initial"]["comparison"]["equivalent"], "shared zero panels differ")
+    for device in devices:
+        ui = view(device)["ui"]
+        require(ui["component"] == "Column" and
+                ui["children"][0]["component"] == "Text" and
+                ui["children"][1]["component"] == "Button" and
+                ui["children"][1]["props"]["action"] == "counter.increment",
+                "shared counter requires Column/Text/Button action contract")
+    cogs = [device.cog_identity() for device in devices]
+    revisions = [view(device)["view_rev"] for device in devices]
+    subscribers = list(devices)
+    detached_views = {}
+
+    def increment(source, value, online):
+        before = http("GET", "/v1/shared/counters/demo")
+        require(before["value"] == value - 1, "unexpected pre-tap value")
+        seq = rows("SELECT input_seq FROM input_watermarks WHERE device_id=? AND boot_id=?",
+                   (source.device_id, source.boot_id))
+        old_seq = seq[0]["input_seq"] if seq else 0
+        start = tap_counter(source)
+        state = wait_for("exact shared +1", lambda: http("GET", "/v1/shared/counters/demo"),
+                         lambda item: item["value"] >= value)
+        require(state["value"] == value and state["state_rev"] == before["state_rev"] + 1,
+                "single tap did not increment value/state_rev exactly once")
+        # Preserve measured server truth even if a subsequent raster assertion
+        # fails; this field is not a claim that shared visual acceptance passed.
+        REPORT["shared_counter"] = state
+        expected_crop = None
+        for index, device in enumerate(devices):
+            persisted = view(device)
+            if device not in subscribers:
+                require(persisted == detached_views[device.device_id],
+                        "shared increment pulled detached device back into shared Session")
+                continue
+            require(persisted["view_rev"] == revisions[index] + 1, "per-device view revision must advance once")
+            require(persisted["session_id"] == "s-shared" and
+                    persisted["ui"]["children"][0]["props"]["text"] == str(value),
+                    "shared latest snapshot/session incorrect")
+            revisions[index] = persisted["view_rev"]
+            if device in online:
+                shots[index] = device.rendered(
+                    persisted, f"shared-{value}", different=shots[index], same=expected_crop)
+                expected_crop = shots[index]
+        synchronized = time.monotonic()
+        time.sleep(5)  # Detect delayed duplicate input instead of stopping at first +1.
+        require(http("GET", "/v1/shared/counters/demo") == state, "delayed double increment")
+        seq = rows("SELECT input_seq FROM input_watermarks WHERE device_id=? AND boot_id=?",
+                   (source.device_id, source.boot_id))
+        require(seq and seq[0]["input_seq"] == old_seq + 1,
+                "counter tap must produce exactly one real input")
+        require([view(device)["view_rev"] for device in devices] == revisions,
+                "delayed duplicate surface version")
+        REPORT["latencies"].append({"operation": "shared-counter", "value": value,
+                                    "source": source.device_id,
+                                    "view_revs": list(revisions),
+                                    "tap_to_all_online_ack_and_stable_crop_seconds": synchronized - start})
+        return state
+
+    increment(devices[0], 1, devices)
+    require(compare_crops(shots[1], shots[0])["equivalent"], "shared value=1 panels differ")
+    # Exercise both input sources, not only broadcast reception.
+    increment(devices[1], 2, devices)
+    require(compare_crops(shots[1], shots[0])["equivalent"], "shared value=2 panels differ")
+    offline = devices[1]
+    old_connection = offline.status()["connection_id"]
+    offline.link(False)
+    try:
+        offline.offline()
+        fallback = offline.qmp.shot("shared-offline")
+        require(not compare_crops(fallback, shots[1])["equivalent"], "shared offline retained business pixels")
+        increment(devices[0], 3, [devices[0]])
+        final = increment(devices[0], 4, [devices[0]])
+        require(not offline.guest()["business_visible"], "offline shared business page reappeared")
+    finally:
+        offline.link(True)
+    offline.ack(revisions[1], "s-shared", connection=old_connection)
+    observed = offline.qmp.shot("shared-reconnect-observed")
+    REPORT["shared_reconnect"] = {
+        "expected_counter": final, "views": [view(device) for device in devices],
+        "guest_diagnostics": [device.guest() for device in devices],
+        "expected_crop_sha256": shots[0]["sha256"],
+        "first_observed_crop_sha256": observed["sha256"], "raster_verified": False}
+    # ACK/DOM and three stable frames alone can describe a stale framebuffer.
+    # Demand source crop equivalence with only bounded pixel noise; no input,
+    # CSS masking, cropped-out business pixels, blur or Cog restart.
+    shots[1] = offline.rendered(view(offline), "shared-reconnect-latest", same=shots[0])
+    REPORT["shared_reconnect"]["raster_verified"] = True
+    REPORT["shared_reconnect"]["comparison"] = compare_crops(shots[1], shots[0])
+    require(REPORT["shared_reconnect"]["comparison"]["equivalent"],
+            "reconnected panel did not show latest shared value")
+    require(http("GET", "/v1/shared/counters/demo") == final, "reconnect incremented counter")
+    for device, identity in zip(devices, cogs):
+        require(device.cog_identity() == identity, "shared updates/reconnect restarted Cog")
+    REPORT["shared_counter"] = final
+    ok("shared counter: both sources exact +1, both ACK/crops, offline progress, reconnect latest")
+
+    # Switch sessions without replacing Cog; counter state and the peer remain intact.
+    for device, peer in ((devices[0], devices[1]), (devices[1], devices[0])):
+        peer_view = view(peer)
+        peer_shot = peer.rendered(peer_view, "session-peer")
+        identity = device.cog_identity()
+        message = device.present(f"{device.name} NEW SESSION XXXXXXXXXXXX", f"s-final-{device.name}")
+        shots[device.index] = device.rendered(
+            message, "session-switch", different=shots[device.index])
+        require(device.cog_identity() == identity, "session switch restarted Cog")
+        unchanged(peer, peer_view, peer_shot)
+        require(http("GET", "/v1/shared/counters/demo") == final, "session switch mutated shared counter")
+        if device is devices[0]:
+            subscribers.remove(device)
+            detached_views[device.device_id] = view(device)
+            revisions[device.index] = detached_views[device.device_id]["view_rev"]
+            final = increment(peer, 5, devices)
+            unchanged(device, detached_views[device.device_id], shots[device.index])
+            for live, original in zip(devices, cogs):
+                require(live.cog_identity() == original, "detached counter increment restarted Cog")
+            ok("A detached Session remains intact while B single tap advances shared counter to 5")
+    require(http("GET", "/v1/shared/counters/demo") == final, "session switch mutated shared counter")
+    REPORT["shared_counter"] = final
+    ok("independent session switches: Cog PID/starttime preserved, peer not affected")
+
+
+def restart_ownership(device, peer):
+    """Optional real DRM regression: a frozen old WebProcess cannot own master."""
+    if not RESTART_CHECKS:
+        return
+    device.serial.run("mount -t debugfs debugfs /sys/kernel/debug || test -d /sys/kernel/debug/dri/0")
+    for index in range(RESTART_CHECKS):
+        cog, _ = device.cog_identity()
+        children = []
+        for pid in device.serial.run("pidof WPEWebProcess").split():
+            stat = device.serial.run(f"cat /proc/{pid}/stat")
+            fields = stat[stat.rfind(")") + 2:].split()
+            if fields[1] == cog and fields[0] != "Z":
+                children.append((pid, fields[19]))
+        require(len(children) == 1, f"expected one live child of Cog {cog}: {children}")
+        child, start = children[0]
+        peer_view = view(peer)
+        peer_shot = peer.rendered(peer_view, "drm-peer")
+        previous = device.rendered(view(device), "drm-before")
+        try:
+            device.serial.run(f"kill -STOP {child}")
+            device.serial.run("/etc/init.d/S50cog restart", timeout=45)
+            message = device.present(f"DRM OWNERSHIP {device.name} {index} WWWWWWWWWWWWW")
+            device.rendered(message, f"drm-{index}", different=previous)
+            stat = device.serial.run(f"cat /proc/{child}/stat")
+            fields = stat[stat.rfind(")") + 2:].split()
+            require(fields[0] == "T" and fields[19] == start, "frozen old WebProcess premise lost")
+            cog, _ = device.cog_identity()
+            clients = device.serial.run("cat /sys/kernel/debug/dri/0/clients")
+            require(re.search(rf"(?m)^\s*cog\s+{cog}\s+\d+\s+y\s", clients), "new Cog lacks DRM master")
+            unchanged(peer, peer_view, peer_shot)
+            ok(f"{device.name}: DRM restart ownership #{index + 1}")
+        finally:
+            device.serial.run(f"kill -CONT {child}")
+
+
+def service_restart(devices):
+    if os.environ.get("SHU_RESTART_SERVICE", "0") != "1":
+        REPORT["not_covered"].append("actual Shu service restart (enable SHU_RESTART_SERVICE=1)")
+        return
+    previous = [(view(device), device.rendered(view(device), "shu-before"),
+                 device.status()["connection_id"], device.cog_identity()) for device in devices]
+    token = uuid.uuid4().hex
+    (ARTIFACTS / "restart.request").write_text(token)
+    wait_for("supervisor Shu restart", lambda: (ARTIFACTS / "restart.done").read_text(),
+             lambda result: result == token, timeout=60)
+    for device, (state, shot, connection, identity) in zip(devices, previous):
+        device.ack(state["view_rev"], state["session_id"], connection=connection)
+        require(view(device) == state, "Shu restart changed persisted snapshot")
+        device.rendered(state, "shu-replay", same=shot)
+        require(device.cog_identity() == identity, "Shu restart replaced Cog")
+    ok("real Shu process restart: same SQLite, both fresh connections replay unchanged full snapshots")
+
+
+def fleet(devices):
+    response = http("GET", "/v1/devices")
+    require(isinstance(response.get("devices"), list), "devices API must return devices list")
+    result = {item["device_id"]: item for item in response["devices"]}
+    require(set(result) == {device.device_id for device in devices}, "unexpected fleet identities")
+    for device in devices:
+        item = result[device.device_id]
+        require({"device_id", "online", "boot_id", "surfaces"} <= item.keys(), "incomplete fleet API")
+        require(type(item["online"]) is bool and item["boot_id"] == device.boot_id and
+                "main" in item["surfaces"], f"invalid fleet capability/identity: {item}")
+    return result
+
+
+def routing_checks(devices):
+    print("=== random online target (no location or statistical assumptions) ===", flush=True)
+
+    def route(label, candidates):
+        before = [view(device) for device in devices]
+        screenshots = [device.rendered(state, f"route-{label}-before")
+                       if device.device_id in candidates else None
+                       for device, state in zip(devices, before)]
+        ui = {"component": "TextPanel", "props": {"text": f"RANDOM {label} WWWWWWWWWWW"},
+              "children": []}
+        response = http("POST", "/v1/present", {
+            "event_id": uuid.uuid4().hex, "session_id": f"s-route-{label}",
+            "surface_id": "main", "display": "on", "ui": ui})
+        require({"device_id", "surface_id", "message"} <= response.keys(), "incomplete random present response")
+        require(response["device_id"] in candidates and response["surface_id"] == "main",
+                f"random target not eligible: {response}")
+        for index, device in enumerate(devices):
+            if device.device_id == response["device_id"]:
+                state = view(device)
+                require(state["ui"] == ui and state["view_rev"] == before[index]["view_rev"] + 1,
+                        "random present target snapshot/revision mismatch")
+                device.rendered(response["message"], f"route-{label}",
+                                different=screenshots[index])
+            else:
+                require(view(device) == before[index], "random present mutated non-target")
+                if screenshots[index] is not None:
+                    unchanged(device, before[index], screenshots[index])
+        REPORT.setdefault("random_routes", []).append({
+            "phase": label, "eligible": sorted(candidates), "target": response["device_id"]})
+
+    current = wait_for("both random candidates online", lambda: fleet(devices),
+                       lambda items: all(item["online"] for item in items.values()))
+    route("both", set(current))
+    a, b = devices
+    old_connection = a.status()["connection_id"]
+    a.serial.run("/etc/init.d/S50cog stop", timeout=45)
+    try:
+        wait_for("stopped A removed from candidates", lambda: fleet(devices),
+                 lambda items: not items[a.device_id]["online"] and items[b.device_id]["online"])
+        route("only-b", {b.device_id})
+    finally:
+        a.serial.run("/etc/init.d/S50cog start", timeout=45)
+    state = view(a)
+    a.ack(state["view_rev"], state["session_id"], connection=old_connection)
+    wait_for("A restored to candidate set", lambda: fleet(devices),
+             lambda items: all(item["online"] for item in items.values()))
+    route("restored", {a.device_id, b.device_id})
+    ok("random routing: online supported target, stopped A only B, restored A eligible (no frequency assertion)")
+
+
+def soak(devices):
+    require(SOAK_SECONDS >= 0, "SHU_SOAK_SECONDS must be nonnegative")
+    start = time.monotonic()
+    states = [view(device) for device in devices]
+    shots = [device.rendered(state, "soak-before") for device, state in zip(devices, states)]
+    identities = [device.cog_identity() for device in devices]
+    connections = [device.status()["connection_id"] for device in devices]
+    deadline = time.monotonic() + SOAK_SECONDS
+    while time.monotonic() < deadline:
+        time.sleep(min(5, max(0, deadline - time.monotonic())))
+        for device, state, shot, identity, connection in zip(devices, states, shots, identities, connections):
+            require(device.process.poll() is None, "owned QEMU exited during soak")
+            unchanged(device, state, shot)
+            require(device.cog_identity() == identity and
+                    device.status()["connection_id"] == connection, "soak browser/WS churn")
+    REPORT["soak"] = {"requested_seconds": SOAK_SECONDS,
+                      "observed_seconds": time.monotonic() - start, "claim": "finite stability only"}
+    ok(f"finite stability soak {SOAK_SECONDS}s; not a 7x24 endurance claim")
+
+
+def baseline(devices):
+    print("=== /proc baseline (TCG observations, no hardware latency threshold) ===", flush=True)
+    for device in devices:
+        device.sample("baseline-a")
+    time.sleep(5)
+    for device in devices:
+        device.sample("baseline-b")
+        first, last = device.record["samples"][-2:]
+        delta = [b - a for a, b in zip(first["cpu_ticks"], last["cpu_ticks"])]
+        # Linux guest/guest_nice are already included in user/nice.
+        total = sum(delta[:8])
+        require(total > 0, "CPU sampling did not advance")
+        idle = delta[3] + delta[4]
+        device.record["cpu_busy_percent"] = 100 * (total - idle) / total
+        interval = last["host_monotonic"] - first["host_monotonic"]
+        device.record["sampling_host_seconds"] = interval
+        device.record["qemu_host_cpu_one_core_percent"] = 100 * (
+            last["qemu_host"]["cpu_ticks"] - first["qemu_host"]["cpu_ticks"]) / (
+                os.sysconf("SC_CLK_TCK") * interval)
+        first_processes = {(p["pid"], p["start_ticks"]): p for p in first["processes"]}
+        require(set(first_processes) == {(p["pid"], p["start_ticks"]) for p in last["processes"]},
+                "browser processes changed during CPU baseline")
+        browser_delta = sum(p["cpu_ticks"] - first_processes[(p["pid"], p["start_ticks"])]["cpu_ticks"]
+                            for p in last["processes"])
+        device.record["browser_guest_cpu_capacity_percent"] = 100 * browser_delta / total
+        device.record["final_view"] = view(device)
+    ok("baseline JSON: native boot timing, guest RSS, /proc CPU ticks/busy%, memory, TCG operation timings")
 
 
 def main():
-    os.makedirs(SHOTS, exist_ok=True)
-    subprocess.run(["pkill", "-f", "qemu-system-aarch64"], capture_output=True)
-    time.sleep(1)
-
-    threading.Thread(target=relay_loop, args=(8000,), daemon=True).start()
-    step(0, "宿主璇玑枢经中继可达")
-    health = wait_health("宿主璇玑枢 /health", lambda h: h.get("status") == "ok", 30)
-    ok(f"/health ok（devices={health.get('devices')}）")
-
-    print(">>> 启动 QEMU（TCG 引导较慢，串口 shell 上限 300s）...", flush=True)
-    qemu = qemu_start()
-    ser = Serial()
-    ser.expect(r"(?m)^# ", timeout=300)
-    ser.send("echo DRV-SHELL-READY")
-    ser.expect(r"DRV-SHELL-READY", timeout=30)
-    ser.send("stty columns 500")
-    ser.run("true", 10)
-
-    # 原生链路：S45 已在镜像内完成等网/身份/httpd，发现循环（shu.conf
-    # 静态回退 10.0.2.2:8000 → 中继 → 宿主璇玑枢）应已下发入口 URL 并
-    # 重启 Cog——这里只断言产物，不再手工注入 URL/重启 Cog
-    device_id, boot_id, url = wait_native_entry(ser)
-    t_boot = time.time()
-    ok(f"S45 bootstrap：device={device_id[:8]}… boot={boot_id[:12]}…")
-    ok(f"发现循环已下发入口 URL：{url}")
-    print(">>> 等待原生链路 device.hello 注册（上限 360s；TCG 下 WPE 初始化+页面加载较慢）...",
-          flush=True)
-    registered = None
-    while time.time() - t_boot < 360:
-        time.sleep(20)
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    relay = None
+    devices = []
+    try:
+        REPORT["provenance"] = collect_provenance()
+        REPORT["service_sources"] = validate_source_start(REPORT["provenance"]["source_files"])
+        manifest = os.environ.get("SHU_BASELINE_MANIFEST")
+        REPORT["manifest_validation"] = (
+            validate_manifest(REPORT["provenance"], manifest) if manifest
+            else {"result": "not_requested"})
+        with tempfile.TemporaryDirectory(prefix="xj-dual-") as directory:
+            try:
+                relay = Relay()
+                wait_for("Shu health", lambda: http("GET", "/health"),
+                         lambda state: state.get("status") == "ok", timeout=30)
+                require(not rows("SELECT device_id FROM devices"), "e2e requires its own fresh host DB")
+                devices = [Device(index, directory) for index in range(2)]
+                require(AGENT_REQUIRED in {"0", "1"}, "SHU_AGENT_REQUIRED must be 0 or 1")
+                require(IDLE_SECONDS > 2 * TIMEOUT + 300 + SOAK_SECONDS,
+                        "idle timeout too short for isolation/soak; increase SHU_IDLE_SECONDS")
+                require(devices[0].vnc != devices[1].vnc, "duplicate VNC address")
+                paths = [path.resolve() for device in devices for path in (device.serial_path, device.qmp_path)]
+                require(len(set(paths)) == len(paths), "serial/QMP sockets must be distinct")
+                for device in devices:
+                    device.start()
+                for device in devices:
+                    device.bootstrap()
+                require(devices[0].device_id != devices[1].device_id,
+                        "data images contain the same identity; fresh overlays must yield distinct devices")
+                for device in devices:
+                    require(device.serial.run("cat /data/e2e-owner") == device.record["owner_marker"],
+                            "data disks share writes")
+                require(len(rows("SELECT device_id FROM devices")) == 2, "expected exactly our two registered identities")
+                try:
+                    http("POST", "/v1/surfaces/main/present", {
+                        "event_id": "ambiguous", "session_id": "s-ambiguous", "ui": {"component": "TextPanel"}})
+                except urllib.error.HTTPError as exc:
+                    require(exc.code == 409, "legacy multi-device main must return 409")
+                else:
+                    raise AssertionError("ambiguous legacy present accepted")
+                for device in devices:
+                    before = device.qmp.shot("initial-fallback")
+                    message = device.present(f"{device.name} ISOLATED BASELINE 000000000000")
+                    device.rendered(message, "initial", different=before)
+                for device, peer in ((devices[0], devices[1]), (devices[1], devices[0])):
+                    restart_ownership(device, peer)
+                    independent_checks(device, peer)
+                    resync_check(device, peer)
+                baseline(devices)
+                shared_checks(devices)
+                routing_checks(devices)
+                service_restart(devices)
+                soak(devices)
+                for device in devices:
+                    device.record["final_view"] = view(device)
+                REPORT["source_stability"] = validate_source_end(REPORT["provenance"]["source_files"])
+                REPORT["result"] = "passed"
+            finally:
+                if sys.exc_info()[0] is not None:
+                    for device in devices:
+                        try:
+                            device.dump_failure()
+                        except BaseException as exc:
+                            REPORT.setdefault("failure_diagnostic_errors", []).append(str(exc))
+                # Only Popen instances created above are terminated. Never pkill
+                # or kill(0); keep sockets/logs alive until each QEMU has exited.
+                for device in reversed(devices):
+                    try:
+                        device.close()
+                    except Exception as exc:
+                        REPORT.setdefault("cleanup_errors", []).append(str(exc))
+                if relay is not None:
+                    try:
+                        relay.close()
+                    except Exception as exc:
+                        REPORT.setdefault("cleanup_errors", []).append(str(exc))
+        require(not REPORT.get("cleanup_errors"), "owned resource cleanup failed")
+    except BaseException as exc:
+        REPORT["result"] = "failed"
+        REPORT["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        original_error = sys.exc_info()[0] is not None
         try:
-            h = http("GET", "/health")
-        except OSError as exc:
-            print(f"  [wait t+{int(time.time()-t_boot)}s] health 探测失败 {exc}",
-                  flush=True)
-            continue
-        print(f"  [wait t+{int(time.time()-t_boot)}s] devices={h.get('devices')}",
-              flush=True)
-        if h.get("devices", 0) >= 1:
-            registered = h
-            break
-    if registered is None:
-        print(">>> 注册超时，端侧现场转储：", flush=True)
-        dump_device_state(ser)
-        raise SystemExit("FAIL：注册超时（现场见上方转储）")
-    step(1, "原生 bootstrap → device.hello → device.ready 注册闭环")
-    ok(f"面板 {device_id[:8]}… 已注册（devices>=1，身份来自持久 device_id）")
-
-    qmp = Qmp()
-    check_restart_ownership(ser, qmp)
-    base = wait_visible(qmp, "1-idle")
-    ok(f"基线截屏（md5={base[:8]}）")
-
-    # [2] 云端 present → 端侧渲染
-    step(2, "云端 present → 端侧渲染（全量快照下发通路）")
-    reply = http("POST", "/v1/surfaces/main/present", {
-        "event_id": "e2e-present-1", "session_id": "s-e2e",
-        "display": "on",
-        "ui": {"component": "TextPanel",
-               "props": {"text": "璇玑枢云端下发验证"}, "children": []},
-    })
-    ok(f"present 返回 view_rev={reply['view_rev']}")
-    time.sleep(5)
-    after_present = wait_visible(qmp, "2-present", different_from=base)
-    (ok if after_present != base else fail)("端侧画面已变化（云端下发渲染上屏）")
-    if after_present == base:
-        raise SystemExit("FAIL：present 后画面无变化")
-
-    # [3] 触控 → input.event → Agent → surface.switch
-    step(3, "触控注入 → input.event → Agent 决策 → surface.switch 渲染")
-    for y in (300, 400, 500):
-        for x in (200, 350, 500, 650, 800):
-            qmp.inject_tap(x, y)
-            time.sleep(0.25)
-    print(">>> 等待触控输入经 Agent 闭环回显（≤ 30s）...", flush=True)
-    time.sleep(20)
-    after_touch = wait_visible(qmp, "3-touch", different_from=after_present)
-    (ok if after_touch != after_present else fail)("触控回显画面已变化（Agent 回复上屏）")
-    if after_touch == after_present:
-        raise SystemExit("FAIL：触控后画面无变化（input.event → Agent → switch 不通）")
-
-    # [4] 离线 present → Cog 重启 → hello 快照重放
-    # 注：devices 表行不随连接断开删除（count_devices 含历史设备），
-    # 离线/重连以固定间隔等待 + 截屏差异判定
-    step(4, "离线 present → Cog 重启 → 重连后全量快照重放（boot_id 不变）")
-    ser.run("/etc/init.d/S50cog stop", 20)
-    time.sleep(5)
-    ok("设备已离线（Cog 停止，WebSocket 已断）")
-    reply = http("POST", "/v1/surfaces/main/present", {
-        "event_id": "e2e-present-offline", "session_id": "s-e2e",
-        "display": "on",
-        "ui": {"component": "TextPanel",
-               "props": {"text": "离线快照重连重放"}, "children": []},
-    })
-    ok(f"离线 present 落库 view_rev={reply['view_rev']}（无连接零下发）")
-    ser.run("/etc/init.d/S50cog start", 20)
-    boot_after = ser.run("cat /run/xuanji/boot_id", 15).strip()
-    dev_after = ser.run("cat /run/xuanji/device_id", 15).strip()
-    if boot_after != boot_id or dev_after != device_id:
-        raise SystemExit(
-            f"FAIL：Cog 重启后身份漂移 boot {boot_id!r}->{boot_after!r} "
-            f"dev {device_id!r}->{dev_after!r}")
-    ok("Cog 重启后 boot_id/device_id 不变（boot 级身份稳定）")
-    print(">>> 等待重连 + 快照重放渲染（≤ 60s）...", flush=True)
-    time.sleep(60)
-    after_replay = wait_visible(qmp, "4-replay", different_from=after_touch)
-    (ok if after_replay != after_touch else fail)("重连后快照重放渲染上屏")
-    if after_replay == after_touch:
-        raise SystemExit("FAIL：重连后未渲染重放快照")
-
-    # [5] 空闲灭屏（SHU_IDLE_SECONDS 到期 → surface.blank）
-    step(5, f"空闲 {IDLE_SECONDS}s → surface.blank → 回本地兜底画面")
-    print(f">>> 等待空闲灭屏（≤ {IDLE_SECONDS + 60}s，期间不得有任何输入）...",
+            (ARTIFACTS / "baseline.json").write_text(json.dumps(REPORT, ensure_ascii=False, indent=2) + "\n")
+        except Exception as exc:
+            if not original_error:
+                raise
+            print(f"!! Unable to save failure report: {exc}", file=sys.stderr, flush=True)
+    blocked = REPORT.get("external_dependency_status") == "blocked"
+    print(f"======== session_surface_dual_qemu: {len(REPORT['checks'])} protocol checks passed; "
+          f"{'externaldependencyblocked: real Agent/model answer NOT verified; not full-stack PASS' if blocked else 'Agent dependency not blocked'} ========",
           flush=True)
-    deadline = time.time() + IDLE_SECONDS + 60
-    after_blank = after_replay
-    while time.time() < deadline:
-        time.sleep(10)
-        after_blank = wait_visible(qmp, "5-blank", timeout=20)
-        if after_blank != after_replay:
-            break
-    (ok if after_blank != after_replay else fail)("空闲灭屏画面变化（面板层已移除）")
-    if after_blank == after_replay:
-        raise SystemExit("FAIL：空闲超时未灭屏")
-
-    print(flush=True)
-    print(f"======== 容器内驱动：{PASS} PASS / {FAIL} FAIL ========", flush=True)
-    if FAIL:
-        raise SystemExit(1)
 
 
 if __name__ == "__main__":
+    def interrupted(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
     try:
         main()
-    except Exception as exc:
-        print(f"!! FAIL：{type(exc).__name__}: {exc}", flush=True)
-        raise SystemExit(1)
+    except BaseException as exc:
+        print(f"!! FAIL: {type(exc).__name__}: {exc}", flush=True)
+        sys.exit(1)

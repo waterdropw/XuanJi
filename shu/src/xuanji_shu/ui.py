@@ -8,6 +8,7 @@ tree into the complete snapshot carried by ``surface.switch`` and
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .contracts import UiIntent
@@ -40,6 +41,37 @@ def validate_ui_tree(ui_intent: Any) -> dict:
         "props": dict(intent.props),
         "children": [validate_ui_tree(child) for child in intent.children],
     }
+
+
+def validate_device_ui_tree(ui_intent: Any) -> dict:
+    """Match the preinstalled shell's property and size limits for model UI.
+
+    Reject unsupported props instead of stripping them or leaving a device
+    stuck resyncing a snapshot it can never render. Generic UiIntent DTOs stay
+    extensible; this boundary is explicitly the current device vocabulary.
+    """
+    tree = validate_ui_tree(ui_intent)
+    if len(json.dumps(tree, ensure_ascii=False, separators=(",", ":")).encode()) > 65536:
+        raise ValueError("device UI tree exceeds byte limit")
+    pending = [(tree, 1)]
+    count = text_bytes = 0
+    while pending:
+        node, depth = pending.pop()
+        count += 1
+        if count > 512 or depth > 32:
+            raise ValueError("device UI exceeds node/depth limit")
+        for key, value in node["props"].items():
+            if key != "text" and not (key == "action" and node["component"] == "Button"):
+                raise ValueError("unsupported device UI property")
+            if not isinstance(value, str) or len(value.encode("utf-16-le")) // 2 > 8192:
+                raise ValueError("invalid device UI property value")
+            text_bytes += len(value.encode())
+            if text_bytes > 32768:
+                raise ValueError("device UI text exceeds byte limit")
+            if key == "action" and value != "counter.increment":
+                raise ValueError("unsupported device UI action")
+        pending.extend((child, depth + 1) for child in node["children"])
+    return tree
 
 
 def build_snapshot(ui_intent: Any, message: str) -> dict:

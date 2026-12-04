@@ -102,8 +102,10 @@ run_in_container() {
     case "$CMD" in
         shell|run) ports="-p 9222:9222 -p 5900:5900" ;;
     esac
+    local name_args=()
+    [ -n "${CONTAINER_NAME:-}" ] && name_args=(--name "$CONTAINER_NAME")
     # shellcheck disable=SC2086
-    docker run --rm $it --init \
+    docker run --rm $it --init "${name_args[@]}" \
         --add-host=host.docker.internal:host-gateway \
         -e FORCE_UNSAFE_CONFIGURE=1 \
         -v "$PWD":/work \

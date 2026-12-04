@@ -13,6 +13,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Iterable
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -51,7 +52,8 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE TABLE IF NOT EXISTS surface_views (
-    surface_id  TEXT PRIMARY KEY,
+    device_id   TEXT NOT NULL,
+    surface_id  TEXT NOT NULL,
     session_id  TEXT NOT NULL,
     view_rev    INTEGER NOT NULL,
     display     TEXT NOT NULL,
@@ -59,7 +61,38 @@ CREATE TABLE IF NOT EXISTS surface_views (
     wake_mask   TEXT,
     reason      TEXT,
     expires_at  TEXT,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (device_id, surface_id)
+);
+
+CREATE TABLE IF NOT EXISTS session_surfaces (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    device_id TEXT NOT NULL,
+    surface_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, device_id, surface_id)
+);
+CREATE TABLE IF NOT EXISTS shared_counters (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL DEFAULT 0,
+    state_rev INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS counter_subscriptions (
+    key TEXT NOT NULL REFERENCES shared_counters(key),
+    device_id TEXT NOT NULL,
+    surface_id TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    PRIMARY KEY (device_id, surface_id)
+);
+CREATE TABLE IF NOT EXISTS input_watermarks (
+    device_id TEXT NOT NULL,
+    boot_id TEXT NOT NULL,
+    input_seq INTEGER NOT NULL,
+    PRIMARY KEY (device_id, boot_id)
+);
+CREATE TABLE IF NOT EXISTS input_events (
+    device_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (device_id, event_id)
 );
 """
 
@@ -74,6 +107,7 @@ class Store:
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._path = str(path)
         self._lock = threading.RLock()
+        self._transaction_depth = 0
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -87,11 +121,64 @@ class Store:
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(surface_views)")
             }
-            if "expires_at" not in columns:
+            with self.transaction():
+                if "expires_at" not in columns:
+                    self._conn.execute(
+                        "ALTER TABLE surface_views ADD COLUMN expires_at TEXT"
+                    )
+                if "device_id" not in columns:
+                    self._migrate_surface_views()
+                # Old attachments were append-only. A persisted view is the
+                # authority; ambiguous view-less histories are not guessed.
                 self._conn.execute(
-                    "ALTER TABLE surface_views ADD COLUMN expires_at TEXT"
+                    "DELETE FROM session_surfaces WHERE session_id NOT IN "
+                    "(SELECT session_id FROM sessions WHERE status='active') "
+                    "OR EXISTS (SELECT 1 FROM surface_views v WHERE "
+                    "v.device_id=session_surfaces.device_id AND "
+                    "v.surface_id=session_surfaces.surface_id AND "
+                    "v.session_id<>session_surfaces.session_id)"
                 )
-            self._conn.commit()
+                self._conn.execute(
+                    "DELETE FROM session_surfaces WHERE (device_id, surface_id) IN "
+                    "(SELECT device_id, surface_id FROM session_surfaces "
+                    "GROUP BY device_id, surface_id HAVING COUNT(*)>1)"
+                )
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO session_surfaces "
+                    "SELECT session_id, device_id, surface_id FROM surface_views "
+                    "WHERE session_id IN (SELECT session_id FROM sessions WHERE status='active')"
+                )
+                self._conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS current_session_surface "
+                    "ON session_surfaces(device_id, surface_id)"
+                )
+                self._conn.execute(
+                    "DELETE FROM counter_subscriptions WHERE NOT EXISTS "
+                    "(SELECT 1 FROM session_surfaces a WHERE "
+                    "a.device_id=counter_subscriptions.device_id AND "
+                    "a.surface_id=counter_subscriptions.surface_id AND "
+                    "a.session_id=counter_subscriptions.session_id)"
+                )
+
+    def _migrate_surface_views(self) -> None:
+        # Keep every legacy row verbatim in quarantine. Only a unique capability
+        # owner corroborated by the session owner is safe to materialize.
+        self._conn.execute("ALTER TABLE surface_views RENAME TO legacy_surface_views")
+        self._conn.execute(
+            "CREATE TABLE surface_views (device_id TEXT NOT NULL, "
+            "surface_id TEXT NOT NULL, session_id TEXT NOT NULL, "
+            "view_rev INTEGER NOT NULL, display TEXT NOT NULL, ui TEXT, "
+            "wake_mask TEXT, reason TEXT, expires_at TEXT, updated_at TEXT NOT NULL, "
+            "PRIMARY KEY (device_id, surface_id))"
+        )
+        self._conn.execute(
+            "INSERT INTO surface_views "
+            "SELECT s.device_id, v.surface_id, v.session_id, v.view_rev, "
+            "v.display, v.ui, v.wake_mask, v.reason, v.expires_at, v.updated_at "
+            "FROM legacy_surface_views v JOIN surfaces s USING(surface_id) "
+            "JOIN sessions se ON se.session_id=v.session_id AND se.device_id=s.device_id "
+            "WHERE (SELECT COUNT(*) FROM surfaces x WHERE x.surface_id=v.surface_id)=1"
+        )
 
     @property
     def path(self) -> str:
@@ -147,7 +234,7 @@ class Store:
                 {"device_id": device_id, "boot_id": boot_id,
                  "connection_id": connection_id},
             )
-            self._conn.commit()
+            self._commit()
 
     def get_device(self, device_id: str) -> dict | None:
         with self._lock:
@@ -155,6 +242,12 @@ class Store:
                 "SELECT * FROM devices WHERE device_id = ?", (device_id,)
             ).fetchone()
         return dict(row) if row else None
+
+    def list_devices(self) -> list[dict]:
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(
+                "SELECT * FROM devices ORDER BY device_id"
+            )]
 
     def count_devices(self) -> int:
         with self._lock:
@@ -184,7 +277,6 @@ class Store:
                 INSERT INTO sessions (session_id, device_id, status, created_at, updated_at)
                 VALUES (?, ?, 'active', ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
-                    device_id  = excluded.device_id,
                     status     = 'active',
                     updated_at = excluded.updated_at
                 """,
@@ -193,7 +285,7 @@ class Store:
             self._record_event(
                 "session.created", {"session_id": session_id, "device_id": device_id}
             )
-            self._conn.commit()
+            self._commit()
         return session_id
 
     def get_session(self, session_id: str) -> dict | None:
@@ -228,13 +320,16 @@ class Store:
                 "UPDATE sessions SET status = 'closed', updated_at = ? WHERE session_id = ?",
                 (_utcnow(), session_id),
             )
-            self._conn.commit()
+            self._conn.execute("DELETE FROM counter_subscriptions WHERE session_id=?", (session_id,))
+            self._conn.execute("DELETE FROM session_surfaces WHERE session_id=?", (session_id,))
+            self._commit()
 
     # -- surface views ---------------------------------------------------
 
     def save_surface_view(
         self,
         *,
+        device_id: str,
         surface_id: str,
         session_id: str,
         display: str | None = None,
@@ -254,16 +349,15 @@ class Store:
         raises ``ValueError`` instead of overwriting a newer view. ``display``
         left as ``None`` keeps the previous power state (default ``on``).
 
-        ``surface_views`` is display state, keyed by ``surface_id`` alone for
-        this single-device slice; it is deliberately separate from the
-        device-capability ``surfaces`` table used by the registry.
+        Display state is keyed by the explicit device/surface pair, separate
+        from both capability registration and shared domain state.
         """
         now = _utcnow()
         mask = list(wake_mask) if wake_mask is not None else []
         with self._lock:
             row = self._conn.execute(
-                "SELECT view_rev, display FROM surface_views WHERE surface_id = ?",
-                (surface_id,),
+                "SELECT view_rev, display FROM surface_views WHERE device_id = ? AND surface_id = ?",
+                (device_id, surface_id),
             ).fetchone()
             current_rev = row["view_rev"] if row else 0
             if base_view_rev is not None and base_view_rev != current_rev:
@@ -274,11 +368,11 @@ class Store:
             effective_display = display if display is not None else (row["display"] if row else "on")
             self._conn.execute(
                 """
-                INSERT INTO surface_views (surface_id, session_id, view_rev,
+                INSERT INTO surface_views (device_id, surface_id, session_id, view_rev,
                                            display, ui, wake_mask, reason,
                                            expires_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(surface_id) DO UPDATE SET
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id, surface_id) DO UPDATE SET
                     session_id = excluded.session_id,
                     view_rev   = excluded.view_rev,
                     display    = excluded.display,
@@ -289,6 +383,7 @@ class Store:
                     updated_at = excluded.updated_at
                 """,
                 (
+                    device_id,
                     surface_id,
                     session_id,
                     current_rev + 1,
@@ -300,25 +395,30 @@ class Store:
                     now,
                 ),
             )
+            if event_kind in {"surface.switch", "surface.patch"}:
+                session = self.get_session(session_id)
+                if session is not None and session["status"] == "active":
+                    self.attach_session(session_id, device_id, surface_id, commit=False)
             self._record_event(
                 event_kind,
                 {
+                    "device_id": device_id,
                     "surface_id": surface_id,
                     "session_id": session_id,
                     "view_rev": current_rev + 1,
                     "display": effective_display,
                 },
             )
-            self._conn.commit()
-        view = self.get_surface_view(surface_id)
+            self._commit()
+            view = self.get_surface_view(device_id, surface_id)
         assert view is not None  # just written under the same lock
         return view
 
-    def get_surface_view(self, surface_id: str) -> dict | None:
+    def get_surface_view(self, device_id: str, surface_id: str) -> dict | None:
         """Return the current view row with ``ui``/``wake_mask`` decoded."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM surface_views WHERE surface_id = ?", (surface_id,)
+                "SELECT * FROM surface_views WHERE device_id = ? AND surface_id = ?", (device_id, surface_id)
             ).fetchone()
         if row is None:
             return None
@@ -326,6 +426,155 @@ class Store:
         view["ui"] = json.loads(view["ui"]) if view["ui"] is not None else None
         view["wake_mask"] = json.loads(view["wake_mask"]) if view["wake_mask"] is not None else []
         return view
+
+    def _commit(self) -> None:
+        if self._transaction_depth == 0:
+            self._conn.commit()
+
+    @contextmanager
+    def transaction(self):
+        """Serialize domain changes and all derived snapshots in one commit."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._transaction_depth += 1
+            try:
+                yield
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+            finally:
+                self._transaction_depth -= 1
+
+    def surface_owners(self, surface_id: str) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self._conn.execute(
+                "SELECT device_id FROM surfaces WHERE surface_id=?", (surface_id,)
+            )]
+
+    def attach_session(
+        self, session_id: str, device_id: str, surface_id: str, *, commit: bool = True
+    ) -> None:
+        with self._lock:
+            session = self.get_session(session_id)
+            if session is None or session["status"] != "active":
+                raise ValueError("session is not active")
+            self._conn.execute(
+                "DELETE FROM session_surfaces WHERE device_id=? AND surface_id=? AND session_id<>?",
+                (device_id, surface_id, session_id),
+            )
+            self._conn.execute(
+                "DELETE FROM counter_subscriptions WHERE device_id=? AND surface_id=? AND session_id<>?",
+                (device_id, surface_id, session_id),
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO session_surfaces VALUES (?, ?, ?)",
+                (session_id, device_id, surface_id),
+            )
+            if commit:
+                self._commit()
+
+    def session_attached(self, session_id: str, device_id: str, surface_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM session_surfaces WHERE session_id=? AND device_id=? AND surface_id=?",
+                (session_id, device_id, surface_id),
+            ).fetchone() is not None
+
+    def current_session(self, device_id: str, surface_id: str) -> dict | None:
+        """Resolve only this surface's active view or current attachment."""
+        with self._lock:
+            view = self.get_surface_view(device_id, surface_id)
+            if view is not None:
+                session = self.get_session(view["session_id"])
+                if session is not None and session["status"] == "active":
+                    return session
+            row = self._conn.execute(
+                "SELECT s.* FROM session_surfaces a JOIN sessions s USING(session_id) "
+                "WHERE a.device_id=? AND a.surface_id=? AND s.status='active'",
+                (device_id, surface_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def input_watermark(self, device_id: str, boot_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT input_seq FROM input_watermarks WHERE device_id=? AND boot_id=?",
+                (device_id, boot_id),
+            ).fetchone()
+            return row[0] if row else 0
+
+    def seed_input(self, device_id: str, boot_id: str, seq: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO input_watermarks VALUES (?, ?, ?) "
+                "ON CONFLICT(device_id, boot_id) DO UPDATE SET input_seq=MAX(input_seq, excluded.input_seq)",
+                (device_id, boot_id, seq),
+            )
+            self._commit()
+
+    def accept_input(self, device_id: str, boot_id: str, event_id: str, seq: int) -> str | None:
+        with self._lock:
+            if seq <= self.input_watermark(device_id, boot_id):
+                return "stale_input_seq"
+            if self._conn.execute(
+                "SELECT 1 FROM input_events WHERE device_id=? AND event_id=?",
+                (device_id, event_id),
+            ).fetchone():
+                return "duplicate_event_id"
+            self._conn.execute("INSERT INTO input_events VALUES (?, ?)", (device_id, event_id))
+            self.seed_input(device_id, boot_id, seq)
+            self._commit()
+            return None
+
+    def create_counter(self, key: str) -> dict:
+        with self._lock:
+            self._conn.execute("INSERT OR IGNORE INTO shared_counters(key) VALUES (?)", (key,))
+            self._commit()
+            return self.get_counter(key)
+
+    def get_counter(self, key: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM shared_counters WHERE key=?", (key,)).fetchone()
+            return dict(row) if row else None
+
+    def subscribe_counter(self, key: str, device_id: str, surface_id: str, session_id: str) -> None:
+        with self._lock:
+            self.attach_session(session_id, device_id, surface_id, commit=False)
+            self._conn.execute(
+                "INSERT INTO counter_subscriptions VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(device_id, surface_id) DO UPDATE SET key=excluded.key, session_id=excluded.session_id",
+                (key, device_id, surface_id, session_id),
+            )
+            self._commit()
+
+    def counter_subscription(self, device_id: str, surface_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT c.* FROM counter_subscriptions c "
+                "JOIN session_surfaces a USING(session_id, device_id, surface_id) "
+                "JOIN sessions s USING(session_id) "
+                "WHERE c.device_id=? AND c.surface_id=? AND s.status='active'",
+                (device_id, surface_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def counter_subscribers(self, key: str) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT c.* FROM counter_subscriptions c "
+                "JOIN session_surfaces a USING(session_id, device_id, surface_id) "
+                "JOIN sessions s USING(session_id) "
+                "WHERE c.key=? AND s.status='active' ORDER BY c.device_id, c.surface_id", (key,)
+            )]
+
+    def increment_counter(self, key: str) -> dict:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE shared_counters SET value=value+1, state_rev=state_rev+1 WHERE key=?", (key,)
+            )
+            self._commit()
+            return self.get_counter(key)
 
     # -- events ----------------------------------------------------------
 

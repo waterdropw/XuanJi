@@ -31,3 +31,7 @@ packages = ["src/xuanji_shu"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not real_model'"
+markers = [
+    "real_model: explicit opt-in integration checks against a configured live model",
+]

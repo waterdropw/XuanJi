@@ -10,12 +10,19 @@ created them, and neither entry point spins up another loop afterwards.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+from pathlib import Path
+import sys
+import importlib.util
+import logging
 
+import httpx
 import uvicorn
 
 from .agent_app import create_app as create_agent_app
-from .agent_client import DEFAULT_TIMEOUT_SECONDS, AgentClient
+from .agent_client import AgentClient, resolved_agent_timeout
 from .agent_runtime import AgentRuntime
 from .app import create_app as create_shu_app
 from .mdns_publish import ShuMdnsPublisher
@@ -36,9 +43,7 @@ def shu_settings(env: dict[str, str] | None = None) -> dict:
     return {
         "database_path": source.get("SHU_DB_PATH", DEFAULT_DB_PATH),
         "agent_url": source.get("SHU_AGENT_URL", DEFAULT_AGENT_URL),
-        "agent_timeout": float(
-            source.get("SHU_AGENT_TIMEOUT_S", str(DEFAULT_TIMEOUT_SECONDS))
-        ),
+        "agent_timeout": resolved_agent_timeout(source),
         "host": source.get("SHU_HOST", DEFAULT_HOST),
         "port": int(source.get("SHU_PORT", str(DEFAULT_SHU_PORT))),
     }
@@ -51,6 +56,35 @@ def agent_settings(env: dict[str, str] | None = None) -> dict:
         "host": source.get("SHU_HOST", DEFAULT_HOST),
         "port": int(source.get("SHU_AGENT_PORT", str(DEFAULT_AGENT_PORT))),
     }
+
+
+def service_source_identity(role: str) -> dict:
+    """Identify loaded package sources without paths or code in the event."""
+    expected = Path(__file__).resolve().parent
+    files = {}
+    for name, module in list(sys.modules.items()):
+        if name != "xuanji_shu" and not name.startswith("xuanji_shu."):
+            continue
+        filename = getattr(module, "__file__", None)
+        if not filename:
+            raise RuntimeError("service module source unavailable")
+        path = Path(filename)
+        if path.suffix == ".pyc":
+            path = Path(importlib.util.source_from_cache(str(path)))
+        path = path.resolve()
+        if path.suffix != ".py" or not path.is_relative_to(expected):
+            raise RuntimeError("service module outside expected source directory")
+        files[path.relative_to(expected).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {"role": role, "files": dict(sorted(files.items()))}
+
+
+def log_service_source(role: str) -> None:
+    logger = logging.getLogger("xuanji_shu.service_evidence")
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        logger.addHandler(logging.StreamHandler())
+    logger.propagate = False
+    logger.info("service source identity %s", json.dumps(service_source_identity(role), sort_keys=True))
 
 
 def run_shu() -> None:
@@ -73,12 +107,38 @@ def run_shu() -> None:
         ),
         mdns_publisher=publisher,
     )
+    log_service_source("shu")
     uvicorn.run(app, host=settings["host"], port=settings["port"])
 
 
 def run_agent() -> None:
     """Serve the agent worker; its lifespan releases the provider."""
     settings = agent_settings()
+    # Only this safe evidence logger is enabled; HTTP debug logs can expose
+    # headers and user content and must not be enabled for model acceptance.
+    import logging
+
+    evidence_logger = logging.getLogger("xuanji_shu.model_provider")
+    evidence_logger.setLevel(logging.INFO)
+    evidence_logger.addHandler(logging.StreamHandler())
+    evidence_logger.propagate = False
     provider = provider_from_env()
+    if provider is None:
+        evidence_logger.info("model provider offline")
+    else:
+        # Hash the normalized endpoint; never log the URL, credentials, env,
+        # request content or provider __dict__. These are effective settings.
+        try:
+            endpoint = str(httpx.URL(provider.base_url)).rstrip("/")
+        except (httpx.InvalidURL, ValueError):
+            raise ValueError("model provider endpoint cannot be normalized") from None
+        evidence_logger.info("model provider configured %s", json.dumps({
+            "name": type(provider).__name__, "model": provider.model,
+            "max_tokens": provider.max_tokens, "timeout_seconds": provider.timeout,
+            "max_concurrency": provider.max_concurrency,
+            "thinking_disabled": getattr(provider, "thinking_disabled", False),
+            "endpoint_sha256": hashlib.sha256(endpoint.encode()).hexdigest(),
+        }, sort_keys=True, allow_nan=False))
     app = create_agent_app(AgentRuntime(provider=provider))
+    log_service_source("agent")
     uvicorn.run(app, host=settings["host"], port=settings["port"])

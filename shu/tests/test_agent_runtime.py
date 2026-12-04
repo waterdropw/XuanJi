@@ -274,6 +274,136 @@ async def test_agent_client_maps_invalid_url_to_unavailable():
         await client.decide(make_request("test"))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("external_cancel", [False, True])
+async def test_client_total_deadline_and_external_cancel_propagate(external_cancel, caplog):
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        payload = AgentRequest.model_validate_json(request.content)
+        return httpx.Response(200, json=fallback_decision(payload).model_dump())
+
+    client = AgentClient(
+        "http://agent", transport=httpx.MockTransport(handler),
+        timeout=10 if external_cancel else 0.05,
+    )
+    task = asyncio.create_task(client.decide(make_request("private-user-text")))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            if external_cancel:
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError if external_cancel else AgentUnavailable):
+                await task
+            assert cancelled.is_set()
+            assert (await client.decide(make_request("recovered"))).message == "recovered"
+        assert calls == 2
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert "private-user-text" not in logs
+        if not external_cancel:
+            assert "agent worker request failed with TimeoutError" in logs
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_client_total_deadline_covers_body_and_closes_stream():
+    entered, cancelled, closed, release = (asyncio.Event() for _ in range(4))
+
+    class BlockedBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            yield b"{}"
+
+        async def aclose(self):
+            closed.set()
+
+    client = AgentClient("http://agent", timeout=0.05, transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=BlockedBody())))
+    task = asyncio.create_task(client.decide(make_request("test")))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            with pytest.raises(AgentUnavailable):
+                await task
+        assert cancelled.is_set() and closed.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True])
+async def test_client_rejects_invalid_total_deadline(timeout):
+    with pytest.raises(ValueError):
+        AgentClient("http://agent", timeout=timeout)
+
+
+@pytest.mark.asyncio
+async def test_client_transport_errors_expose_class_only(caplog):
+    def handler(request):
+        raise httpx.ReadTimeout("marker-secret private-user-text", request=request)
+
+    client = AgentClient("http://agent", transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(AgentUnavailable) as exc:
+            await client.decide(make_request("private-user-text"))
+        assert str(exc.value) == "agent worker unreachable"
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert "ReadTimeout" in logs
+        assert "marker-secret" not in logs and "private-user-text" not in logs
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_client_cancellation_reaches_worker_runtime_without_fallback(caplog):
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class BlockingProvider:
+        async def decide(self, request):
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    worker = create_app(runtime=AgentRuntime(provider=BlockingProvider()))
+    client = AgentClient("http://agent", transport=httpx.ASGITransport(app=worker))
+    task = asyncio.create_task(client.decide(make_request("test")))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert cancelled.is_set()
+        assert not any("fallback" in record.getMessage() for record in caplog.records)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.aclose()
+
+
 # -- provider lifecycle lives in the worker app lifespan -----------------------
 
 

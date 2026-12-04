@@ -11,3 +11,12 @@ CONFIG_FEATURE_MOUNT_LABEL=y
 # http://127.0.0.1:8088/?ws=... 加载——禁用 WPE 下 query 不可靠的
 # file://...?ws= 路径
 CONFIG_HTTPD=y
+# 同源、显式调试开关控制的壳诊断入口；不开放远程执行或 CORS。
+CONFIG_FEATURE_HTTPD_CGI=y
+# BusyBox 1.38 CGI 会截断目录 index 文件名；BASIC_AUTH 分支负责恢复。
+# 不配置认证规则，不引入脚本解释器映射，仍以静态 index.html 为入口。
+CONFIG_FEATURE_HTTPD_BASIC_AUTH=y
+# 诊断 CGI 有界读取请求体。
+CONFIG_TIMEOUT=y
+# Cog 生命周期锁，避免发现循环与手动重启并发创建监督进程。
+CONFIG_FLOCK=y

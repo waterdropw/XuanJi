@@ -25,6 +25,19 @@ from xuanji_shu.model_provider import (
     provider_from_env,
 )
 
+@pytest.fixture(autouse=True)
+def isolated_model_environment(monkeypatch):
+    # Only synthetic credentials/Genesis files set by individual tests are used.
+    for name in (
+        *_ALL_CREDENTIAL_VARS, "XUANJI_MODEL_TIMEOUT_S",
+        "XUANJI_MODEL_MAX_TOKENS", "XUANJI_MODEL_MAX_CONCURRENCY",
+        "XUANJI_ANTHROPIC_DISABLE_THINKING", "XUANJI_ANTHROPIC_MODEL",
+        "XUANJI_ANTHROPIC_BASE_URL", "XUANJI_OPENAI_MODEL",
+        "XUANJI_OPENAI_BASE_URL", "XUANJI_GENESIS_PROFILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 DECISION_INPUT = {
     "session_id": "s1",
     "run_id": "r1",
@@ -231,6 +244,48 @@ async def test_anthropic_thinking_disabled_adds_flag():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["constructor", "environment", "genesis"])
+async def test_glm_default_thinking_is_never_overridden(monkeypatch, tmp_path, source):
+    captured = []
+    for name in _ALL_CREDENTIAL_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("XUANJI_ANTHROPIC_DISABLE_THINKING", raising=False)
+    monkeypatch.setenv("XUANJI_ANTHROPIC_MODEL", "glm-5.3")
+    if source == "constructor":
+        provider = AnthropicProvider(api_key="test", model="glm-5.3", transport=anthropic_mock(captured))
+    else:
+        if source == "genesis":
+            config, _ = genesis_config(tmp_path)
+            monkeypatch.setenv("XUANJI_GENESIS_CONFIG", str(config))
+        else:
+            monkeypatch.setenv("XUANJI_ANTHROPIC_AUTH_TOKEN", "test")
+        provider = provider_from_env(transport=anthropic_mock(captured))
+    await provider.decide(make_request("test"))
+    assert provider.thinking_disabled is False
+    assert "thinking" not in json.loads(captured[0].content)
+    await provider.aclose()
+
+
+@pytest.mark.parametrize("source", ["constructor", "environment", "genesis"])
+def test_glm_rejects_disabled_thinking_before_network(monkeypatch, tmp_path, source):
+    if source == "constructor":
+        with pytest.raises(ValueError, match="glm-5.3 always thinks"):
+            AnthropicProvider(api_key="test", model="glm-5.3", thinking_disabled=True)
+        return
+    for name in _ALL_CREDENTIAL_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XUANJI_ANTHROPIC_MODEL", "glm-5.3")
+    monkeypatch.setenv("XUANJI_ANTHROPIC_DISABLE_THINKING", "1")
+    if source == "genesis":
+        config, _ = genesis_config(tmp_path)
+        monkeypatch.setenv("XUANJI_GENESIS_CONFIG", str(config))
+    else:
+        monkeypatch.setenv("XUANJI_ANTHROPIC_AUTH_TOKEN", "test")
+    with pytest.raises(ValueError, match="glm-5.3 always thinks"):
+        provider_from_env()
+
+
+@pytest.mark.asyncio
 async def test_anthropic_default_omits_thinking():
     captured: list[httpx.Request] = []
     provider = AnthropicProvider(api_key="test", model="m", transport=anthropic_mock(captured))
@@ -342,6 +397,28 @@ async def test_requests_omit_empty_optionals(provider_factory):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [AnthropicProvider, OpenAICompatibleProvider])
+@pytest.mark.parametrize("text", ["", " \t\n"])
+async def test_empty_intent_guidance_keeps_original_input_and_forbids_invented_actions(kind, text):
+    captured = []
+    provider = kind(api_key="test", transport=(
+        anthropic_mock(captured) if kind is AnthropicProvider else openai_mock(captured)
+    ))
+    try:
+        await provider.decide(make_request(text))
+        payload = json.loads(captured[0].content)
+        system = (payload["system"] if kind is AnthropicProvider else
+                  next(message["content"] for message in payload["messages"] if message["role"] == "system"))
+        assert "An absent or empty allowed_tools list grants no actions" in system
+        assert "If text is empty or whitespace-only" in system
+        assert "do not invent a task, Button, props.action" in system
+        envelope = json.loads(payload["messages"][-1]["content"])
+        assert envelope["text"] == text
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
 async def test_anthropic_ui_intent_schema_pins_structure():
     captured: list[httpx.Request] = []
     provider = AnthropicProvider(
@@ -355,8 +432,9 @@ async def test_anthropic_ui_intent_schema_pins_structure():
     for word in ("component", "props", "children"):
         assert word in system
     schema = payload["tools"][0]["input_schema"]
-    assert schema["properties"]["ui_intent"] == {"$ref": "#/$defs/ui_node"}
     node = schema["$defs"]["ui_node"]
+    assert schema["properties"]["ui_intent"] == node
+    assert schema["properties"]["ui_intent"]["type"] == "object"
     assert node["required"] == ["component", "props", "children"]
     assert node["properties"]["component"]["enum"] == ["TextPanel", "Button"]
     assert node["properties"]["children"]["items"] == {"$ref": "#/$defs/ui_node"}
@@ -686,6 +764,7 @@ _ALL_CREDENTIAL_VARS = (
     "ANTHROPIC_AUTH_TOKEN",
     "XUANJI_OPENAI_API_KEY",
     "OPENAI_API_KEY",
+    "XUANJI_GENESIS_CONFIG",
 )
 
 
@@ -778,6 +857,123 @@ async def test_provider_from_env_auth_token_takes_precedence(monkeypatch):
     await provider.aclose()
 
 
+def genesis_config(tmp_path):
+    oauth = tmp_path / "oauth.json"
+    oauth.write_text(json.dumps({"anthropic": {"type": "oauth", "access": "marker-token"}}))
+    config = tmp_path / "config.toml"
+    config.write_text('''[llm]
+default_provider_profile = "gateway"
+[[llm.providers]]
+id = "gateway"
+provider = "anthropic"
+auth_mode = "oauth"
+oauth_file = "oauth.json"
+base_url = "https://gateway.test/v1/anthropic/"
+default_model = "deepseek-v4.1-flash"
+''')
+    return config, oauth
+
+
+@pytest.mark.asyncio
+async def test_genesis_explicit_profile_overrides_inherited_openai(monkeypatch, tmp_path):
+    config, _ = genesis_config(tmp_path)
+    monkeypatch.setenv("XUANJI_GENESIS_CONFIG", str(config))
+    monkeypatch.setenv("OPENAI_API_KEY", "irrelevant-inherited-key")
+    monkeypatch.delenv("XUANJI_ANTHROPIC_MODEL", raising=False)
+    captured = []
+    provider = provider_from_env(transport=anthropic_mock(captured))
+    assert isinstance(provider, AnthropicProvider)
+    assert provider.model == "deepseek-v4.1-flash"
+    await provider.decide(make_request("hello"))
+    request, = captured
+    assert str(request.url) == "https://gateway.test/v1/anthropic/v1/messages"
+    assert request.headers["authorization"] == "Bearer marker-token"
+    assert "x-api-key" not in request.headers
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_genesis_explicit_model_and_thinking_override(monkeypatch, tmp_path):
+    config, _ = genesis_config(tmp_path)
+    monkeypatch.setenv("XUANJI_GENESIS_CONFIG", str(config))
+    monkeypatch.setenv("XUANJI_GENESIS_PROFILE", "gateway")
+    monkeypatch.setenv("XUANJI_ANTHROPIC_MODEL", "glm-5.3")
+    monkeypatch.setenv("XUANJI_ANTHROPIC_DISABLE_THINKING", "0")
+    provider = provider_from_env(transport=anthropic_mock())
+    assert provider.model == "glm-5.3"
+    assert provider.thinking_disabled is False
+    await provider.aclose()
+
+
+@pytest.mark.parametrize("fault", ["config", "credential", "empty", "profile", "protocol"])
+def test_genesis_misconfiguration_fails_closed_without_credential_leak(monkeypatch, tmp_path, fault):
+    config, oauth = genesis_config(tmp_path)
+    monkeypatch.setenv("XUANJI_GENESIS_CONFIG", str(config))
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-fallback")
+    if fault == "config":
+        config.write_text("marker-secret-invalid-toml")
+    elif fault == "credential":
+        oauth.write_text("marker-secret-invalid-json")
+    elif fault == "empty":
+        oauth.write_text(json.dumps({"anthropic": {"type": "oauth", "access": ""}}))
+    elif fault == "profile":
+        monkeypatch.setenv("XUANJI_GENESIS_PROFILE", "nonexistent")
+    elif fault == "protocol":
+        config.write_text(config.read_text().replace('provider = "anthropic"', 'provider = "openai"'))
+    with pytest.raises(ValueError, match="XUANJI_GENESIS_CONFIG") as exc:
+        provider_from_env()
+    assert "marker-secret" not in str(exc.value)
+    assert "must-not-fallback" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_verified_model_evidence_correlates_built_ui_without_content_leak(caplog):
+    import hashlib
+    from xuanji_shu.ui import build_snapshot
+
+    provider = AnthropicProvider(api_key="marker-secret", transport=anthropic_mock())
+    with caplog.at_level(logging.INFO):
+        decision = await provider.decide(make_request("private-user-text"))
+    evidence, = [json.loads(record.getMessage().split("model decision verified ", 1)[1])
+                 for record in caplog.records if record.getMessage().startswith("model decision verified ")]
+    expected = hashlib.sha256(json.dumps(
+        build_snapshot(decision.ui_intent, decision.message),
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    assert evidence["ui_sha256"] == expected
+    assert evidence["session_id"] == decision.session_id
+    assert evidence["run_id"] == decision.run_id
+    assert evidence["http_status"] == 200
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "marker-secret" not in logs
+    assert "private-user-text" not in logs
+    assert "ui_intent" not in logs
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ui", [
+    {"component": "Column", "props": {"gap": 12}},
+    {"component": "TextPanel", "props": {"title": "bad", "text": "ok"}},
+    {"component": "Button", "props": {"label": "bad"}},
+    {"component": "Button", "props": {"action": "touch_on"}},
+    {"component": "Text", "props": {"action": "counter.increment"}},
+    {"component": "Text", "props": {"text": 42}},
+    {"component": "Text", "props": {"text": "x" * 8193}},
+])
+async def test_provider_rejects_ui_the_actual_device_cannot_render(ui):
+    payload = {**DECISION_INPUT, "ui_intent": ui}
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "content": [{"type": "tool_use", "name": "emit_decision", "input": payload}],
+    }))
+    provider = AnthropicProvider(api_key="test", transport=transport)
+    try:
+        with pytest.raises(AgentUnavailable, match="not whitelisted"):
+            await provider.decide(make_request("test"))
+    finally:
+        await provider.aclose()
+
+
 # --- Log hygiene: no keys, no request text -----------------------------------
 
 
@@ -796,6 +992,303 @@ async def test_provider_failure_logs_no_secrets(caplog):
     joined = "\n".join(record.getMessage() for record in caplog.records)
     assert secret_key not in joined
     assert secret_text not in joined
+
+
+# --- Total deadlines, admission and output budgets ---------------------------
+
+
+def _model_response(kind, request):
+    decision = _decision_for(request)
+    if kind is AnthropicProvider:
+        return {"content": [{"type": "tool_use", "name": "emit_decision", "input": decision}]}
+    return {"choices": [{"message": {"content": json.dumps(decision)}}]}
+
+
+_PROVIDER_KINDS = [AnthropicProvider, OpenAICompatibleProvider]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", _PROVIDER_KINDS)
+async def test_total_deadline_covers_response_body_and_closes_stream(kind):
+    entered, cancelled, closed, release = (asyncio.Event() for _ in range(4))
+
+    class BlockedBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            yield b"{}"
+
+        async def aclose(self):
+            closed.set()
+
+    provider = kind(api_key="test", timeout=0.05, transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=BlockedBody())))
+    task = asyncio.create_task(provider.decide(make_request("test")))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            with pytest.raises(AgentUnavailable):
+                await task
+        assert cancelled.is_set()
+        assert closed.is_set()
+        assert provider._in_flight == 0
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", _PROVIDER_KINDS)
+@pytest.mark.parametrize("external_cancel", [False, True])
+async def test_total_deadline_and_cancel_reach_transport_and_release_slot(kind, external_cancel, caplog):
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        return httpx.Response(200, json=_model_response(kind, request))
+
+    provider = kind(
+        api_key="marker-secret", transport=httpx.MockTransport(handler),
+        timeout=10 if external_cancel else 0.05, max_concurrency=1,
+    )
+    task = asyncio.create_task(provider.decide(make_request("private-user-text")))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            if external_cancel:
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError if external_cancel else AgentUnavailable):
+                await task
+            assert cancelled.is_set()
+            assert provider._in_flight == 0
+            assert (await provider.decide(make_request("recovered"))).message == "ok"
+        assert calls == 2
+        assert provider._in_flight == 0
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        assert "marker-secret" not in logs and "private-user-text" not in logs
+        if not external_cancel:
+            assert f"model provider {kind.__name__} request failed with TimeoutError" in logs
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", _PROVIDER_KINDS)
+async def test_concurrency_is_fail_fast_instance_local_and_recovers(kind):
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            entered.set()
+        await release.wait()
+        return httpx.Response(200, json=_model_response(kind, request))
+
+    provider = kind(api_key="test", transport=httpx.MockTransport(handler), max_concurrency=2)
+    other = kind(api_key="test", transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=_model_response(kind, request))), max_concurrency=2)
+    tasks = [asyncio.create_task(provider.decide(make_request("test"))) for _ in range(2)]
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            for _ in range(3):
+                with pytest.raises(AgentUnavailable, match="concurrency limit"):
+                    await provider.decide(make_request("rejected"))
+            assert calls == 2
+            assert (await other.decide(make_request("independent"))).message == "ok"
+            release.set()
+            await asyncio.gather(*tasks)
+            assert provider._in_flight == 0
+            await provider.decide(make_request("recovered"))
+            assert calls == 3
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await provider.aclose()
+        await other.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", _PROVIDER_KINDS)
+@pytest.mark.parametrize("failure", ["429", "transport", "json", "dto", "truncated"])
+async def test_failed_request_releases_admission_without_retry(kind, failure):
+    calls = 0
+
+    def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return httpx.Response(200, json=_model_response(kind, request))
+        if failure == "429":
+            return httpx.Response(429, headers={"retry-after": "999"}, json={"error": "secret"})
+        if failure == "transport":
+            raise httpx.ReadTimeout("marker-secret", request=request)
+        if failure == "json":
+            return httpx.Response(200, text="not-json")
+        body = _model_response(kind, request)
+        if failure == "dto":
+            if kind is AnthropicProvider:
+                body["content"][0]["input"] = {"message": "incomplete"}
+            else:
+                body["choices"][0]["message"]["content"] = "{}"
+        elif kind is AnthropicProvider:
+            body["stop_reason"] = "max_tokens"
+        else:
+            body["choices"][0]["finish_reason"] = "length"
+        return httpx.Response(200, json=body)
+
+    provider = kind(api_key="test", transport=httpx.MockTransport(handler), max_concurrency=1)
+    try:
+        with pytest.raises(AgentUnavailable):
+            await provider.decide(make_request("test"))
+        assert calls == 1
+        assert provider._in_flight == 0
+        assert (await provider.decide(make_request("recovered"))).message == "ok"
+        assert calls == 2
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["duplicate", "missing_input", "bad_block"])
+async def test_anthropic_rejects_ambiguous_or_malformed_tool_response(fault):
+    def handler(request):
+        body = _model_response(AnthropicProvider, request)
+        if fault == "duplicate":
+            body["content"].append(dict(body["content"][0]))
+        elif fault == "missing_input":
+            del body["content"][0]["input"]
+        else:
+            body["content"].append(None)
+        return httpx.Response(200, json=body)
+
+    provider = AnthropicProvider(api_key="test", transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(AgentUnavailable):
+            await provider.decide(make_request("test"))
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["anthropic_key", "anthropic_token", "openai", "genesis"])
+@pytest.mark.parametrize("configured", [False, True])
+async def test_provider_env_budget_reaches_payload_including_genesis(monkeypatch, tmp_path, source, configured):
+    if source == "genesis":
+        config, _ = genesis_config(tmp_path)
+        monkeypatch.setenv("XUANJI_GENESIS_CONFIG", str(config))
+    else:
+        name = {"anthropic_key": "XUANJI_ANTHROPIC_API_KEY",
+                "anthropic_token": "XUANJI_ANTHROPIC_AUTH_TOKEN",
+                "openai": "XUANJI_OPENAI_API_KEY"}[source]
+        monkeypatch.setenv(name, "marker-test")
+    if configured:
+        monkeypatch.setenv("XUANJI_MODEL_TIMEOUT_S", "3.5")
+        monkeypatch.setenv("XUANJI_MODEL_MAX_TOKENS", "2048")
+        monkeypatch.setenv("XUANJI_MODEL_MAX_CONCURRENCY", "2")
+    captured = []
+    provider = provider_from_env(transport=(openai_mock if source == "openai" else anthropic_mock)(captured))
+    try:
+        assert provider.timeout == (3.5 if configured else 20)
+        assert provider.max_concurrency == (2 if configured else 4)
+        await provider.decide(make_request("test"))
+        payload = json.loads(captured[0].content)
+        key = "max_completion_tokens" if source == "openai" else "max_tokens"
+        assert payload[key] == (2048 if configured else 131072)
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.parametrize("source", ["offline", "anthropic", "openai", "genesis"])
+@pytest.mark.parametrize("name, value", [
+    ("XUANJI_MODEL_TIMEOUT_S", value) for value in ["", "0", "-1", "nan", "inf", "-inf", "marker-secret"]
+] + [
+    ("XUANJI_MODEL_MAX_TOKENS", value) for value in ["", "0", "-1", "131073", "1.5", "nan", "marker-secret"]
+] + [
+    ("XUANJI_MODEL_MAX_CONCURRENCY", value) for value in ["", "0", "-1", "33", "1.5", "inf", "marker-secret"]
+])
+def test_invalid_limits_fail_closed_before_any_genesis_read(monkeypatch, tmp_path, source, name, value):
+    if source == "genesis":
+        # This nonexistent file must not be accessed before limit validation.
+        monkeypatch.setenv("XUANJI_GENESIS_CONFIG", str(tmp_path / "never-read.toml"))
+    elif source != "offline":
+        monkeypatch.setenv(f"XUANJI_{source.upper()}_API_KEY", "marker-test")
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name) as exc:
+        provider_from_env()
+    assert "marker-secret" not in str(exc.value)
+
+
+@pytest.mark.parametrize("kind", _PROVIDER_KINDS)
+@pytest.mark.parametrize("kwargs", [
+    {"timeout": 0}, {"timeout": float("nan")}, {"timeout": float("inf")}, {"timeout": True},
+    {"max_tokens": 0}, {"max_tokens": 131073}, {"max_tokens": 1.5}, {"max_tokens": True},
+    {"max_concurrency": 0}, {"max_concurrency": 33}, {"max_concurrency": True},
+])
+def test_constructor_limits_are_validated_before_client_creation(kind, kwargs):
+    with pytest.raises(ValueError):
+        kind(api_key="test", **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", _PROVIDER_KINDS)
+@pytest.mark.parametrize("max_tokens", [1, 8192, 8193, 131071, 131072])
+async def test_output_budget_accepts_full_128k_without_changing_ui_limits(kind, max_tokens):
+    captured = []
+    provider = kind(api_key="test", max_tokens=max_tokens, transport=(
+        anthropic_mock(captured) if kind is AnthropicProvider else openai_mock(captured)
+    ))
+    try:
+        await provider.decide(make_request("test"))
+        payload = json.loads(captured[0].content)
+        key = "max_tokens" if kind is AnthropicProvider else "max_completion_tokens"
+        assert payload[key] == max_tokens
+        assert provider.max_tokens == max_tokens
+        if kind is AnthropicProvider:
+            node = payload["tools"][0]["input_schema"]["$defs"]["ui_node"]
+            assert node["properties"]["props"]["properties"]["text"]["maxLength"] == 8192
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["anthropic", "openai", "genesis"])
+async def test_explicit_128k_env_budget_is_not_clamped(monkeypatch, tmp_path, source):
+    if source == "genesis":
+        config, _ = genesis_config(tmp_path)
+        monkeypatch.setenv("XUANJI_GENESIS_CONFIG", str(config))
+    else:
+        monkeypatch.setenv(f"XUANJI_{source.upper()}_API_KEY", "marker-test")
+    monkeypatch.setenv("XUANJI_MODEL_MAX_TOKENS", "131072")
+    captured = []
+    provider = provider_from_env(transport=(
+        openai_mock(captured) if source == "openai" else anthropic_mock(captured)
+    ))
+    try:
+        await provider.decide(make_request("test"))
+        key = "max_completion_tokens" if source == "openai" else "max_tokens"
+        assert json.loads(captured[0].content)[key] == 131072
+    finally:
+        await provider.aclose()
 
 
 # --- Integration with the Task 4 runtime -------------------------------------

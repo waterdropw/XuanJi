@@ -188,7 +188,7 @@ def test_agent_failure_shows_error_ui_over_the_wire():
         ws.receive_json()
         # even an error notice must wake a blanked screen: the notice path
         # switches with display="on", never inheriting the blank's "off"
-        response = client.post("/v1/surfaces/main/blank", json={"reason": "idle"})
+        response = client.post("/v1/devices/panel-1/surfaces/main/blank", json={"reason": "idle"})
         assert response.status_code == 200
         assert ws.receive_json()["type"] == "surface.blank"
         ws.send_json(panel_input())
@@ -299,6 +299,7 @@ def test_shu_settings_default_to_loopback_and_honour_env(monkeypatch):
         {
             "SHU_DB_PATH": "/var/lib/xuanji/shu.db",
             "SHU_AGENT_URL": "http://10.0.0.2:9001",
+            "XUANJI_MODEL_TIMEOUT_S": "3.5",
             "SHU_AGENT_TIMEOUT_S": "8.5",
             "SHU_HOST": "0.0.0.0",
             "SHU_PORT": "9101",
@@ -324,6 +325,8 @@ def test_run_shu_serves_the_app_on_configured_host_and_port(monkeypatch):
 
     monkeypatch.setattr(cli, "uvicorn", FakeUvicorn())
     monkeypatch.setattr(cli, "AgentClient", FakeAgentClient)
+    monkeypatch.delenv("XUANJI_MODEL_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("SHU_AGENT_TIMEOUT_S", raising=False)
     monkeypatch.setenv("SHU_DB_PATH", ":memory:")
     monkeypatch.setenv("SHU_PORT", "9101")
     cli.run_shu()
@@ -362,10 +365,75 @@ def test_create_app_builds_agent_client_from_env_timeout(monkeypatch, tmp_path):
 
     monkeypatch.setattr(app_module, "AgentClient", RecordingClient)
     monkeypatch.setenv("SHU_AGENT_URL", "http://10.1.2.3:7002")
+    monkeypatch.setenv("XUANJI_MODEL_TIMEOUT_S", "7.5")
     monkeypatch.setenv("SHU_AGENT_TIMEOUT_S", "12.5")
     application = app_module.create_app(database_path=str(tmp_path / "shu.db"))
     assert captured == {"base_url": "http://10.1.2.3:7002", "timeout": 12.5}
     application.state.store.close()
+
+
+@pytest.mark.parametrize("model_timeout, explicit, expected", [
+    (None, None, 25.0), ("60", None, 65.0), ("60", "70", 70.0),
+])
+def test_default_app_client_uses_shared_deadline(monkeypatch, model_timeout, explicit, expected):
+    from xuanji_shu import app as app_module
+    from xuanji_shu.cli import shu_settings
+
+    for name, value in (("XUANJI_MODEL_TIMEOUT_S", model_timeout), ("SHU_AGENT_TIMEOUT_S", explicit)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(app_module, "AgentClient", FakeAgentClient)
+    application = app_module.create_app()
+    try:
+        assert application.state.agent_client.timeout == expected
+        assert shu_settings()["agent_timeout"] == expected
+    finally:
+        application.state.store.close()
+
+
+@pytest.mark.parametrize("env, error_name", [
+    ({"XUANJI_MODEL_TIMEOUT_S": "60", "SHU_AGENT_TIMEOUT_S": "60"}, "SHU_AGENT_TIMEOUT_S"),
+    ({"XUANJI_MODEL_TIMEOUT_S": "60", "SHU_AGENT_TIMEOUT_S": "25"}, "SHU_AGENT_TIMEOUT_S"),
+    ({"XUANJI_MODEL_TIMEOUT_S": "nan"}, "XUANJI_MODEL_TIMEOUT_S"),
+    ({"XUANJI_MODEL_TIMEOUT_S": "inf"}, "XUANJI_MODEL_TIMEOUT_S"),
+    ({"SHU_AGENT_TIMEOUT_S": "nan"}, "SHU_AGENT_TIMEOUT_S"),
+    ({"SHU_AGENT_TIMEOUT_S": "inf"}, "SHU_AGENT_TIMEOUT_S"),
+])
+def test_default_app_client_budget_fails_before_resource_creation(monkeypatch, env, error_name):
+    from xuanji_shu import app as app_module
+
+    for name in ("XUANJI_MODEL_TIMEOUT_S", "SHU_AGENT_TIMEOUT_S"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid deadline must fail before constructing resources")
+
+    monkeypatch.setattr(app_module, "AgentClient", forbidden)
+    monkeypatch.setattr(app_module, "Store", forbidden)
+    with pytest.raises(ValueError, match=error_name):
+        app_module.create_app()
+
+
+@pytest.mark.asyncio
+async def test_injected_custom_client_does_not_validate_environment_budget(monkeypatch):
+    import httpx
+    from xuanji_shu.agent_client import AgentClient
+
+    monkeypatch.setenv("XUANJI_MODEL_TIMEOUT_S", "60")
+    monkeypatch.setenv("SHU_AGENT_TIMEOUT_S", "nan")
+    client = AgentClient("http://agent", timeout=0.1, transport=httpx.MockTransport(
+        lambda request: httpx.Response(503)))
+    application = create_app(agent_client=client)
+    try:
+        assert application.state.agent_client is client
+        assert client._timeout == 0.1
+    finally:
+        await client.aclose()
+        application.state.store.close()
 
 
 def test_run_agent_defaults_and_closes_provider(monkeypatch):
@@ -378,6 +446,12 @@ def test_run_agent_defaults_and_closes_provider(monkeypatch):
             captured["app"], captured["host"], captured["port"] = app, host, port
 
     class FakeProvider:
+        base_url = "https://example.invalid/v1"
+        model = "fake-model"
+        max_tokens = 131072
+        timeout = 20.0
+        max_concurrency = 4
+
         def __init__(self):
             self.closed = False
             # guards that aclose ran on the same loop that served requests,
@@ -414,10 +488,10 @@ def test_run_agent_defaults_and_closes_provider(monkeypatch):
 
 def test_blank_then_server_present_wakes_surface(panel):
     client, ws = panel
-    blank = client.post("/v1/surfaces/main/blank", json={"wake_mask": ["network"]}).json()
+    blank = client.post("/v1/devices/panel-1/surfaces/main/blank", json={"wake_mask": ["network"]}).json()
     assert blank["type"] == "surface.blank"
     assert ws.receive_json()["view_rev"] == blank["view_rev"]
-    response = client.post("/v1/surfaces/main/present", json={
+    response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-2", "session_id": "s2",
         "ui": {"component": "TextPanel", "props": {"text": "告警"}}, "display": "on"
     })
@@ -429,23 +503,23 @@ def test_blank_then_server_present_wakes_surface(panel):
 
 def test_expired_present_is_rejected(panel):
     client, _ = panel
-    response = client.post("/v1/surfaces/main/present", json={
+    response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "old", "session_id": "s2", "expires_at": "2000-01-01T00:00:00Z",
         "ui": {"component": "TextPanel"}, "display": "on"
     })
     assert response.status_code == 410
     # zero delivery: an expired present writes no view and pushes nothing
-    assert client.app.state.store.get_surface_view("main") is None
+    assert client.app.state.store.get_surface_view("panel-1", "main") is None
 
 
 def test_idle_policy_blanks_only_after_timeout(tmp_path):
     from xuanji_shu.power import IdlePowerPolicy
 
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("main", "s1", ui={"component": "TextPanel"}, display="on")
+    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"}, display="on")
     policy = IdlePowerPolicy(manager, idle_seconds=30)
     t0 = datetime.now(timezone.utc)
-    policy.mark_activity("main", t0)
+    policy.mark_activity("panel-1", "main", t0)
     assert policy.expire_idle(t0 + timedelta(seconds=29)) == []
     blanks = policy.expire_idle(t0 + timedelta(seconds=31))
     assert [m["type"] for m in blanks] == ["surface.blank"]
@@ -456,29 +530,29 @@ def test_idle_policy_blanks_only_after_timeout(tmp_path):
 
 def test_blank_without_prior_view_creates_first_blank_version(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    blank = manager.blank("main", wake_mask=["network"], reason="idle")
+    blank = manager.blank("panel-1", "main", wake_mask=["network"], reason="idle")
     assert blank["type"] == "surface.blank"
     assert blank["view_rev"] == 1
     assert blank["wake_mask"] == ["network"]
-    assert manager.resync("main")["view_rev"] == 1
+    assert manager.resync("panel-1", "main")["view_rev"] == 1
     # a registered surface can be blanked before any UI existed, and the
     # repeat is idempotent: no new revision, no screen transition
-    again = manager.blank("main", wake_mask=["network"])
+    again = manager.blank("panel-1", "main", wake_mask=["network"])
     assert again["view_rev"] == 1
     # the next real change still advances past the blank revision
-    wake = manager.switch("main", "s1", ui={"component": "TextPanel"}, display="on")
+    wake = manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"}, display="on")
     assert wake["view_rev"] == 2
 
 
 def test_repeated_blank_is_idempotent_on_the_wire(panel):
     client, ws = panel
-    first = client.post("/v1/surfaces/main/blank", json={"wake_mask": ["network"]}).json()
+    first = client.post("/v1/devices/panel-1/surfaces/main/blank", json={"wake_mask": ["network"]}).json()
     assert first["type"] == "surface.blank"
     assert ws.receive_json()["view_rev"] == first["view_rev"]
-    second = client.post("/v1/surfaces/main/blank", json={"wake_mask": ["network"]}).json()
+    second = client.post("/v1/devices/panel-1/surfaces/main/blank", json={"wake_mask": ["network"]}).json()
     assert second["view_rev"] == first["view_rev"]
     # no duplicate blank was interleaved on the wire: the next message is the wake
-    response = client.post("/v1/surfaces/main/present", json={
+    response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-3", "session_id": "s3",
         "ui": {"component": "TextPanel", "props": {"text": "唤醒"}}, "display": "on",
     })
@@ -492,18 +566,18 @@ def test_idle_policy_does_not_reblank_and_respects_new_activity(tmp_path):
     from xuanji_shu.power import IdlePowerPolicy
 
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("main", "s1", ui={"component": "TextPanel"}, display="on")
+    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"}, display="on")
     policy = IdlePowerPolicy(manager, idle_seconds=30)
     t0 = datetime.now(timezone.utc)
-    policy.mark_activity("main", t0)
+    policy.mark_activity("panel-1", "main", t0)
     assert [m["type"] for m in policy.expire_idle(t0 + timedelta(seconds=31))] == [
         "surface.blank"
     ]
     # already blank: staying idle far past the timeout blanks nothing again
     assert policy.expire_idle(t0 + timedelta(seconds=1000)) == []
     # a wake plus fresh activity postpones the next blank by the full timeout
-    manager.switch("main", "s2", ui={"component": "TextPanel"}, display="on")
-    policy.mark_activity("main", t0 + timedelta(seconds=1000))
+    manager.switch("panel-1", "main", "s2", ui={"component": "TextPanel"}, display="on")
+    policy.mark_activity("panel-1", "main", t0 + timedelta(seconds=1000))
     assert policy.expire_idle(t0 + timedelta(seconds=1029)) == []
     assert [m["type"] for m in policy.expire_idle(t0 + timedelta(seconds=1031))] == [
         "surface.blank"
@@ -524,7 +598,7 @@ def test_input_after_blank_wakes_the_surface(panel):
     ws.send_json(panel_input(seq=1, event_id="e1"))
     assert ws.receive_json()["type"] == "surface.switch"
 
-    response = client.post("/v1/surfaces/main/blank", json={"reason": "test"})
+    response = client.post("/v1/devices/panel-1/surfaces/main/blank", json={"reason": "test"})
     assert response.status_code == 200
     assert ws.receive_json()["type"] == "surface.blank"
 
@@ -532,7 +606,7 @@ def test_input_after_blank_wakes_the_surface(panel):
     switch = ws.receive_json()
     assert switch["type"] == "surface.switch"
     assert switch["display"] == "on"
-    view = client.app.state.store.get_surface_view("main")
+    view = client.app.state.store.get_surface_view("panel-1", "main")
     assert view["display"] == "on"
 
 
@@ -546,7 +620,7 @@ def test_reconnect_after_expiry_replays_blank_not_stale_content(panel):
     """
     client, ws = panel
     future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-    response = client.post("/v1/surfaces/main/present", json={
+    response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-exp", "session_id": "s-exp",
         "ui": {"component": "TextPanel", "props": {"text": "限时提醒"}},
         "expires_at": future,
@@ -555,14 +629,14 @@ def test_reconnect_after_expiry_replays_blank_not_stale_content(panel):
     switch = ws.receive_json()  # live push mirrors what the store keeps
     assert switch["type"] == "surface.switch"
     assert switch["expires_at"] == future
-    assert client.app.state.store.get_surface_view("main")["expires_at"] == future
+    assert client.app.state.store.get_surface_view("panel-1", "main")["expires_at"] == future
 
     # time moves past the deadline: rewrite the stored view as one whose
     # expires_at already passed (the only clock the replay path reads)
     past = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
-    view = client.app.state.store.get_surface_view("main")
+    view = client.app.state.store.get_surface_view("panel-1", "main")
     client.app.state.store.save_surface_view(
-        surface_id="main", session_id="s-exp", display="on",
+        device_id="panel-1", surface_id="main", session_id="s-exp", display="on",
         ui=view["ui"], expires_at=past,
     )
 
@@ -577,17 +651,20 @@ def test_reconnect_after_expiry_replays_blank_not_stale_content(panel):
 
 def test_present_rejects_unknown_component_without_delivery(panel):
     client, ws = panel
-    response = client.post("/v1/surfaces/main/present", json={
+    response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "e", "session_id": "s",
         "ui": {"component": "WebView"}, "display": "on",
     })
     assert response.status_code == 422
-    assert client.app.state.store.get_surface_view("main") is None
+    assert client.app.state.store.get_surface_view("panel-1", "main") is None
 
 
 def test_present_without_a_connected_device_still_switches():
     client = TestClient(create_app(database_path=":memory:", agent_client=FakeAgentClient()))
-    response = client.post("/v1/surfaces/main/present", json={
+    with client.websocket_connect("/ws/v1") as ws:
+        ws.send_json(PANEL_HELLO)
+        ws.receive_json()
+    response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-off", "session_id": "s-off",
         "ui": {"component": "TextPanel", "props": {"text": "离线投递"}}, "display": "on",
     })
@@ -596,7 +673,7 @@ def test_present_without_a_connected_device_still_switches():
     assert message["type"] == "surface.switch"
     assert message["view_rev"] == 1
     # the snapshot waits in the store; a reconnecting device replays it
-    snapshot = client.app.state.orchestrator.snapshot("main")
+    snapshot = client.app.state.orchestrator.snapshot("panel-1", "main")
     assert snapshot["ui"]["props"]["text"] == "离线投递"
 
 
@@ -606,18 +683,18 @@ def test_present_without_a_connected_device_still_switches():
 def test_input_and_present_refresh_idle_activity(panel):
     client, ws = panel
     policy = client.app.state.idle_policy
-    registered = policy.last_activity("main")
+    registered = policy.last_activity("panel-1", "main")
     assert registered is not None  # registration starts the idle timer
     ws.send_json(panel_input())
     ws.receive_json()
-    after_input = policy.last_activity("main")
+    after_input = policy.last_activity("panel-1", "main")
     assert after_input > registered
-    client.post("/v1/surfaces/main/present", json={
+    client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-4", "session_id": "s4",
         "ui": {"component": "TextPanel", "props": {"text": "主动显示"}}, "display": "on",
     })
     ws.receive_json()  # consume the pushed switch
-    assert policy.last_activity("main") > after_input
+    assert policy.last_activity("panel-1", "main") > after_input
 
 
 def test_lifespan_idle_blank_reaches_the_websocket():
@@ -694,7 +771,7 @@ def test_idle_loop_survives_a_failing_tick(monkeypatch, caplog):
                 deadline = time.monotonic() + 10
                 view = None
                 while time.monotonic() < deadline:
-                    view = client.app.state.store.get_surface_view("main")
+                    view = client.app.state.store.get_surface_view("panel-1", "main")
                     if view is not None and view["ui"] is None:
                         break
                     time.sleep(0.05)

@@ -139,13 +139,13 @@ def test_ready_display_policy_reflects_stored_view(tmp_path):
     store = Store(tmp_path / "shu.db")
     registry = DeviceRegistry(store)
     store.save_surface_view(
-        surface_id="main", session_id="s1", display="off", ui=None
+        device_id="panel-1", surface_id="main", session_id="s1", display="off", ui=None
     )
     ready = registry.register(make_hello(), "c1")
     assert ready["display_policy"] == "off"
 
     store.save_surface_view(
-        surface_id="main", session_id="s1", display="on",
+        device_id="panel-1", surface_id="main", session_id="s1", display="on",
         ui={"component": "TextPanel", "props": {"text": "x"}, "children": []},
     )
     ready = registry.register(make_hello(boot_id="b2"), "c2")

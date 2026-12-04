@@ -1,333 +1,389 @@
 <!DOCTYPE html>
-<!-- 璇玑OS 壳页面（常驻 SPA，会话面协议 v1 单协议）。
-     原则（docs/architecture.md）：壳页面是常驻本地兜底，UI 由云端下发数据定义；
-     WebSocket 长连断开时页面照常渲染（本地兜底态），恢复后自动重连同步。
-     协议：docs/session-surface-protocol.md（device.hello/input.event/
-     surface.switch/surface.ack；legacy v0.1 分支与璇玑宸 mock 已退役删除）。
-     M1 静态占位保留：璇玑/众屏之枢，以齐万端 + 冒烟背景色 #0a0e1a 不可改。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>璇玑</title>
 <style>
-  html, body {
-    margin: 0;
-    height: 100%;
-    background: #0a0e1a;
-    color: #e8e4d8;
+  html, body { margin: 0; height: 100%; background: #0a0e1a; color: #e8e4d8;
     font-family: "Songti SC", "Noto Serif CJK SC", "WenQuanYi Zen Hei", "DejaVu Sans", serif;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    user-select: none;
-    -webkit-user-select: none;
-  }
-  .star {
-    font-size: 18vmin;
-    line-height: 1;
-    animation: breathe 4s ease-in-out infinite;
-    transition: text-shadow .6s;
-  }
-  body.theme-dim .star { text-shadow: 0 0 2vmin rgba(232,228,216,.15); }
-  body.theme-bright .star { text-shadow: 0 0 6vmin rgba(232,228,216,.5); }
-  .name {
-    margin-top: 3vmin;
-    font-size: 5vmin;
-    letter-spacing: 1.6vmin;
-    text-indent: 1.6vmin;
-  }
-  .motto {
-    margin-top: 1.6vmin;
-    font-size: 2.2vmin;
-    opacity: 0.55;
-    letter-spacing: 0.4vmin;
-  }
-
-  /* 状态栏（顶）：云端链路状态 */
-  .bar {
-    position: fixed;
-    top: 2vmin; left: 0; right: 0;
-    display: flex;
-    justify-content: center;
-    gap: 2vmin;
-    font-size: 1.8vmin;
-    font-family: monospace;
-    opacity: 0.75;
-  }
-  .bar .dot {
-    display: inline-block;
-    width: 1.4vmin; height: 1.4vmin;
-    border-radius: 50%;
-    margin-right: 0.8vmin;
-    background: #6a5;              /* 离线默认（本地兜底） */
-    vertical-align: middle;
-  }
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    user-select: none; -webkit-user-select: none; }
+  .star { font-size: 18vmin; line-height: 1; animation: breathe 4s ease-in-out infinite; }
+  .name { margin-top: 3vmin; font-size: 5vmin; letter-spacing: 1.6vmin; text-indent: 1.6vmin; }
+  .motto { margin-top: 1.6vmin; font-size: 2.2vmin; opacity: .55; letter-spacing: .4vmin; }
+  .bar { position: fixed; top: 2vmin; left: 0; right: 0; display: flex;
+    justify-content: center; gap: 2vmin; font-size: 1.8vmin; font-family: monospace; opacity: .75; }
+  .dot { display: inline-block; width: 1.4vmin; height: 1.4vmin; border-radius: 50%;
+    margin-right: .8vmin; background: #6a5; vertical-align: middle; }
   .bar.online .dot { background: #7cf; box-shadow: 0 0 1.5vmin #7cf; }
-  .bar.pending .dot { background: #fc6; }
-
-  /* 七政星位：本地兜底画面 + 触控输入目标（静态，无本地状态投影） */
-  .qizheng {
-    margin-top: 4vmin;
-    display: flex;
-    gap: 3vmin;
-  }
+  .qizheng { margin-top: 4vmin; display: flex; gap: 3vmin; }
   .orb { text-align: center; }
-  .orb .disk {
-    width: 7vmin; height: 7vmin;
-    border-radius: 50%;
-    border: 0.3vmin solid rgba(232,228,216,0.25);
-    background: transparent;
-  }
-  .orb .label {
-    margin-top: 1vmin;
-    font-size: 2.4vmin;
-    opacity: 0.7;
-  }
-
-  .meta {
-    position: fixed;
-    bottom: 2vmin;
-    font-size: 1.6vmin;
-    opacity: 0.3;
-    font-family: monospace;
-  }
-
-  /* 会话面板：服务端 surface.switch 全量快照的渲染层（声明式白名单
-     组件，docs/session-surface-protocol.md）。覆盖在基础壳页面之上，
-     surface.blank 后移除、回到本地兜底画面。 */
-  #surface {
-    position: fixed;
-    inset: 0;
-    display: none;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    padding: 6vmin;
-    box-sizing: border-box;
-    background: #0a0e1a;
-    gap: 2vmin;
-  }
-  #surface .ui-text { font-size: 4.5vmin; line-height: 1.5; text-align: center; }
-  #surface .ui-panel { font-size: 4.5vmin; line-height: 1.5; text-align: center; }
-  #surface .ui-col { display: flex; flex-direction: column; gap: 2vmin; align-items: center; }
-  #surface .ui-btn {
-    font-size: 3.6vmin;
-    padding: 1.6vmin 4vmin;
-    border: 0.3vmin solid rgba(232,228,216,0.4);
-    border-radius: 1.5vmin;
-  }
-  @keyframes breathe {
-    0%, 100% { opacity: 0.85; }
-    50% { opacity: 1; }
-  }
+  .disk { width: 7vmin; height: 7vmin; border-radius: 50%; border: .3vmin solid rgba(232,228,216,.25); }
+  .label { margin-top: 1vmin; font-size: 2.4vmin; opacity: .7; }
+  .meta { position: fixed; bottom: 2vmin; font-size: 1.6vmin; opacity: .3; font-family: monospace; }
+  #surface { position: fixed; inset: 0; z-index: 1; display: none; flex-direction: column;
+    align-items: center; justify-content: center; padding: 6vmin; box-sizing: border-box;
+    background: #0a0e1a; gap: 2vmin; }
+  .ui-text, .ui-panel { font-size: 4.5vmin; line-height: 1.5; text-align: center; }
+  .ui-col { display: flex; flex-direction: column; gap: 2vmin; align-items: center; }
+  .ui-btn { color: inherit; background: transparent; font: inherit; font-size: 3.6vmin;
+    padding: 1.6vmin 4vmin; border: .3vmin solid rgba(232,228,216,.4); border-radius: 1.5vmin; }
+  #diagnostic-controls { position: fixed; right: 2vmin; bottom: 2vmin; z-index: 10; }
+  #diagnostic-controls button { font-size: 2.4vmin; padding: 1vmin 2vmin; }
+  #blackout { position: fixed; inset: 0; z-index: 2147483647; background: #000;
+    display: none; touch-action: none; }
+  @keyframes breathe { 0%, 100% { opacity: .85; } 50% { opacity: 1; } }
 </style>
 </head>
 <body>
-  <div class="bar offline" id="bar">
-    <span><span class="dot"></span><span id="link">本地兜底</span></span>
-    <span id="rtt"></span>
-    <span id="lat"></span>
-  </div>
-
-  <div class="star">璇玑</div>
-  <div class="name">XuanJi OS</div>
-  <div class="motto">众屏之枢，以齐万端</div>
-
-  <div class="qizheng" id="qizheng"></div>
-  <div id="surface"></div>
-  <div class="meta" id="meta"></div>
-
+<div class="bar" id="bar"><span><span class="dot"></span><span id="link">系统连接页 · 正在连接</span></span><span id="rtt"></span></div>
+<div class="star">璇玑</div><div class="name">XuanJi OS</div><div class="motto">众屏之枢，以齐万端</div>
+<div class="qizheng" id="qizheng"></div><div id="surface"></div><div class="meta" id="meta"></div>
+<div id="diagnostic-controls"></div><div id="blackout" aria-label="显示关闭"></div>
 <script>
 'use strict';
-// ── 云端地址与设备身份 ──
-// WS 地址：原生 bootstrap 经 ?ws= 下发（发现循环产物）；无参数时落到
-// QEMU slirp 宿主默认值（真机由发现循环下发，兜底页连不上即退避重连）。
-// 设备身份由原生 bootstrap 下发（device_id 持久、boot_id 每次启动变化，
-// session-surface-protocol §12.1）；无 bootstrap 时才落到页面默认值。
-// input_seq 基线持久在 localStorage（设备身份，不属于业务缓存）：
-// 重连时回传 last_input_seq，Shu 据此重置该 boot 的水位。
 var PARAMS = new URLSearchParams(location.search);
 var WS_URL = PARAMS.get('ws') || 'ws://10.0.2.2:8000/ws/v1';
-var PING_INTERVAL_MS = 5000; // 心跳保活周期（灭屏期间照发）
 var DEVICE_ID = PARAMS.get('device') || 'panel-1';
-var BOOT_ID = PARAMS.get('boot') ||
-    'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-var session = { ready: false, inputSeq: 0, rev: 0, hbSeq: 0 };
+var BOOT_ID = PARAMS.get('boot') || 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+var SEQ_KEY = 'xuanji:last_input_seq:' + JSON.stringify([DEVICE_ID, BOOT_ID]);
+var PING_INTERVAL_MS = 5000, PONG_TIMEOUT_MS = 15000, RESYNC_TIMEOUT_MS = 3000;
+var MAX_RESYNC_ATTEMPTS = 3, DIAGNOSTIC_TIMEOUT_MS = 3000;
+var MAX_NODES = 512, MAX_DEPTH = 32, MAX_TREE_BYTES = 65536, MAX_MESSAGE_BYTES = 131072;
+var session = { ready: false, inputSeq: 0, rev: 0, hbSeq: 0, pongSeq: 0,
+  sessionId: null, tree: null, display: 'on', wakeMask: ['network', 'touch'],
+  resyncPending: false, resyncCount: 0, powerMode: 'unsupported', powerAckCount: 0 };
+var ws = null, epoch = 0, retryS = 1, reconnectTimer = null, pingTimer = null;
+var resyncTimer = null, lastPongAt = 0, commit = 0;
+var pendingPings = new Map();
+var diagnosticEnabled = PARAMS.get('diagnostics') === '1';
+var diagnosticBusy = false, diagnosticDirty = false, diagnosticSeq = 0, resyncAttempts = 0;
+var PAGE_ID = window.crypto && typeof window.crypto.randomUUID === 'function' ? window.crypto.randomUUID()
+  : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
+var buttonNodes = Object.create(null);
+var ACTIONS = Object.freeze({ 'counter.increment': 'counter.increment' });
+var COMPONENTS = Object.freeze({ TextPanel: 'ui-panel', Column: 'ui-col', Text: 'ui-text', Button: 'ui-btn' });
+function record(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+function uint(v) { return Number.isSafeInteger(v) && v >= 0; }
+function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+function utf8Size(text) {
+  var bytes = 0;
+  for (var i = 0; i < text.length; i++) {
+    var code = text.charCodeAt(i);
+    if (code < 128) bytes += 1;
+    else if (code < 2048) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length
+        && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) { bytes += 4; i += 1; }
+    else bytes += 3;
+  }
+  return bytes;
+}
 function loadSeqBaseline() {
-  var stored = parseInt(
-    localStorage.getItem('xuanji:last_input_seq:' + DEVICE_ID) || '0', 10);
-  session.inputSeq = isNaN(stored) || stored < 0 ? 0 : stored;
+  try {
+    var value = Number(localStorage.getItem(SEQ_KEY) || '0');
+    if (uint(value)) session.inputSeq = Math.max(session.inputSeq, value);
+  } catch (e) { /* 身份存储不可用时仅保持当前进程单调。 */ }
 }
 function storeSeqBaseline() {
-  try {
-    localStorage.setItem(
-      'xuanji:last_input_seq:' + DEVICE_ID, String(session.inputSeq));
-  } catch (e) { /* 只读存储时降级：仅本次会话内单调 */ }
+  try { localStorage.setItem(SEQ_KEY, String(session.inputSeq)); } catch (e) { /* 无业务缓存。 */ }
 }
-
-// ── 状态 ──
-var ws = null, wsOnline = false, retryS = 1;
-var ORBS = [
-  { key: 'sun',     label: '日' },
-  { key: 'moon',    label: '月' },
-  { key: 'mars',    label: '火' },
-  { key: 'mercury', label: '水' },
-  { key: 'jupiter', label: '木' },
-  { key: 'venus',   label: '金' },
-  { key: 'saturn',  label: '土' },
-];
-
 function renderBar() {
-  var bar = document.getElementById('bar');
-  bar.classList.toggle('online', wsOnline);
-  document.getElementById('link').textContent =
-    wsOnline ? '云端' : '本地兜底';
+  document.getElementById('bar').classList.toggle('online', session.ready);
+  document.getElementById('link').textContent = session.ready ? '云端 · 已就绪' : '系统连接页 · 正在连接';
+  document.getElementById('diagnostic-controls').style.display = session.display === 'on' ? 'block' : 'none';
+  reportDiagnostics();
 }
-
-// ── 声明式 UI 树渲染（只认白名单组件，永不执行服务端标记）──
-function buildNode(n) {
-  var el = document.createElement('div');
-  var cls = { TextPanel: 'ui-panel', Column: 'ui-col',
-              Text: 'ui-text', Button: 'ui-btn' }[n.component] || 'ui-text';
-  el.className = cls;
-  var props = n.props || {};
-  if (props.text) el.textContent = props.text;
-  (n.children || []).forEach(function (ch) { el.appendChild(buildNode(ch)); });
+// 严格规范化成全新的瞬态树；不能注入 HTML、URL、style 或事件属性。
+function validateTree(tree) {
+  if (utf8Size(JSON.stringify(tree)) > MAX_TREE_BYTES) throw new Error('tree size');
+  var count = 0, textBytes = 0;
+  function visit(n, depth) {
+    if (++count > MAX_NODES || depth > MAX_DEPTH || !record(n) || !own(COMPONENTS, n.component)) throw new Error('component/depth');
+    if (Object.keys(n).some(function (k) { return ['component', 'props', 'children'].indexOf(k) < 0; })) throw new Error('node key');
+    var p = n.props === undefined ? {} : n.props;
+    var children = n.children === undefined ? [] : n.children;
+    if (!record(p) || !Array.isArray(children) || children.length > MAX_NODES) throw new Error('shape');
+    var props = {};
+    Object.keys(p).forEach(function (k) {
+      if (k !== 'text' && !(k === 'action' && n.component === 'Button')) throw new Error('prop');
+      if (typeof p[k] !== 'string' || p[k].length > 8192) throw new Error('prop value');
+      textBytes += utf8Size(p[k]);
+      if (textBytes > 32768) throw new Error('text size');
+      if (k === 'action' && !own(ACTIONS, p[k])) throw new Error('unknown action');
+      props[k] = p[k];
+    });
+    return Object.freeze({ component: n.component, props: Object.freeze(props),
+      children: Object.freeze(children.map(function (ch) { return visit(ch, depth + 1); })) });
+  }
+  return visit(tree, 1);
+}
+function buildNode(n, bounds) {
+  var el = document.createElement(n.component === 'Button' ? 'button' : 'div');
+  el.className = COMPONENTS[n.component];
+  el.textContent = n.props.text || '';
+  if (n.component === 'Button') {
+    el.type = 'button';
+    el.addEventListener('pointerdown', function (e) {
+      e.stopPropagation();
+      if (session.display === 'on' && document.getElementById('surface').contains(el)) {
+        sendInput(n.props.action ? ACTIONS[n.props.action] : (n.props.text || '触控'));
+      }
+    });
+    if (n.props.action) bounds[n.props.action] = el;
+  }
+  n.children.forEach(function (ch) { el.appendChild(buildNode(ch, bounds)); });
   return el;
 }
-
-function renderSwitch(m) {
-  var layer = document.getElementById('surface');
-  layer.innerHTML = '';
-  if (m.ui) {
-    layer.appendChild(buildNode(m.ui));
-    layer.style.display = 'flex';
+function clearBusiness() {
+  document.getElementById('surface').replaceChildren();
+  document.getElementById('surface').style.display = 'none';
+  session.tree = null; session.sessionId = null; buttonNodes = Object.create(null);
+}
+function setDisplay(display) {
+  var changed = session.display !== display;
+  session.display = display;
+  document.getElementById('blackout').style.display = display === 'off' ? 'block' : 'none';
+  document.getElementById('diagnostic-controls').style.display = display === 'on' ? 'block' : 'none';
+  if (changed) {
+    session.powerMode = 'unsupported';
+    try {
+      var bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xuanjiPower;
+      if (bridge && typeof bridge.postMessage === 'function') {
+        session.powerMode = 'pending'; bridge.postMessage(display);
+      }
+    } catch (e) { session.powerMode = 'unsupported'; }
   }
-  session.rev = m.view_rev;
 }
-
-function renderBlank() {
-  var layer = document.getElementById('surface');
-  layer.innerHTML = '';
-  layer.style.display = 'none';
-  session.rev = 0;
+addEventListener('xuanji-power', function (ev) {
+  var d = ev.detail;
+  if (!record(d) || d.display !== session.display || typeof d.success !== 'boolean' || typeof d.mode !== 'string') return;
+  session.powerAckCount += 1;
+  session.powerMode = d.success && (d.mode === 'backlight' || d.mode === 'dpms') ? d.mode : 'unsupported';
+  reportDiagnostics();
+});
+function finishResync() {
+  session.resyncPending = false; resyncAttempts = 0;
+  if (resyncTimer !== null) clearTimeout(resyncTimer);
+  resyncTimer = null;
 }
-
+function requestResync() {
+  if (!session.ready || session.resyncPending) return;
+  if (resyncAttempts >= MAX_RESYNC_ATTEMPTS) { loseConnection(ws); return; }
+  resyncAttempts += 1;
+  session.resyncPending = true; session.resyncCount += 1;
+  var thisEpoch = epoch;
+  if (!send({ type: 'surface.resync', surface_id: 'main' })) { finishResync(); return; }
+  resyncTimer = setTimeout(function () {
+    if (thisEpoch !== epoch || !session.resyncPending) return;
+    session.resyncPending = false; resyncTimer = null; requestResync();
+  }, RESYNC_TIMEOUT_MS);
+  reportDiagnostics();
+}
+// 只有当前提交且仍属于该连接的回执可发出，双 rAF 等待布局/绘制边界。
+function afterPaint() {
+  var thisEpoch = epoch, thisCommit = ++commit, rev = session.rev;
+  requestAnimationFrame(function () { requestAnimationFrame(function () {
+    if (epoch !== thisEpoch || commit !== thisCommit || !session.ready) return;
+    var ack = { type: 'surface.ack', surface_id: 'main', view_rev: rev, applied_at: new Date().toISOString() };
+    send(ack); reportDiagnostics();
+  }); });
+}
+function applyTree(tree, m) {
+  var bounds = Object.create(null), node = buildNode(tree, bounds);
+  // 所有验证/构建均已成功；从这里起一次同步提交，不会留下半棵业务树。
+  document.getElementById('surface').replaceChildren(node);
+  document.getElementById('surface').style.display = 'flex';
+  session.tree = tree; session.sessionId = m.session_id; session.rev = m.view_rev;
+  buttonNodes = bounds;
+  if (m.display !== undefined && m.display !== null) setDisplay(m.display);
+  finishResync(); afterPaint(); reportDiagnostics();
+}
+function patchTree(m) {
+  var base = m.base_view_rev === undefined ? m.base_rev : m.base_view_rev;
+  if (!uint(base) || base !== session.rev || !session.tree || m.session_id !== session.sessionId || session.resyncPending) throw new Error('baseline');
+  if (!Array.isArray(m.ops) || m.ops.length === 0 || m.ops.length > 128) throw new Error('ops');
+  var tree = session.tree;
+  function replace(n, path, at, replacement) {
+    if (at === path.length) return replacement;
+    var index = path[at];
+    if (index >= n.children.length) throw new Error('path missing');
+    var children = n.children.slice();
+    children[index] = replace(children[index], path, at + 1, replacement);
+    return { component: n.component, props: n.props, children: children };
+  }
+  m.ops.forEach(function (op) {
+    if (!record(op) || !own(op, 'ui') || Object.keys(op).some(function (k) { return k !== 'path' && k !== 'ui'; })) throw new Error('op');
+    var path = op.path === undefined ? [] : op.path;
+    if (!Array.isArray(path) || path.length > MAX_DEPTH || !path.every(uint)) throw new Error('path');
+    tree = replace(tree, path, 0, validateTree(op.ui));
+  });
+  return validateTree(tree);
+}
 function sendInput(text) {
-  if (!session.ready) return;
-  session.inputSeq += 1;
-  send({ type: 'input.event',
-         event_id: 'e' + session.inputSeq + '-' + Date.now(),
-         input_seq: session.inputSeq,
-         device_id: DEVICE_ID, boot_id: BOOT_ID,
-         surface_id: 'main', text: text });
-  storeSeqBaseline();
+  if (!session.ready || !ws || ws.readyState !== 1 || session.inputSeq >= Number.MAX_SAFE_INTEGER) return;
+  if (session.display === 'off') {
+    if (session.wakeMask.indexOf('touch') < 0) return;
+    text = '唤醒'; // 只上报输入，不移除遮罩，不选择 Session 或路由。
+  }
+  session.inputSeq += 1; storeSeqBaseline();
+  send({ type: 'input.event', event_id: JSON.stringify([BOOT_ID, session.inputSeq]),
+    input_seq: session.inputSeq, device_id: DEVICE_ID, boot_id: BOOT_ID, surface_id: 'main', text: text });
+  reportDiagnostics();
 }
-
-// ── 协议分发（docs/session-surface-protocol.md）──
 function onMsg(ev) {
   var m;
+  if (typeof ev.data !== 'string' || ev.data.length > MAX_MESSAGE_BYTES || utf8Size(ev.data) > MAX_MESSAGE_BYTES) return;
   try { m = JSON.parse(ev.data); } catch (e) { return; }
-  switch (m.type) {
-    case 'device.ready':               // 注册完成：面板可交互，空闲灭屏计时开始
-      session.ready = true;
-      wsOnline = true;
-      renderBar();
-      break;
-    case 'surface.switch':             // 全量快照（含 hello 重连重放）
-      renderSwitch(m);
-      send({ type: 'surface.ack', surface_id: m.surface_id || 'main',
-             view_rev: m.view_rev, applied_at: new Date().toISOString() });
-      break;
-    case 'surface.blank':              // 云端灭屏：移除面板层，回到本地兜底
-      renderBlank();
-      break;
-    case 'surface.ack.ok':
-      document.getElementById('meta').textContent =
-        'rev ' + m.view_rev + ' 已确认';
-      break;
-    case 'surface.ack.rejected':
-      document.getElementById('meta').textContent =
-        'rev 不匹配：本端 ' + session.rev + ' / 服务端 ' + m.expected_rev;
-      break;
-    case 'pong':                       // 心跳回执（seq 回显，无跨钟 RTT）
-      break;
-    case 'error':
-      document.getElementById('meta').textContent = '协议错误：' + m.code;
-      break;
+  if (!record(m) || typeof m.type !== 'string' || (m.device_id !== undefined && m.device_id !== DEVICE_ID)
+      || (m.boot_id !== undefined && m.boot_id !== BOOT_ID)) return;
+  if (m.type === 'device.ready') {
+    if (session.ready) return;
+    session.ready = true; retryS = 1; renderBar(); return;
   }
+  if (m.type === 'pong') {
+    if (uint(m.seq) && m.seq > session.pongSeq && pendingPings.has(m.seq)) {
+      document.getElementById('rtt').textContent = 'RTT ' + Math.round(performance.now() - pendingPings.get(m.seq)) + 'ms';
+      session.pongSeq = m.seq; lastPongAt = performance.now();
+      pendingPings.forEach(function (_, seq) { if (seq <= m.seq) pendingPings.delete(seq); });
+      reportDiagnostics();
+    }
+    return;
+  }
+  if (!session.ready || m.surface_id !== 'main') return;
+  if (['surface.switch', 'surface.patch', 'surface.blank'].indexOf(m.type) < 0) {
+    if (m.type === 'surface.ack.rejected') requestResync();
+    return;
+  }
+  if (!uint(m.view_rev) || m.view_rev < 1) { requestResync(); return; }
+  if (m.view_rev < session.rev) return;
+  if (m.view_rev === session.rev && !(session.resyncPending && (m.type === 'surface.switch' || m.type === 'surface.blank'))) return;
+  try {
+    if (m.display !== undefined && m.display !== null && m.display !== 'on' && m.display !== 'off') throw new Error('display');
+    if (m.type === 'surface.blank') {
+      if (m.display === 'on' || !Array.isArray(m.wake_mask) || m.wake_mask.length > 16
+          || !m.wake_mask.every(function (v) { return typeof v === 'string' && v.length <= 64; })) throw new Error('wake mask');
+      clearBusiness(); session.rev = m.view_rev;
+      session.wakeMask = m.wake_mask.slice(); setDisplay('off'); finishResync();
+      afterPaint(); reportDiagnostics(); return;
+    }
+    if (typeof m.session_id !== 'string' || !m.session_id || m.session_id.length > 256) throw new Error('session');
+    if (m.input_seq !== undefined && m.input_seq !== null) {
+      if (!uint(m.input_seq)) throw new Error('input seq');
+      if (m.input_seq < session.inputSeq) return;
+    }
+    if (m.expires_at !== undefined && m.expires_at !== null) {
+      var deadline = Date.parse(m.expires_at);
+      if (typeof m.expires_at !== 'string' || !Number.isFinite(deadline)) throw new Error('expiry');
+      if (deadline <= Date.now()) { requestResync(); return; }
+    }
+    applyTree(m.type === 'surface.patch' ? patchTree(m) : validateTree(m.ui), m);
+  } catch (e) { requestResync(); }
 }
-
-function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
-
-// ── 长连 + 指数退避重连（页面常驻，断线自动恢复）──
-function connect() {
-  try { ws = new WebSocket(WS_URL); } catch (e) { scheduleReconnect(); return; }
-  ws.onopen = function () {
-    wsOnline = true; retryS = 1; renderBar();
-    // 心跳保活：灭屏期间照发（灭屏不断线，Shu 依赖它区分 display_off 与半开）
-    if (!pingTimer) pingTimer = setInterval(sendPing, PING_INTERVAL_MS);
-    // 注册即取回面板归属与全量快照重放（服务端下发）
-    loadSeqBaseline();
-    send({ type: 'device.hello', device_id: DEVICE_ID, boot_id: BOOT_ID,
-           role: 'kiosk', protocol_ver: 1, surfaces: ['main'],
-           input_sources: ['touch'], capabilities: ['touch'],
-           last_input_seq: session.inputSeq });
-  };
-  ws.onmessage = function (ev) { onMsg(ev); };
-  ws.onclose = function () {
-    wsOnline = false; renderBar();
-    scheduleReconnect();
-  };
-  ws.onerror = function () { /* 重连由 onclose 统一驱动 */ };
+function send(obj) {
+  if (!ws || ws.readyState !== 1) return false;
+  try { ws.send(JSON.stringify(obj)); return true; } catch (e) { loseConnection(ws); return false; }
+}
+function loseConnection(socket) {
+  if (socket !== ws) return;
+  ws = null; epoch += 1; commit += 1;
+  if (pingTimer !== null) clearInterval(pingTimer);
+  pingTimer = null; pendingPings.clear(); finishResync();
+  session.ready = false; session.rev = 0; session.hbSeq = 0; session.pongSeq = 0;
+  clearBusiness(); session.wakeMask = ['network', 'touch']; setDisplay('on'); renderBar();
+  try { socket.close(); } catch (e) { /* 已失效。 */ }
+  scheduleReconnect();
 }
 function scheduleReconnect() {
-  if (retrying) return;
-  retrying = true;
-  setTimeout(function () { retrying = false; connect(); }, retryS * 1000);
+  if (reconnectTimer !== null) return;
+  reconnectTimer = setTimeout(function () { reconnectTimer = null; connect(); }, retryS * 1000);
   retryS = Math.min(retryS * 2, 10);
 }
-var retrying = false, pingTimer = null;
-
+function connect() {
+  if (ws) return;
+  var socket, thisEpoch = ++epoch;
+  try { socket = new WebSocket(WS_URL); } catch (e) { scheduleReconnect(); return; }
+  ws = socket;
+  function current() { return ws === socket && epoch === thisEpoch; }
+  socket.onopen = function () {
+    if (!current()) return;
+    loadSeqBaseline(); lastPongAt = performance.now();
+    pingTimer = setInterval(sendPing, PING_INTERVAL_MS);
+    send({ type: 'device.hello', device_id: DEVICE_ID, boot_id: BOOT_ID, role: 'kiosk',
+      protocol_ver: 1, surfaces: ['main'], input_sources: ['touch'], capabilities: ['touch'],
+      last_input_seq: session.inputSeq });
+    sendPing();
+  };
+  socket.onmessage = function (ev) { if (current()) onMsg(ev); };
+  socket.onclose = function () { if (current()) loseConnection(socket); };
+  socket.onerror = function () { if (current()) loseConnection(socket); };
+}
 function sendPing() {
   if (!ws || ws.readyState !== 1) return;
-  session.hbSeq += 1;
+  if (performance.now() - lastPongAt >= PONG_TIMEOUT_MS) { loseConnection(ws); return; }
+  session.hbSeq += 1; pendingPings.set(session.hbSeq, performance.now());
   send({ type: 'ping', seq: session.hbSeq });
 }
-
-// ── 初始化 ──
-(function init() {
-  var host = document.getElementById('qizheng');
-  ORBS.forEach(function (o) {
-    var el = document.createElement('div');
-    el.className = 'orb';
-    el.innerHTML = '<div class="disk"></div><div class="label">' + o.label + '</div>';
-    el.addEventListener('pointerdown', function () { sendInput(o.label); });
-    host.appendChild(el);
-  });
-  renderBar();
-  var meta = document.getElementById('meta');
-  function report(extra) {
-    var uaMatch = navigator.userAgent.match(/WebKit[^ ]*/);
-    meta.textContent = innerWidth + 'x' + innerHeight +
-      ' · ' + (uaMatch ? uaMatch[0] : 'webkit') +
-      (extra ? ' · ' + extra : '');
+function visible(el) {
+  if (!el || !el.isConnected || !el.getClientRects().length) return false;
+  var style = getComputedStyle(el);
+  return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse' && Number(style.opacity) !== 0;
+}
+function diagnosticSnapshot() {
+  var businessVisible = session.display === 'on' && visible(document.getElementById('surface')) && !!session.tree;
+  var bounds = {};
+  function add(key, el) {
+    if (!visible(el)) return;
+    var r = el.getBoundingClientRect();
+    bounds[key] = { x: r.x, y: r.y, width: r.width, height: r.height };
   }
-  report();
-  addEventListener('pointerdown', function (e) {
-    if (e.target.closest('.orb')) return;
-    if (document.getElementById('surface').style.display === 'flex') {
-      // 会话面板层上的触控：面板内容本身就是服务端下发的界面，
-      // 按钮回传其文案，其余区域回传固定词（agent 决策的输入文本）
-      var btn = e.target.closest('.ui-btn');
-      sendInput(btn ? btn.textContent : '触控');
-      return;
-    }
-    report('touch ' + e.clientX + ',' + e.clientY);
+  if (businessVisible) Object.keys(buttonNodes).forEach(function (key) { add(key, buttonNodes[key]); });
+  if (session.display === 'on') add('surface.resync', document.getElementById('resync-button'));
+  return { connected: session.ready, business_visible: businessVisible, session_id: session.sessionId,
+    view_rev: session.rev, display: session.display, input_seq: session.inputSeq, pong_seq: session.pongSeq,
+    resync_count: session.resyncCount, resync_pending: session.resyncPending, button_bounds: bounds,
+    power_mode: session.powerMode, power_ack_count: session.powerAckCount,
+    page_id: PAGE_ID, diag_seq: diagnosticSeq, sent_at: new Date().toISOString() };
+}
+function reportDiagnostics() {
+  if (!diagnosticEnabled || typeof fetch !== 'function') return;
+  if (diagnosticBusy) { diagnosticDirty = true; return; }
+  diagnosticBusy = true; diagnosticDirty = false;
+  diagnosticSeq += 1;
+  // 同源 POST 由浏览器提供 Origin/Referer，不伪造受限头。Abort 不影响 WS。
+  var controller = new AbortController();
+  var timeout = setTimeout(function () { controller.abort(); }, DIAGNOSTIC_TIMEOUT_MS);
+  function done() {
+    clearTimeout(timeout); diagnosticBusy = false;
+    if (diagnosticDirty) reportDiagnostics();
+  }
+  try {
+    fetch('/cgi-bin/diagnostics', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin', cache: 'no-store', referrerPolicy: 'same-origin', signal: controller.signal,
+      body: JSON.stringify(diagnosticSnapshot()) })
+      .catch(function () { /* 本地诊断关闭不影响业务通道。 */ }).finally(done);
+  } catch (e) { done(); }
+}
+(function init() {
+  loadSeqBaseline();
+  ['日', '月', '火', '水', '木', '金', '土'].forEach(function (label) {
+    var el = document.createElement('div'); el.className = 'orb';
+    var disk = document.createElement('div'); disk.className = 'disk';
+    var text = document.createElement('div'); text.className = 'label'; text.textContent = label;
+    el.appendChild(disk); el.appendChild(text);
+    el.addEventListener('pointerdown', function (e) { e.stopPropagation(); sendInput(label); });
+    document.getElementById('qizheng').appendChild(el);
   });
-  connect();
+  if (diagnosticEnabled) {
+    var button = document.createElement('button'); button.id = 'resync-button'; button.type = 'button';
+    button.textContent = '重新同步';
+    button.addEventListener('pointerdown', function (e) { e.stopPropagation(); requestResync(); });
+    document.getElementById('diagnostic-controls').appendChild(button);
+    setInterval(reportDiagnostics, 1000);
+  }
+  addEventListener('pointerdown', function () { sendInput('触控'); });
+  document.getElementById('meta').textContent = innerWidth + 'x' + innerHeight;
+  renderBar(); connect();
 })();
 </script>
 </body>

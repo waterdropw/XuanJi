@@ -86,16 +86,12 @@ BR2_PACKAGE_GDB_DEBUGGER=y
 #   WebGPU 不引入：WPE 2.50 ENABLE_WEBGPU 默认关闭且 Dawn 依赖 Vulkan，
 #   与极简裁剪纪律冲突（详见 docs/hardware-compat.md "WebGL/WebGPU 能力"）。
 
-# 字体（Web 渲染必需）
-# TODO(M1 打磨)：壳页面含 CJK 字形（"璇玑"等），DejaVu 不含 CJK，会显示豆腐块。
-#   首轮冒烟以"渲染链路通"为准；正式验收前补一款中文字体（镜像体积会明显变大）。
+# 字体：动态 Session/Surface 文案必须有完整中文覆盖，不能仅打包壳页面子集。
+# 文泉驿正黑覆盖 GBK / CJK 基本汉字；DejaVu 保留西文字体回退。
+# 大字体下的 WebKit 渲染稳定性由真实 QEMU 验收验证，不以缺字子集绕过。
 BR2_PACKAGE_DEJAVU=y
 BR2_PACKAGE_FONTCONFIG=y
-# 中文黑体：不用完整 wqy-zenhei.ttc（16.8MB）——fontconfig 扫描大字体改变
-# 帧时序，加剧 WebKit shm pool 生命周期竞态（实测整屏无法渲染）。
-# 改用 rootfs-overlay/usr/share/fonts/xuanji/xuanji-subset.ttf：只含壳页面
-# 文案的 12KB 子集（family 名仍为 "WenQuanYi Zen Hei"，页面无需改动）。
-# M2 页面动态化后再引入完整 CJK 字体。
+BR2_PACKAGE_WQY_ZENHEI=y
 # MIME 类型库：WebKit 经 GIO 依 shared-mime-info 判定 .html 的 MIME 类型；
 # 缺失时 file:// 页面会被当作 text/plain 渲染成源码文本（P0 冒烟截屏实锤过）
 BR2_PACKAGE_SHARED_MIME_INFO=y

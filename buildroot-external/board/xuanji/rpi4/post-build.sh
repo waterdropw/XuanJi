@@ -4,6 +4,10 @@ set -e
 
 TARGET_DIR="$1"
 
+# 增量构建不会自动删除已移除的 overlay 文件；清理同名旧字体子集。
+rm -f "$TARGET_DIR/usr/share/fonts/xuanji/xuanji-subset.ttf"
+test -s "$TARGET_DIR/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc"
+
 # 根文件系统只读：修正 fstab（根 ro，易变目录 tmpfs）
 # 注：/var 不需要整挂 tmpfs——Buildroot 骨架已将 /var/cache、/var/log
 # 软链到 /tmp、/var/run 软链到 /run（均为 tmpfs）；实测挂 /var 会报

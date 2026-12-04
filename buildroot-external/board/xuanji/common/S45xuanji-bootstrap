@@ -19,6 +19,7 @@
 DAEMON="xuanji-bootstrap"
 HTTPD_PORT=8088
 HTTPD_ROOT="/usr/share/xuanji/shell"
+HTTPD_PID="/run/xuanji-httpd.pid"
 
 start() {
     printf 'Starting %s: ' "$DAEMON"
@@ -53,10 +54,18 @@ start() {
 
     # -- 4) loopback httpd 托管壳页面（?ws= 传参通道） --
     if command -v httpd >/dev/null 2>&1; then
-        if ! netstat -tln 2>/dev/null | grep -q ":$HTTPD_PORT "; then
-            httpd -p "127.0.0.1:$HTTPD_PORT" -h "$HTTPD_ROOT"
+        # 专属 PID：不能把任意占用 8088 的服务认作可信壳，也不杀其它 httpd。
+        # 前台模式交给 start-stop-daemon 管理；不读取额外 httpd.conf。
+        start-stop-daemon -S -b -m -p "$HTTPD_PID" -x "$(command -v httpd)" -- \
+            -f -p "127.0.0.1:$HTTPD_PORT" -h "$HTTPD_ROOT" -c /dev/null
+        sleep 1
+        if [ -s "$HTTPD_PID" ] && kill -0 "$(cat "$HTTPD_PID")" 2>/dev/null; then
+            [ -s /tmp/xuanji-url ] || printf '%s\n' "http://127.0.0.1:$HTTPD_PORT/" > /tmp/xuanji-url
+            echo "(httpd loopback :$HTTPD_PORT) " | tr -d '\n'
+        else
+            rm -f "$HTTPD_PID"
+            echo "(warn: 壳 httpd 启动失败，使用 file:// 兜底) " | tr -d '\n'
         fi
-        echo "(httpd :$HTTPD_PORT) " | tr -d '\n'
     else
         echo "(warn: busybox httpd 未编入，壳页面将走本地 file:// 兜底) " | tr -d '\n'
     fi
@@ -74,9 +83,8 @@ start() {
 stop() {
     printf 'Stopping %s: ' "$DAEMON"
     start-stop-daemon -K -p /run/xuanji-discovery.pid
-    start-stop-daemon -K -x /usr/sbin/httpd 2>/dev/null
-    start-stop-daemon -K -x /usr/bin/httpd 2>/dev/null
-    rm -f /run/xuanji-discovery.pid
+    start-stop-daemon -K -p "$HTTPD_PID" 2>/dev/null
+    rm -f /run/xuanji-discovery.pid "$HTTPD_PID"
     echo "OK"
 }
 
