@@ -42,6 +42,12 @@ def test_shu_settings_uses_process_budget_when_mapping_omitted(monkeypatch):
     assert shu_settings()["agent_timeout"] == 65.0
 
 
+def test_shu_settings_exposes_journal_mode_for_readback_harnesses():
+    assert shu_settings({})["db_journal_mode"] == "WAL"
+    # dual-QEMU e2e 从容器侧直读 DB 文件，必须用 DELETE 日志
+    assert shu_settings({"SHU_DB_JOURNAL_MODE": "DELETE"})["db_journal_mode"] == "DELETE"
+
+
 def test_budget_resolver_never_reads_credential_configuration():
     class BudgetOnlyEnvironment(dict):
         def get(self, name, default=None):

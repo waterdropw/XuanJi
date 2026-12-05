@@ -19,6 +19,7 @@ from typing import Any, Protocol
 from collections.abc import Awaitable, Callable
 
 from .agent_runtime import AgentUnavailable
+from .artifacts import ArtifactStore
 from .contracts import AgentDecision, AgentRequest, DeviceHello, InputEvent
 from .registry import DeviceRegistry
 from .store import Store
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 AGENT_ERROR_UI_TEXT = "服务暂时不可用，请稍后重试"
 UNSUPPORTED_ACTION_UI_TEXT = "当前版本不支持该动作"
+PAGE_UNAVAILABLE_UI_TEXT = "页面资源暂不可用"
 
 
 class DecisionClient(Protocol):
@@ -47,11 +49,19 @@ class Orchestrator:
         *,
         registry: DeviceRegistry | None = None,
         surfaces: SurfaceManager | None = None,
+        artifacts: ArtifactStore | None = None,
+        artifact_base_url: str | None = None,
     ) -> None:
         self._store = store
         self._agent_client = agent_client
         self._registry = registry if registry is not None else DeviceRegistry(store)
         self._surfaces = surfaces if surfaces is not None else SurfaceManager(store)
+        # 制品托管（G1）：枢只消费版本化页面制品；未启用时 artifact_request
+        # 决策降级为固定提示页，而不是静默忽略或暴露内部错误
+        self._artifacts = artifacts
+        self._artifact_base_url = (
+            artifact_base_url.rstrip("/") if artifact_base_url else None
+        )
         # connection_id -> the DeviceHello that connection presented
         self._bindings: dict[str, DeviceHello] = {}
         # (device_id, boot_id) -> highest input_seq accepted from that boot
@@ -192,6 +202,9 @@ class Orchestrator:
             run_id=uuid.uuid4().hex,
             device_id=event.device_id,
             text=event.text,
+            # G1：向 agent 声明页面生成能力，模型可返回 artifact_request；
+            # 是否真正生成页面由 agent 侧模型决定，枢只消费版本化制品引用
+            allowed_tools=["page.render"],
         )
         try:
             decision = await self._agent_client.decide(request)
@@ -214,6 +227,10 @@ class Orchestrator:
                 return [
                     self._notice(event, session_id, UNSUPPORTED_ACTION_UI_TEXT)
                 ]
+            if decision.artifact_request is not None:
+                return [
+                    self._artifact_switch(event, session_id, decision)
+                ]
             ui = build_snapshot(decision.ui_intent, decision.message)
         except ValueError:
             logger.error(
@@ -232,6 +249,57 @@ class Orchestrator:
             event_id=event.event_id,
         )
         return [switch]
+
+    def _artifact_switch(
+        self, event: InputEvent, session_id: str, decision: AgentDecision
+    ) -> dict:
+        """Resolve a versioned artifact and switch to message + PageView.
+
+        制品完整性双重校验（存储重算 + 决策声明）；任一失败或未启用托管时
+        返回固定提示页，不暴露内部细节。页面 URL 只携带引用语义，代码
+        内容不经 Agent 契约传输（商业方案 §10.2 展示层）。
+        """
+        request = decision.artifact_request
+        assert request is not None
+        artifact = request.artifact
+        if self._artifacts is None or self._artifact_base_url is None:
+            return self._notice(event, session_id, PAGE_UNAVAILABLE_UI_TEXT)
+        try:
+            resolved = self._artifacts.resolve(
+                artifact.artifact_id, artifact.version,
+                expected_integrity=artifact.integrity,
+            )
+        except ValueError:
+            logger.error(
+                "artifact %s v%s could not be resolved",
+                artifact.artifact_id, artifact.version,
+            )
+            return self._notice(event, session_id, PAGE_UNAVAILABLE_UI_TEXT)
+        src = (
+            f"{self._artifact_base_url}"
+            f"{self._artifacts.url_path(resolved['artifact_id'], resolved['version'])}"
+        )
+        ui = build_snapshot(
+            {
+                "component": "Column",
+                "props": {},
+                "children": [
+                    {"component": "Text", "props": {"text": decision.message},
+                     "children": []},
+                    {"component": "PageView", "props": {"src": src},
+                     "children": []},
+                ],
+            },
+            decision.message,
+        )
+        return self._surfaces.switch(
+            event.device_id, event.surface_id,
+            session_id,
+            ui=ui,
+            display="on",
+            input_seq=event.input_seq,
+            event_id=event.event_id,
+        )
 
     def authorize_surface(self, connection_id: str, surface_id: str) -> str:
         binding = self._bindings.get(connection_id)

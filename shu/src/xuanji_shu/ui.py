@@ -13,7 +13,7 @@ from typing import Any
 
 from .contracts import UiIntent
 
-ALLOWED_COMPONENTS = frozenset({"TextPanel", "Column", "Text", "Button"})
+ALLOWED_COMPONENTS = frozenset({"TextPanel", "Column", "Text", "Button", "PageView"})
 _TEXT_BEARING = frozenset({"TextPanel", "Text", "Button"})
 
 
@@ -60,8 +60,18 @@ def validate_device_ui_tree(ui_intent: Any) -> dict:
         count += 1
         if count > 512 or depth > 32:
             raise ValueError("device UI exceeds node/depth limit")
+        if node["component"] == "PageView" and node["children"]:
+            raise ValueError("PageView must be childless")
+        if node["component"] == "PageView" and not isinstance(node["props"].get("src"), str):
+            raise ValueError("PageView requires an http(s) src")
         for key, value in node["props"].items():
-            if key != "text" and not (key == "action" and node["component"] == "Button"):
+            if key == "src":
+                if node["component"] != "PageView":
+                    raise ValueError("unsupported device UI property")
+                if not (isinstance(value, str)
+                        and (value.startswith("http://") or value.startswith("https://"))):
+                    raise ValueError("PageView src must be an http(s) URL")
+            elif key != "text" and not (key == "action" and node["component"] == "Button"):
                 raise ValueError("unsupported device UI property")
             if not isinstance(value, str) or len(value.encode("utf-16-le")) // 2 > 8192:
                 raise ValueError("invalid device UI property value")

@@ -8,7 +8,7 @@ BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run agent-run test-offline model-contract-test e2e-shu e2e-dual
+.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run agent-run test-offline model-contract-test e2e-shu e2e-dual g0-probe g0-probe-qemu
 
 buildroot:
 	@[ -d $(BUILDROOT_DIR)/.git ] || git clone --depth 1 --branch $(BUILDROOT_VERSION) \
@@ -52,6 +52,20 @@ e2e-shu:
 	./scripts/e2e-shu.sh
 
 e2e-dual: e2e-shu
+
+# G0 WebGL 能力探测：托管探针页并收集端侧报告（roadmap "生成式 Web 展示上限验证" G0）
+# 宿主机浏览器： http://127.0.0.1:8899/probe.html?report=http://127.0.0.1:8899/report
+# QEMU 端侧：   设备浏览器打开 http://10.0.2.2:8899/probe.html?report=http://10.0.2.2:8899/report
+# QEMU_GL=1 走 virgl GL 加速（近似真机 GPU 路径）；默认 llvmpipe 软件渲染验逻辑
+G0_PROBE_OUTPUT ?= output/g0-probe
+g0-probe:
+	mkdir -p "$(G0_PROBE_OUTPUT)"
+	uv run --locked --project shu python -m xuanji_shu.web_runtime.g0webgl --out "$(G0_PROBE_OUTPUT)"
+
+# G0 端侧自动实测：QEMU 内以 virgl（QEMU_GL=1）加载探针并归档报告。
+# 兼容 macOS Docker（Xvfb + GTK GL）与 Linux（原生 GL/DRM）；G0_GL=0 做软渲染对照。
+g0-probe-qemu:
+	./scripts/g0-probe-qemu.sh
 
 menuconfig: $(BUILDROOT_DIR)/.config
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) menuconfig

@@ -290,27 +290,36 @@ def test_shu_settings_default_to_loopback_and_honour_env(monkeypatch):
 
     assert shu_settings({}) == {
         "database_path": "xuanji-shu.db",
+        "db_journal_mode": "WAL",
         "agent_url": "http://127.0.0.1:8001",
         "agent_timeout": 25.0,
         "host": "127.0.0.1",
         "port": 8000,
+        "artifact_dir": "xuanji-artifacts",
+        "artifact_base_url": "",
     }
     settings = shu_settings(
         {
             "SHU_DB_PATH": "/var/lib/xuanji/shu.db",
+            "SHU_DB_JOURNAL_MODE": "DELETE",
             "SHU_AGENT_URL": "http://10.0.0.2:9001",
             "XUANJI_MODEL_TIMEOUT_S": "3.5",
             "SHU_AGENT_TIMEOUT_S": "8.5",
             "SHU_HOST": "0.0.0.0",
             "SHU_PORT": "9101",
+            "SHU_ARTIFACT_DIR": "/var/lib/xuanji/artifacts",
+            "SHU_ARTIFACT_BASE_URL": "http://10.0.2.2:9101",
         }
     )
     assert settings == {
         "database_path": "/var/lib/xuanji/shu.db",
+        "db_journal_mode": "DELETE",
         "agent_url": "http://10.0.0.2:9001",
         "agent_timeout": 8.5,
         "host": "0.0.0.0",
         "port": 9101,
+        "artifact_dir": "/var/lib/xuanji/artifacts",
+        "artifact_base_url": "http://10.0.2.2:9101",
     }
 
 

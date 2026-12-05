@@ -1229,7 +1229,7 @@ def test_e2e_comparison_includes_screen_edges(e2e_driver):
 
     qmp = object.__new__(e2e_driver.Qmp)
     qmp.name = "unit"
-    width, height = 1024, 768
+    width, height = 1280, 800
     pixels = bytes([10, 14, 26]) * width * height
     header = f"P6\n{width} {height}\n255\n".encode()
 

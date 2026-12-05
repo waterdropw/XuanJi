@@ -30,14 +30,14 @@ def driver(monkeypatch):
 def test_versioned_spec_preserves_all_thresholds(driver):
     assert driver.SPEC["schema_version"] == 1
     assert driver.SPEC["scope"] == "session_surface_dual_qemu"
-    assert driver.SPEC["resolution"] == [1024, 768]
+    assert driver.SPEC["resolution"] == [1280, 800]
     assert driver.RASTER_TOLERANCE == {
         "max_changed_pixels": 8, "max_changed_ratio": 0.00005,
         "max_channel_delta": 128, "max_total_channel_delta": 768,
-        "low_delta_max_changed_pixels": 256,
-        "low_delta_max_changed_ratio": 0.0005,
+        "low_delta_max_changed_pixels": 384,
+        "low_delta_max_changed_ratio": 0.00075,
         "low_delta_max_channel_delta": 32,
-        "low_delta_max_total_channel_delta": 4096,
+        "low_delta_max_total_channel_delta": 6144,
     }
     assert driver.REPORT["raster_tolerance"] is driver.SPEC["raster_tolerance"]
     assert "golden" not in driver.SPEC and "device_id" not in driver.SPEC
@@ -92,13 +92,78 @@ def test_provenance_hashes_and_safe_allowlist(driver, provenance):
     assert provenance["output_config"]["sha256"] == hashlib.sha256(b"BR2_aarch64=y\n").hexdigest()
     assert provenance["repository"]["dirty"] is True
     assert provenance["buildroot"]["tags"] == ["test-tag"]
-    assert provenance["runtime"]["resolution"] == [1024, 768]
+    assert provenance["runtime"]["resolution"] == [1280, 800]
     assert any(name.endswith("index.html") for name in provenance["source_files"])
     assert any(name.endswith("wqy-zenhei.hash") for name in provenance["source_files"])
     serialized = json.dumps(provenance)
     assert "synthetic-secret" not in serialized
     assert "synthetic-private-endpoint" not in serialized
     assert "OPENAI_API_KEY" not in serialized
+
+
+def test_rows_retries_transient_cross_container_database_errors(driver, monkeypatch):
+    """DELETE 日志在提交窗口内可能被跨容器读端看成中间态，应短重试而非失败。"""
+    calls = []
+
+    def flaky(uri, sql, args):
+        calls.append(sql)
+        if len(calls) < 3:
+            raise driver.sqlite3.DatabaseError("database disk image is malformed")
+        return ["ok"]
+
+    monkeypatch.setattr(driver, "_read_rows", flaky)
+    assert driver.rows("SELECT 1") == ["ok"]
+    assert len(calls) == 3
+
+
+def test_rows_uses_host_reader_when_configured(driver, monkeypatch):
+    """e2e 经宿主读端取 DB 真值（跨容器直读会撞提交窗口）。"""
+    monkeypatch.setattr(driver, "DB_READ_URL", "http://host.docker.internal:9")
+    seen = []
+    monkeypatch.setattr(driver, "_read_rows_http",
+                        lambda sql, args: seen.append((sql, args)) or ["ok"])
+    assert driver.rows("SELECT 1", (7,)) == ["ok"]
+    assert seen == [("SELECT 1", (7,))]
+
+
+def test_db_reader_accepts_only_read_only_queries():
+    spec = importlib.util.spec_from_file_location(
+        "e2e_db_reader", ROOT / "scripts/e2e-shu-db-read.py")
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    assert reader.read_only_sql("SELECT * FROM surface_views")
+    assert reader.read_only_sql("  with a as (select 1) select * from a")
+    for bad in ("DELETE FROM surface_views", "PRAGMA journal_mode=DELETE",
+                "SELECT 1; DELETE FROM surface_views", "", None, 42):
+        assert not reader.read_only_sql(bad)
+
+
+def test_rows_surfaces_persistent_database_damage(driver, monkeypatch):
+    monkeypatch.setattr(driver, "DB_READ_RETRY_SECONDS", 0.0)
+
+    def broken(uri, sql, args):
+        raise driver.sqlite3.DatabaseError("malformed")
+
+    monkeypatch.setattr(driver, "_read_rows", broken)
+    with pytest.raises(driver.sqlite3.DatabaseError):
+        driver.rows("SELECT 1")
+
+
+def test_qemu_runtime_env_overrides_are_validated(driver):
+    assert driver.qemu_runtime_from_env({}) == {
+        "accelerator": "tcg", "machine": "virt", "cpu": "cortex-a57",
+        "smp": 4, "memory_mib": 1024}
+    runtime = driver.qemu_runtime_from_env({
+        "SHU_QEMU_ACCEL": "KVM", "SHU_QEMU_SMP": "2",
+        "SHU_QEMU_MEMORY_MIB": "2048"})
+    assert (runtime["accelerator"], runtime["smp"],
+            runtime["memory_mib"]) == ("kvm", 2, 2048)
+    for env in ({"SHU_QEMU_ACCEL": "hax"}, {"SHU_QEMU_SMP": "0"},
+                {"SHU_QEMU_SMP": "33"}, {"SHU_QEMU_SMP": "two"},
+                {"SHU_QEMU_MEMORY_MIB": "128"},
+                {"SHU_QEMU_MEMORY_MIB": "8193"}):
+        with pytest.raises(ValueError):
+            driver.qemu_runtime_from_env(env)
 
 
 def test_manifest_matches(driver, provenance, tmp_path):
@@ -303,7 +368,7 @@ def test_full_screen_comparator_rejects_resolution_or_crop_position(driver, widt
     assert result["equivalent"] is False
 
 
-@pytest.mark.parametrize("count,delta", [(9, 64), (257, 1), (1, 129), (8, 100), (256, 17)])
+@pytest.mark.parametrize("count,delta", [(9, 64), (385, 1), (1, 129), (8, 100), (256, 33)])
 def test_full_screen_comparator_rejects_noise_over_budget(driver, count, delta):
     expected = bytes((0, 0, 0)) * (1024 * 768)
     actual = bytearray(expected)

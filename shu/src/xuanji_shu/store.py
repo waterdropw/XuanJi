@@ -101,18 +101,30 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_JOURNAL_MODES = {"WAL", "DELETE", "TRUNCATE", "PERSIST"}
+
+
 class Store:
     """Thread-safe, single-connection SQLite store."""
 
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    def __init__(
+        self, path: str | Path = ":memory:", *, journal_mode: str = "WAL",
+    ) -> None:
         self._path = str(path)
         self._lock = threading.RLock()
         self._transaction_depth = 0
         self._conn = sqlite3.connect(self._path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        mode = journal_mode.upper()
+        if mode not in _JOURNAL_MODES:
+            raise ValueError(f"unsupported journal_mode: {journal_mode!r}")
         with self._lock:
-            # WAL is a no-op for :memory: databases; it matters for files.
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            # WAL is the production default (a no-op for :memory:). Harnesses
+            # that read the file from a separate host/container boundary (the
+            # dual-QEMU e2e driver) set DELETE: WAL's shared-memory index is
+            # not coherent across Docker Desktop bind mounts, so readers could
+            # keep seeing the last checkpointed snapshot after a commit.
+            self._conn.execute(f"PRAGMA journal_mode={mode}")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(_SCHEMA)
             # pre-expires_at databases: ALTER the column in (CREATE IF NOT

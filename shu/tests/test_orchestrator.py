@@ -90,7 +90,7 @@ async def test_handle_input_asks_the_agent_once_with_a_fresh_run():
     await orch.handle_input(event(seq=2, event_id="e2"), connection_id="c1")
     assert [r.text for r in stub.requests] == ["你好", "你好"]
     assert stub.requests[0].device_id == "panel-1"
-    assert stub.requests[0].allowed_tools == []
+    assert stub.requests[0].allowed_tools == ["page.render"]
     assert stub.requests[0].run_id != stub.requests[1].run_id
 
 

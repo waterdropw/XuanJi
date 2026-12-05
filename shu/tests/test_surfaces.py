@@ -9,6 +9,28 @@ from xuanji_shu.surfaces import SurfaceManager
 from xuanji_shu.ui import build_snapshot
 
 
+def test_store_journal_mode_is_configurable_and_persists(tmp_path):
+    """e2e 需要 DELETE：WAL 的 -shm 在宿主/容器绑定挂载间不一致。"""
+    path = tmp_path / "shu.db"
+    store = Store(path, journal_mode="delete")
+    try:
+        assert store.journal_mode == "delete"
+        store.create_session("panel-1", "s-journal")
+    finally:
+        store.close()
+    reopened = Store(path)
+    try:
+        assert reopened.journal_mode == "wal"
+        assert reopened.get_session("s-journal") is not None
+    finally:
+        reopened.close()
+
+
+def test_store_rejects_unknown_journal_mode(tmp_path):
+    with pytest.raises(ValueError, match="journal_mode"):
+        Store(tmp_path / "shu.db", journal_mode="OFF")
+
+
 def test_resync_replays_before_expiry_and_blanks_after(tmp_path):
     """An expired snapshot is never replayed (protocol §12.4 过期放弃).
 

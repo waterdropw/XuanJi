@@ -14,6 +14,9 @@ ENV FORCE_UNSAFE_CONFIGURE=1
 ARG APT_MIRROR=""
 
 # Buildroot 官方依赖 + QEMU（aarch64 运行验证）+ VNC（无头显示输出）
+# + virgl/GL：qemu-system-modules-opengl 提供 virtio-gpu-gl-* 与 egl-headless，
+#   qemu-system-gui 提供 GTK GL 后端；无 GPU 的 Docker VM 用 Xvfb + Mesa
+#   llvmpipe 承载 gtk,gl=on（virgl 协议路径可跑，性能不代表真机）。
 # 兼容两种 apt 源文件格式：24.04（noble）用 deb822 的 ubuntu.sources，
 # 22.04（jammy）用传统 /etc/apt/sources.list。
 RUN set -e; \
@@ -35,6 +38,9 @@ RUN set -e; \
         python3 perl texinfo \
         qemu-system-arm qemu-utils \
         ipxe-qemu \
+        qemu-system-gui qemu-system-modules-opengl \
+        xvfb libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri \
+        libgbm1 libgles2 x11-apps netpbm \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work

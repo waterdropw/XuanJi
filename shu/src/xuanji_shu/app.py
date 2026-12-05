@@ -33,10 +33,12 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from .agent_client import AgentClient, resolved_agent_timeout
+from .artifacts import ArtifactStore
 from .contracts import DeviceHello, Heartbeat, InputEvent, SurfaceAck
 from .mdns_publish import ShuMdnsPublisher
 from .orchestrator import Orchestrator
@@ -199,6 +201,14 @@ class CounterSubscribeRequest(BaseModel):
     session_id: str = Field(min_length=1)
 
 
+class ArtifactPublishRequest(BaseModel):
+    """发布页面制品：生成侧上传内容，枢返回版本化引用（G1）。"""
+
+    artifact_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")
+    content: str = Field(min_length=1)
+    content_type: str = Field(default="text/html; charset=utf-8", max_length=128)
+
+
 def create_app(
     database_path: str = ":memory:",
     agent_client: Any | None = None,
@@ -207,6 +217,9 @@ def create_app(
     sweep_interval: float | None = None,
     mdns_publisher: ShuMdnsPublisher | None = None,
     selector: Callable[[Sequence[str]], str] | None = None,
+    artifact_store: ArtifactStore | None = None,
+    artifact_base_url: str | None = None,
+    db_journal_mode: str | None = None,
 ) -> FastAPI:
     """Build the Shu app.
 
@@ -219,6 +232,10 @@ def create_app(
     keepalive stops get their registration and push target released.
     ``mdns_publisher`` publishes ``_xuanji-shu._tcp`` while the app runs
     (built by ``run_shu`` from environment; tests inject as needed).
+    ``db_journal_mode=None`` reads ``SHU_DB_JOURNAL_MODE`` (default WAL);
+    the dual-QEMU harness selects DELETE because it reads the DB file from
+    the container side of a bind mount, where WAL's shared-memory index does
+    not propagate commits reliably.
     """
     if agent_client is None:
         agent_client = AgentClient(
@@ -236,9 +253,14 @@ def create_app(
                 str(DEFAULT_HEARTBEAT_TIMEOUT_SECONDS),
             )
         )
-    store = Store(database_path)
+    if db_journal_mode is None:
+        db_journal_mode = os.environ.get("SHU_DB_JOURNAL_MODE", "WAL")
+    store = Store(database_path, journal_mode=db_journal_mode)
     surfaces = SurfaceManager(store)
-    orchestrator = Orchestrator(store, agent_client, surfaces=surfaces)
+    orchestrator = Orchestrator(
+        store, agent_client, surfaces=surfaces,
+        artifacts=artifact_store, artifact_base_url=artifact_base_url,
+    )
     policy = IdlePowerPolicy(surfaces, idle_seconds=idle_seconds)
     pusher = SurfacePusher()
     orchestrator.set_pusher(pusher.push, on_activity=policy.mark_activity)
@@ -309,6 +331,50 @@ def create_app(
     app.state.agent_client = agent_client
     app.state.idle_policy = policy
     app.state.pusher = pusher
+    app.state.artifact_store = artifact_store
+
+    @app.post("/v1/artifacts")
+    async def publish_artifact(body: ArtifactPublishRequest) -> dict:
+        """发布页面制品版本，返回 {artifact_id, version, integrity} 引用。"""
+        if artifact_store is None:
+            raise HTTPException(status_code=503, detail="artifact store disabled")
+        try:
+            return artifact_store.publish(
+                body.artifact_id, body.content, body.content_type
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/v1/artifacts/{artifact_id}")
+    async def artifact_meta(artifact_id: str) -> dict:
+        if artifact_store is None:
+            raise HTTPException(status_code=503, detail="artifact store disabled")
+        meta = artifact_store.latest(artifact_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail="artifact not found")
+        return meta
+
+    @app.get("/artifacts/{artifact_id}/v{version}")
+    async def artifact_content(artifact_id: str, version: int) -> Response:
+        """端侧展示容器加载的制品内容（重算完整性后原样返回）。"""
+        if artifact_store is None:
+            raise HTTPException(status_code=503, detail="artifact store disabled")
+        try:
+            resolved = artifact_store.resolve(artifact_id, version)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=resolved["content"],
+            media_type=resolved["content_type"],
+            headers={
+                "X-Artifact-Integrity": resolved["integrity"],
+                "X-Artifact-Version": str(resolved["version"]),
+                # PageView 是 sandbox opaque origin 的 iframe：页面制品动态
+                # import() 引擎制品属于跨源模块加载，需要放行（制品是公开
+                # 页面内容，无凭据语义）
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
 
     @app.get("/health")
     async def health() -> dict:

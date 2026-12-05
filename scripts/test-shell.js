@@ -21,6 +21,7 @@ function harness(options = {}) {
       this.className = ''; this._text = ''; this.listeners = new Map();
       this.classList = { toggle: () => {} };
     }
+    setAttribute(name, value) { this[name] = value; }
     set id(value) { this._id = value; elements.set(value, this); }
     get id() { return this._id; }
     set textContent(value) { this._text = value; this.replaceChildren(); }
@@ -271,6 +272,28 @@ test('text uses literal textContent, never HTML, and zero length strings render'
   const h = active(); h.msg(sw(2, text('<img src=x onerror=evil()>')));
   assert.equal(h.elements.get('surface').textContent, '<img src=x onerror=evil()>');
   h.msg(sw(3, text(''))); assert.equal(h.elements.get('surface').textContent, '');
+});
+test('PageView renders a sandboxed iframe; unsafe srcs/children stay rejected', () => {
+  const h = active();
+  const page = (src, children = []) => ({ component: 'PageView', props: src ? { src } : {}, children });
+  h.msg(sw(2, column(text('页面'), page('http://10.0.2.2:8000/artifacts/demo/v1'))));
+  const root = h.elements.get('surface').children[0];
+  const frame = root.children[1];
+  assert.equal(frame.tagName, 'iframe');
+  assert.equal(frame.src, 'http://10.0.2.2:8000/artifacts/demo/v1');
+  assert.equal(frame.sandbox, 'allow-scripts allow-pointer-lock');
+  assert.equal(frame.title, 'xuanji-page');
+  assert.equal(frame.className, 'ui-page');
+  assert.equal(frame.children.length, 0);
+  // 非 http(s) scheme、无 src、携带 children、src 出现在非 PageView 上：全部拒绝并只请求一次 resync
+  for (const bad of [page('javascript:alert(1)'), page('data:text/html,<b>x</b>'), page(null),
+                     page('https://x', [text('in')]), { component: 'Text', props: { src: 'https://evil' }, children: [] }]) {
+    h.msg(sw(3, bad)); h.msg(sw(3, bad));
+  }
+  assert.equal(h.c.session.rev, 2);
+  assert.equal(h.elements.get('surface').children[0].children[1].tagName, 'iframe');
+  assert.equal(h.messages('surface.resync').length, 1);
+  assert.equal(h.c.session.resyncPending, true);
 });
 test('Button action, not label, maps to input text; old detached buttons cannot input', () => {
   const h = active(), node = h.elements.get('surface').children[0].children[1]; node.pointer();

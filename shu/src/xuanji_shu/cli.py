@@ -25,8 +25,10 @@ from .agent_app import create_app as create_agent_app
 from .agent_client import AgentClient, resolved_agent_timeout
 from .agent_runtime import AgentRuntime
 from .app import create_app as create_shu_app
+from .artifacts import ArtifactStore
+from .artifact_publisher import ArtifactPublisher
 from .mdns_publish import ShuMdnsPublisher
-from .model_provider import provider_from_env
+from .model_provider import DEFAULT_PUBLISH_BASE_URL, provider_from_env
 
 DEFAULT_DB_PATH = "xuanji-shu.db"
 DEFAULT_AGENT_URL = "http://127.0.0.1:8001"
@@ -42,10 +44,13 @@ def shu_settings(env: dict[str, str] | None = None) -> dict:
     source = os.environ if env is None else env
     return {
         "database_path": source.get("SHU_DB_PATH", DEFAULT_DB_PATH),
+        "db_journal_mode": source.get("SHU_DB_JOURNAL_MODE", "WAL"),
         "agent_url": source.get("SHU_AGENT_URL", DEFAULT_AGENT_URL),
         "agent_timeout": resolved_agent_timeout(source),
         "host": source.get("SHU_HOST", DEFAULT_HOST),
         "port": int(source.get("SHU_PORT", str(DEFAULT_SHU_PORT))),
+        "artifact_dir": source.get("SHU_ARTIFACT_DIR", "xuanji-artifacts"),
+        "artifact_base_url": source.get("SHU_ARTIFACT_BASE_URL", ""),
     }
 
 
@@ -100,12 +105,21 @@ def run_shu() -> None:
             cluster=os.environ.get("SHU_CLUSTER", DEFAULT_CLUSTER),
             instance=os.environ.get("SHU_INSTANCE") or None,
         )
+    # 页面制品托管（G1）：端侧展示容器经 artifact_base_url 加载制品；
+    # QEMU 开发链路应设 SHU_ARTIFACT_BASE_URL=http://10.0.2.2:<port>
+    artifact_base_url = (
+        settings["artifact_base_url"]
+        or f"http://127.0.0.1:{settings['port']}"
+    )
     app = create_shu_app(
         database_path=settings["database_path"],
         agent_client=AgentClient(
             settings["agent_url"], timeout=settings["agent_timeout"]
         ),
         mdns_publisher=publisher,
+        artifact_store=ArtifactStore(settings["artifact_dir"]),
+        artifact_base_url=artifact_base_url,
+        db_journal_mode=settings["db_journal_mode"],
     )
     log_service_source("shu")
     uvicorn.run(app, host=settings["host"], port=settings["port"])
@@ -125,6 +139,12 @@ def run_agent() -> None:
     provider = provider_from_env()
     if provider is None:
         evidence_logger.info("model provider offline")
+        # 离线运行时保留页面命令能力（G1 无模型全链路验证）：发布通道
+        # 指向本机枢；发布失败时页面命令降级为纯文本，不影响其它回答
+        publisher = ArtifactPublisher(
+            os.environ.get("SHU_ARTIFACT_API_URL", DEFAULT_PUBLISH_BASE_URL)
+        )
+        runtime = AgentRuntime(provider=None, publisher=publisher)
     else:
         # Hash the normalized endpoint; never log the URL, credentials, env,
         # request content or provider __dict__. These are effective settings.
@@ -139,6 +159,8 @@ def run_agent() -> None:
             "thinking_disabled": getattr(provider, "thinking_disabled", False),
             "endpoint_sha256": hashlib.sha256(endpoint.encode()).hexdigest(),
         }, sort_keys=True, allow_nan=False))
-    app = create_agent_app(AgentRuntime(provider=provider))
+        # 模型草稿的制品发布由 provider 自己的通道负责（见 model_provider）
+        runtime = AgentRuntime(provider=provider)
+    app = create_agent_app(runtime)
     log_service_source("agent")
     uvicorn.run(app, host=settings["host"], port=settings["port"])

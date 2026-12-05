@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 # 宿主 Shu + Agent ↔ 两个真实 QEMU：1v1、基线、双屏一态、随机在线路由。
 # 仅消费已有镜像；不运行 Buildroot/rootfs 构建。产物保留，临时 DB/盘回收。
+# 可选加速/资源档位（默认验收基线 tcg/4vCPU/1024MiB）：
+#   SHU_QEMU_ACCEL=kvm|tcg|hvf   Linux CI 用 kvm（宿主 /dev/kvm 自动透传）
+#   SHU_QEMU_SMP=N               每台 vCPU 数（TCG 下 2 常比 4 快）
+#   SHU_QEMU_MEMORY_MIB=N        每台内存
+#   SHU_SOAK_SECONDS=0           缩短 soak 迭代
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd -P)"
+THREE_ONLY="${SHU_THREE_ONLY:-0}"
+# 视觉验证不经过模型；未显式要求时允许离线 Agent。
+if [ "$THREE_ONLY" = "1" ] && [ -z "${SHU_AGENT_REQUIRED+x}" ]; then
+    SHU_AGENT_REQUIRED=0
+fi
 case "${SHU_AGENT_REQUIRED:-1}" in
     0) ;;
     1)
@@ -19,7 +29,8 @@ case "${SHU_AGENT_REQUIRED:-1}" in
     *) printf '!! FAIL: SHU_AGENT_REQUIRED 必须为 0 或 1\n' >&2; exit 1 ;;
 esac
 mkdir -p "$ROOT/output/e2e"
-ARTIFACTS="${SHU_ARTIFACTS:-$(mktemp -d "$ROOT/output/e2e/dual.XXXXXX")}"
+if [ "$THREE_ONLY" = "1" ]; then E2E_PREFIX=three; else E2E_PREFIX=dual; fi
+ARTIFACTS="${SHU_ARTIFACTS:-$(mktemp -d "$ROOT/output/e2e/${E2E_PREFIX}.XXXXXX")}"
 mkdir -p "$ARTIFACTS"
 ARTIFACTS="$(cd "$ARTIFACTS" && pwd -P)"
 case "$ARTIFACTS" in
@@ -27,7 +38,7 @@ case "$ARTIFACTS" in
     *) printf '!! FAIL: SHU_ARTIFACTS 必须位于工作区内（现有 /work bind mount）\n' >&2; exit 1 ;;
 esac
 STATE_DIR="$(mktemp -d "$ARTIFACTS/.state.XXXXXXXXXX")"
-AGENT_PID=""; SHU_PID=""; DRIVER_PID=""; CONTAINER_STARTED=0
+AGENT_PID=""; SHU_PID=""; DB_READ_PID=""; DRIVER_PID=""; CONTAINER_STARTED=0
 CONTAINER_NAME="xuanji-e2e-$(basename "$STATE_DIR" | tr -cd 'a-zA-Z0-9')-$$"
 AGENT_LOG="$ARTIFACTS/agent.log"
 SHU_LOG="$ARTIFACTS/shu.log"
@@ -52,6 +63,7 @@ cleanup() {
         docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
     fi
     stop_pid "$DRIVER_PID"
+    stop_pid "$DB_READ_PID"
     stop_pid "$SHU_PID"
     stop_pid "$AGENT_PID"
     # 保存服务真源作为产物；服务关闭后再复制，WAL 同时保存以便失败排查。
@@ -73,11 +85,38 @@ SHU_DB="$(mktemp "$STATE_DIR/shu.db.XXXXXXXXXX")"
 mv "$SHU_DB" "$STATE_DIR/shu.db"
 SHU_DB="$STATE_DIR/shu.db"
 
-for command in uv curl ss docker python3; do
+# 宿主侧只读 DB 读端：容器直读绑定挂载上的 DB 会与提交竞争（WAL -shm 不
+# 一致 / DELETE 原地改写导致撕裂页）。宿主读端与写端同锁域，读取一致；
+# 容器经 host.docker.internal 访问，端口随机、token 每次生成。
+DB_READ_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+DB_READ_PORT_FILE="$STATE_DIR/db-read.port"
+SHU_DB_PATH="$SHU_DB" SHU_DB_READ_TOKEN="$DB_READ_TOKEN" \
+    "$ROOT/shu/.venv/bin/python" "$ROOT/scripts/e2e-shu-db-read.py" \
+    > "$DB_READ_PORT_FILE" 2> "$ARTIFACTS/db-read.log" &
+DB_READ_PID=$!
+for _ in $(seq 1 100); do
+    [ -s "$DB_READ_PORT_FILE" ] && break
+    kill -0 "$DB_READ_PID" 2>/dev/null || break
+    sleep 0.1
+done
+DB_READ_PORT="$(head -n 1 "$DB_READ_PORT_FILE" 2>/dev/null || true)"
+case "$DB_READ_PORT" in
+    ''|*[!0-9]*) printf '!! FAIL: DB 只读服务未启动（见 %s/db-read.log）\n' "$ARTIFACTS" >&2; exit 1 ;;
+esac
+
+for command in uv curl docker python3; do
     command -v "$command" >/dev/null || { printf '!! FAIL: missing %s\n' "$command" >&2; exit 1; }
 done
+# 端口占用预检：Linux 用 ss，macOS 无 ss 时回退 lsof（同一判定语义）
+if command -v ss >/dev/null; then
+    port_listening() { ss -ltn "( sport = :$1 )" | grep -q LISTEN; }
+elif command -v lsof >/dev/null; then
+    port_listening() { lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
+else
+    printf '!! FAIL: missing ss（或 lsof）\n' >&2; exit 1
+fi
 for port in 8000 8001; do
-    if ss -ltn "( sport = :$port )" | grep -q LISTEN; then
+    if port_listening "$port"; then
         printf '!! FAIL: 端口 %s 已被占用\n' "$port" >&2; exit 1
     fi
 done
@@ -111,15 +150,29 @@ driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)
 (artifacts / "source-start.json").write_text(json.dumps(driver.source_identities(root), sort_keys=True) + "\n")
 PY
+# 宿主日志逐行“追加并关闭”写入共享目录：Docker Desktop 绑定挂载在写端长期
+# 持有文件句柄时，容器读端看不到追加内容（实测直到 close 才可见），而驱动
+# 在容器内以 10s 轮询 agent.log/shu.log 作为 Agent 证据；逐行 open/append/
+# close 则立即可见（已实测）。
+relay_log() {
+    local target="$1" line
+    while IFS= read -r line; do
+        printf '%s\n' "$line" >> "$target"
+    done
+}
 # 直接启动 venv entrypoint，$! 就是服务 PID，不遗留 uv 的子进程。
 # A fresh cache prefix also prevents reading stale timestamp/size .pyc files.
 PYTHONPYCACHEPREFIX="$STATE_DIR/pycache" PYTHONDONTWRITEBYTECODE=1 SHU_HOST=127.0.0.1 SHU_AGENT_PORT=8001 \
-    "$ROOT/shu/.venv/bin/xuanji-agent" > "$AGENT_LOG" 2>&1 &
+    "$ROOT/shu/.venv/bin/xuanji-agent" > >(relay_log "$AGENT_LOG") 2>&1 &
 AGENT_PID=$!
 start_shu() {
+    # DELETE 日志而非 WAL：驱动在容器内以只读连接直读宿主写入的 DB 文件，
+    # WAL 的 -shm 共享内存索引在 Docker Desktop 绑定挂载上跨宿主/容器不
+    # 一致——提交后容器侧可能长期读到上一次 checkpoint 的旧快照（实测：
+    # 提交 B 后 12 秒仍只看到 A），导致 present 后立即校验持久化时误判。
     PYTHONPYCACHEPREFIX="$STATE_DIR/pycache" PYTHONDONTWRITEBYTECODE=1 SHU_HOST=0.0.0.0 SHU_PORT=8000 SHU_AGENT_URL=http://127.0.0.1:8001 \
-    SHU_DB_PATH="$SHU_DB" SHU_IDLE_SECONDS="$IDLE" SHU_MDNS=0 \
-        "$ROOT/shu/.venv/bin/xuanji-shu" >> "$SHU_LOG" 2>&1 &
+    SHU_DB_PATH="$SHU_DB" SHU_DB_JOURNAL_MODE=DELETE SHU_IDLE_SECONDS="$IDLE" SHU_MDNS=0 \
+        "$ROOT/shu/.venv/bin/xuanji-shu" > >(relay_log "$SHU_LOG") 2>&1 &
     SHU_PID=$!
 }
 ready() {
@@ -141,6 +194,8 @@ printf -v DRIVER_COMMAND '%q ' env \
     "SHU_DOCKER_IMAGE_ID=$DOCKER_IMAGE_ID" \
     "SHU_BASELINE_MANIFEST=$CONTAINER_MANIFEST" \
     "SHU_DB_PATH=/work/${SHU_DB#"$ROOT"/}" \
+    "SHU_DB_READ_URL=http://host.docker.internal:$DB_READ_PORT" \
+    "SHU_DB_READ_TOKEN=$DB_READ_TOKEN" \
     "SHU_ARTIFACTS=$CONTAINER_ARTIFACTS" \
     "SHU_HOST_TARGET=${SHU_HOST_TARGET:-host.docker.internal:8000}" \
     "SHU_IMAGES=${SHU_IMAGES:-/output/images}" \
@@ -148,24 +203,39 @@ printf -v DRIVER_COMMAND '%q ' env \
     "SHU_SOAK_SECONDS=${SHU_SOAK_SECONDS:-15}" \
     "SHU_E2E_TIMEOUT=${SHU_E2E_TIMEOUT:-180}" \
     "SHU_AGENT_REQUIRED=${SHU_AGENT_REQUIRED:-1}" \
+    "SHU_THREE_ONLY=$THREE_ONLY" \
     "SHU_RESTART_CHECKS=${SHU_RESTART_CHECKS:-0}" \
     "SHU_RESTART_SERVICE=${SHU_RESTART_SERVICE:-0}" \
     "SHU_GUEST_DIAGNOSTICS_PATH=${SHU_GUEST_DIAGNOSTICS_PATH:-/run/xuanji/diagnostics.json}"
 for instance in 1 2; do
     for option in SERIAL QMP VNC; do
         variable="SHU_QEMU_${instance}_${option}"
-        if [[ -v "$variable" ]]; then
+        # bash 3.2 兼容（macOS 系统 bash 无 [[ -v ]]）：间接展开判 set
+        if [ -n "${!variable+x}" ]; then
             printf -v argument '%q ' "$variable=${!variable}"
             DRIVER_COMMAND+="$argument"
         fi
     done
 done
+# 加速/资源档位（可选）：Linux CI 用 SHU_QEMU_ACCEL=kvm；TCG 下可降 smp
+# 减少多 VM 争抢。仅在显式设置时透传，默认仍为验收基线 tcg/4/1024。
+for variable in SHU_QEMU_ACCEL SHU_QEMU_SMP SHU_QEMU_MEMORY_MIB; do
+    if [ -n "${!variable+x}" ]; then
+        printf -v argument '%q ' "$variable=${!variable}"
+        DRIVER_COMMAND+="$argument"
+    fi
+done
 DRIVER_COMMAND+='python3 /work/scripts/e2e-shu-driver.py'
 printf '>>> 双 QEMU 验收启动；日志：%s/driver.log\n' "$ARTIFACTS"
 CONTAINER_STARTED=1
+# Linux 宿主存在 /dev/kvm 时透传，配合 SHU_QEMU_ACCEL=kvm 才能生效；
+# macOS 无嵌套 KVM，保持空数组（bash 3.2 下用 + 展开规避 set -u）。
+KVM_ARGS=()
+[ -e /dev/kvm ] && KVM_ARGS=(--device /dev/kvm)
 # Run the inspected immutable ID, not a mutable tag or implicit build path.
 docker run --pull=never --rm --init --name "$CONTAINER_NAME" \
     --add-host=host.docker.internal:host-gateway \
+    ${KVM_ARGS[@]+"${KVM_ARGS[@]}"} \
     -e FORCE_UNSAFE_CONFIGURE=1 -v "$ROOT":/work \
     -v "${OUTPUT_VOLUME:-xuanji-output}":/output -w /work \
     "$DOCKER_IMAGE_ID" bash -c "$DRIVER_COMMAND" \
@@ -192,7 +262,7 @@ if (( rc != 0 )); then
     exit "$rc"
 fi
 # 不再沿用单设备 display=off 终态断言；以驱动完整结构化报告为准。
-python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" <<'PY'
+python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" "$THREE_ONLY" <<'PY'
 import hashlib
 import json
 import sys
@@ -205,6 +275,22 @@ assert report["resolution"] == spec["resolution"]
 assert report["provenance"]["spec"]["sha256"] == hashlib.sha256(
     Path(sys.argv[2]).read_bytes()).hexdigest()
 assert report["manifest_validation"]["result"] in {"passed", "not_requested"}
+mode = sys.argv[3] if len(sys.argv) > 3 else "0"
+if mode == "1":
+    # 单 QEMU、单一目的：three.js 引擎/样机/PageView/拖动 的视觉验证。
+    assert len(report["devices"]) == 1
+    three = report["three_surface"]
+    assert three["engine"]["revision"] == "170"
+    assert len(three["engine"]["sha256"]) == 64
+    assert three["colorful_pixel_ratio"] > 0.005
+    for key in ("screenshot", "dragged_screenshot"):
+        assert (Path(sys.argv[1]).parent / three[key]).is_file(), key
+    assert report["raster_checks"]
+    for item in report["raster_checks"]:
+        assert item["result"] == "passed" and item["consecutive_frames"] >= 3
+    print(f"three-only PASS：全息样机 {three['screenshot']} -> {three['dragged_screenshot']}"
+          f"（colorful={three['colorful_pixel_ratio']}）")
+    raise SystemExit(0)
 assert len(report["devices"]) == 2
 assert len({device["device_id"] for device in report["devices"]}) == 2
 assert all(device["font_coverage"]["subset_absent"] is True

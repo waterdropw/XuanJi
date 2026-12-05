@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<!-- 璇玑 G0 能力探测页：WebGL1/2 上下文、GPU/渲染路径、关键扩展、着色器编译、
+     帧时间与指针交互。零依赖，可由宿主收集器（g0webgl.collector）托管，也可
+     直接放入端侧 httpd 目录静态加载。
+
+     用法（宿主机直开）：
+       http://127.0.0.1:8899/probe.html?report=http://127.0.0.1:8899/report
+     用法（QEMU 端侧，user 网络下 10.0.2.2 即宿主 loopback）：
+       设备浏览器打开 http://10.0.2.2:8899/probe.html?report=http://10.0.2.2:8899/report
+
+     结果出口：
+       * 屏幕中文摘要（供 monitor 截屏 / 人工判读）
+       * console: G0_PROBE_DONE / G0_PROBE_RESULT:<json>
+       * window.__G0_PROBE_RESULT（自动化取值）
+       * POST JSON 到 ?report= 指定的收集端点 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>璇玑 G0 · WebGL 能力探测</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0f14; color: #d7e2ee;
+               font: 14px/1.5 "Noto Sans CJK SC", "WenQuanYi Zen Hei", sans-serif; }
+  header { padding: 12px 18px; border-bottom: 1px solid #1d2833; }
+  header h1 { font-size: 18px; margin: 0 0 4px; color: #8fd0ff; }
+  header .state { font-size: 13px; color: #7f95ab; }
+  #summary { padding: 10px 18px; }
+  #summary table { border-collapse: collapse; }
+  #summary td { padding: 3px 14px 3px 0; vertical-align: top; }
+  #summary td.k { color: #7f95ab; white-space: nowrap; }
+  .ok  { color: #6fe0a8; }
+  .bad { color: #ff8f7a; }
+  .warn{ color: #ffd27a; }
+  #stage { padding: 6px 18px 14px; }
+  canvas { display: block; background: #101821; border: 1px solid #223141;
+           touch-action: none; }
+  #hint { color: #7f95ab; font-size: 12px; padding: 4px 18px 14px; }
+  #raw { margin: 0 18px 24px; padding: 10px; background: #0e141b;
+         border: 1px solid #1d2833; font: 11px/1.4 ui-monospace, monospace;
+         color: #9fb3c8; max-height: 240px; overflow: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body data-state="running">
+<header>
+  <h1>璇玑 G0 · WebGL 能力探测</h1>
+  <div class="state" id="state">探测中……</div>
+</header>
+<div id="summary"></div>
+<div id="stage"><canvas id="bench" width="480" height="270"></canvas></div>
+<div id="hint">用手指/指针按住画面拖动可旋转三角形——验证触控/指针到渲染的交互链路。</div>
+<pre id="raw">完整 JSON 探测完成后显示在此。</pre>
+<script>
+(function () {
+  "use strict";
+
+  var PROBE_VER = 1;
+  var BENCH_FRAMES = 180;
+  // 上报截止：即使基准循环拿不到 requestAnimationFrame（离屏/驱动停帧），
+  // 也在截止时上报已采集的上下文/扩展/着色器能力。?deadline=<ms> 可覆盖，
+  // <=0 关闭；正式基准建议不设或在快速路径上放宽。
+  var PROBE_DEADLINE_MS = 30000;
+  (function () {
+    var q = new URLSearchParams(location.search).get("deadline");
+    if (q !== null && q !== "" && !isNaN(parseInt(q, 10))) {
+      PROBE_DEADLINE_MS = parseInt(q, 10);
+    }
+  })();
+  // ?inputwait=<ms>：基准完成后若尚未观测到指针事件，推迟上报等待交互
+  // （自动化经 QMP 注入拖动时保证事件落在窗口内；0 = 不等待，原行为）。
+  var INPUT_WAIT_MS = 0;
+  (function () {
+    var q = new URLSearchParams(location.search).get("inputwait");
+    if (q !== null && q !== "" && !isNaN(parseInt(q, 10))) {
+      INPUT_WAIT_MS = Math.max(0, parseInt(q, 10));
+    }
+  })();
+  var published = false;
+
+  var result = {
+    probe_ver: PROBE_VER,
+    generated_at: null,
+    user_agent: navigator.userAgent,
+    screen: { width: screen.width, height: screen.height,
+              dpr: window.devicePixelRatio || 1 },
+    webgl1: null,
+    webgl2: null,
+    benchmark: null,
+    input: { pointer_events: 0, observed: false },
+    context_loss: { lost: 0, restored: 0 },
+    timing: { page_start_ms: performance.now(), first_frame_ms: null,
+              probe_done_ms: null },
+    report_upload: null
+  };
+
+  // 需要采样的上限参数；单项失败不影响整体（不同版本参数集不同）
+  var LIMITS = [
+    "MAX_TEXTURE_SIZE", "MAX_RENDERBUFFER_SIZE", "MAX_VIEWPORT_DIMS",
+    "MAX_VERTEX_ATTRIBS", "MAX_VERTEX_UNIFORM_VECTORS",
+    "MAX_VARYING_VECTORS", "MAX_VARYING_COMPONENTS",
+    "MAX_TEXTURE_IMAGE_UNITS", "MAX_COMBINED_TEXTURE_IMAGE_UNITS",
+    "MAX_VERTEX_TEXTURE_IMAGE_UNITS", "MAX_FRAGMENT_UNIFORM_VECTORS",
+    "ALIASED_LINE_WIDTH_RANGE", "ALIASED_POINT_SIZE_RANGE"
+  ];
+
+  // 关键扩展：对生成式 Web 场景有直接影响的清单
+  var KEY_EXTENSIONS = [
+    "OES_element_index_uint", "OES_texture_float", "OES_standard_derivatives",
+    "OES_vertex_array_object", "ANGLE_instanced_arrays",
+    "EXT_texture_filter_anisotropic", "EXT_color_buffer_float",
+    "EXT_color_buffer_half_float", "EXT_blend_minmax", "EXT_frag_depth",
+    "WEBGL_debug_renderer_info", "WEBGL_lose_context"
+  ];
+
+  var VS_100 = [
+    "attribute vec2 a_pos;",
+    "uniform float u_angle;",
+    "void main() {",
+    "  float c = cos(u_angle), s = sin(u_angle);",
+    "  vec2 p = vec2(a_pos.x * c - a_pos.y * s, a_pos.x * s + a_pos.y * c);",
+    "  gl_Position = vec4(p, 0.0, 1.0);",
+    "}"
+  ].join("\n");
+
+  var FS_100 = [
+    "precision mediump float;",
+    "void main() { gl_FragColor = vec4(0.35, 0.68, 0.95, 1.0); }"
+  ].join("\n");
+
+  var VS_300 = [
+    "#version 300 es",
+    "in vec2 a_pos;",
+    "uniform float u_angle;",
+    "out vec2 v_pos;",
+    "void main() {",
+    "  float c = cos(u_angle), s = sin(u_angle);",
+    "  vec2 p = vec2(a_pos.x * c - a_pos.y * s, a_pos.x * s + a_pos.y * c);",
+    "  v_pos = p;",
+    "  gl_Position = vec4(p, 0.0, 1.0);",
+    "}"
+  ].join("\n");
+
+  var FS_300 = [
+    "#version 300 es",
+    "precision mediump float;",
+    "in vec2 v_pos;",
+    "out vec4 out_color;",
+    "void main() { out_color = vec4(0.35, 0.68, 0.95, 1.0); }"
+  ].join("\n");
+
+  function compileTest(gl, vsSrc, fsSrc) {
+    function shader(type, src) {
+      var s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        var log = gl.getShaderInfoLog(s);
+        gl.deleteShader(s);
+        throw new Error("compile: " + log);
+      }
+      return s;
+    }
+    try {
+      var p = gl.createProgram();
+      var v = shader(gl.VERTEX_SHADER, vsSrc);
+      var f = shader(gl.FRAGMENT_SHADER, fsSrc);
+      gl.attachShader(p, v);
+      gl.attachShader(p, f);
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+        throw new Error("link: " + gl.getProgramInfoLog(p));
+      }
+      gl.deleteProgram(p);
+      gl.deleteShader(v);
+      gl.deleteShader(f);
+      return "ok";
+    } catch (e) {
+      return "fail: " + String(e && e.message || e).slice(0, 400);
+    }
+  }
+
+  function param(gl, name) {
+    try {
+      var v = gl.getParameter(gl[name]);
+      if (v && typeof v === "object") return Array.from(v);
+      return v;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function probe(version) {
+    var canvas = document.createElement("canvas");
+    var attrs = { alpha: false, antialias: true, depth: true };
+    var gl = canvas.getContext(version === 2 ? "webgl2" : "webgl", attrs) ||
+             (version === 1 && canvas.getContext("experimental-webgl", attrs));
+    if (!gl) return { available: false };
+
+    var allExts = gl.getSupportedExtensions() || [];
+    gl.getExtension("WEBGL_lose_context");
+    var dbg = gl.getExtension("WEBGL_debug_renderer_info");
+
+    var limits = {};
+    LIMITS.forEach(function (name) {
+      var v = param(gl, name);
+      if (v !== null && v !== undefined) limits[name] = v;
+    });
+
+    var out = {
+      available: true,
+      version: String(gl.getParameter(gl.VERSION) || ""),
+      shading_language: String(gl.getParameter(gl.SHADING_LANGUAGE_VERSION) || ""),
+      vendor: String(gl.getParameter(gl.VENDOR) || ""),
+      renderer: String(gl.getParameter(gl.RENDERER) || ""),
+      unmasked_vendor: dbg ? String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL)) : null,
+      unmasked_renderer: dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : null,
+      extensions: allExts,
+      key_extensions: KEY_EXTENSIONS.filter(function (n) {
+        return allExts.indexOf(n) !== -1;
+      }),
+      limits: limits,
+      shaders: {}
+    };
+    out.shaders[version === 2 ? "es_300_triangle" : "es_100_triangle"] =
+      compileTest(gl,
+        version === 2 ? VS_300 : VS_100,
+        version === 2 ? FS_300 : FS_100);
+    return out;
+  }
+
+  // 基准与交互：优先 WebGL2，回退 WebGL1
+  var benchCanvas = document.getElementById("bench");
+  var bench = probeContextFor(benchCanvas);
+
+  function probeContextFor(canvas) {
+    return canvas.getContext("webgl2", { alpha: false, antialias: true }) ||
+           canvas.getContext("webgl", { alpha: false, antialias: true }) ||
+           canvas.getContext("experimental-webgl", { alpha: false, antialias: true });
+  }
+
+  function buildProgram(gl) {
+    var isGL2 = (typeof WebGL2RenderingContext !== "undefined") &&
+                (gl instanceof WebGL2RenderingContext);
+    var vs = compileShader(gl, gl.VERTEX_SHADER, isGL2 ? VS_300 : VS_100);
+    var fs = compileShader(gl, gl.FRAGMENT_SHADER, isGL2 ? FS_300 : FS_100);
+    var p = gl.createProgram();
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    return { program: p, isGL2: isGL2 };
+  }
+
+  function compileShader(gl, type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    return s;
+  }
+
+  function benchmark(gl) {
+    var built = buildProgram(gl);
+    var prog = built.program;
+    var isGL2 = built.isGL2;
+    gl.useProgram(prog);
+
+    // 三角形顶点：单位圆内等边三角形
+    var verts = new Float32Array([0.0, 0.8, -0.7, -0.6, 0.7, -0.6]);
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+    var aPos = gl.getAttribLocation(prog, "a_pos");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    var uAngle = gl.getUniformLocation(prog, "u_angle");
+
+    var times = [];
+    var angle = 0;
+    var rafFallback = false;
+
+    function drawFrame(now) {
+      gl.viewport(0, 0, benchCanvas.width, benchCanvas.height);
+      gl.clearColor(0.06, 0.09, 0.13, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform1f(uAngle, angle);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      times.push(performance.now());
+    }
+
+    return new Promise(function (resolve) {
+      // rAF 依赖显示呈现（page flip）事件；virgl/DRM 下首个 flip 失败时
+      // rAF 可能永远不触发。1.5s 后仍未出帧则改用定时器推进，保证基准
+      // 能结束——此时帧间隔测量的是 WebGL 提交/回读时间，而非 vsync 对齐。
+      var generation = 0;
+      var rafAlive = true;
+      var lastProgress = performance.now();
+      function loop(myGeneration) {
+        if (myGeneration !== generation) return;
+        if (times.length === 0) {
+          result.timing.first_frame_ms = performance.now() - result.timing.page_start_ms;
+        }
+        angle += 0.02;
+        drawFrame(performance.now());
+        lastProgress = performance.now();
+        if (times.length >= BENCH_FRAMES) {
+          resolve(times);
+          return;
+        }
+        generation += 1;
+        var next = generation;
+        if (rafAlive) {
+          requestAnimationFrame(function () { loop(next); });
+        } else {
+          setTimeout(function () { loop(next); }, 0);
+        }
+      }
+      generation += 1;
+      var firstGeneration = generation;
+      requestAnimationFrame(function () { loop(firstGeneration); });
+      // rAF 可能停摆（page flip 失败/合成器卡顿）：3s 无新帧即切定时器。
+      var watchdog = setInterval(function () {
+        if (times.length >= BENCH_FRAMES) {
+          clearInterval(watchdog);
+          return;
+        }
+        if (rafAlive && performance.now() - lastProgress > 3000) {
+          rafAlive = false;
+          rafFallback = true;
+          clearInterval(watchdog);
+          generation += 1;
+          var fallbackGeneration = generation;
+          loop(fallbackGeneration);
+        }
+      }, 500);
+    }).then(function (frames) {
+      var deltas = [];
+      for (var i = 1; i < frames.length; i++) {
+        deltas.push(frames[i] - frames[i - 1]);
+      }
+      deltas.sort(function (a, b) { return a - b; });
+      function pct(p) {
+        return deltas.length
+          ? round2(deltas[Math.min(deltas.length - 1, Math.floor(p * (deltas.length - 1)))])
+          : null;
+      }
+      var sum = deltas.reduce(function (a, b) { return a + b; }, 0);
+      var avg = deltas.length ? sum / deltas.length : null;
+      return {
+        context: isGL2 ? "webgl2" : "webgl1",
+        requested_frames: BENCH_FRAMES,
+        captured_frames: deltas.length + 1,
+        avg_frame_ms: avg === null ? null : round2(avg),
+        median_frame_ms: pct(0.5),
+        p95_frame_ms: pct(0.95),
+        fps: avg ? round2(1000 / avg) : null,
+        raf_fallback: rafFallback
+      };
+    });
+  }
+
+  function round2(v) { return Math.round(v * 100) / 100; }
+
+  // 指针/触控交互：拖动旋转 + 计数。监听挂在 document 上——自动化经 QMP
+  // 注入的拖动落点由合成画面布局决定，不要求精确命中 canvas；在 canvas 上
+  // 手动拖动旋转的行为不变。
+  var dragging = false;
+  var lastX = 0;
+  var benchAngle = 0;
+  var inputWaitWake = null;
+
+  function onDown(e) {
+    dragging = true;
+    lastX = e.clientX;
+    result.input.pointer_events += 1;
+    if (inputWaitWake) {
+      var wake = inputWaitWake;
+      inputWaitWake = null;
+      wake();
+    }
+    e.preventDefault();
+  }
+  function onMove(e) {
+    if (!dragging) return;
+    benchAngle += (e.clientX - lastX) * 0.01;
+    lastX = e.clientX;
+    result.input.pointer_events += 1;
+    e.preventDefault();
+  }
+  function onUp() { dragging = false; }
+
+  document.addEventListener("pointerdown", onDown);
+  document.addEventListener("pointermove", onMove);
+  document.addEventListener("pointerup", onUp);
+  document.addEventListener("pointercancel", onUp);
+  benchCanvas.addEventListener("webglcontextlost", function (e) {
+    e.preventDefault();
+    result.context_loss.lost += 1;
+  }, false);
+  benchCanvas.addEventListener("webglcontextrestored", function () {
+    result.context_loss.restored += 1;
+  }, false);
+
+  function classify() {
+    var w1 = result.webgl1, w2 = result.webgl2;
+    var best = (w2 && w2.available) ? w2 : w1;
+    var shaderOk = !!(best && best.available &&
+      Object.keys(best.shaders).some(function (k) {
+        return best.shaders[k] === "ok";
+      }));
+    return {
+      hasContext: !!(best && best.available),
+      which: (w2 && w2.available) ? "WebGL2" : (w1 && w1.available ? "WebGL1" : "无"),
+      shaderOk: shaderOk,
+      gpuPath: (best && best.unmasked_renderer) || (best && best.renderer) || "未知",
+      benchOk: !!(result.benchmark && result.benchmark.fps)
+    };
+  }
+
+  function renderSummary(c) {
+    var rows = [
+      ["WebGL 上下文", c.which, c.hasContext],
+      ["着色器编译/链接", c.shaderOk ? "通过" : "失败", c.shaderOk],
+      ["渲染路径（renderer）", c.gpuPath, true],
+      ["帧采样", result.benchmark
+        ? result.benchmark.captured_frames + " 帧，p95 " + result.benchmark.p95_frame_ms +
+          " ms（≈" + result.benchmark.fps + " fps）"
+        : "未完成", c.benchOk],
+      ["首帧耗时", result.timing.first_frame_ms !== null
+        ? round2(result.timing.first_frame_ms) + " ms" : "未完成", true],
+      ["指针交互", result.input.observed
+        ? "已观测（" + result.input.pointer_events + " 个事件）" : "未观测", true],
+      ["上下文丢失", result.context_loss.lost + " 次 / 恢复 " +
+        result.context_loss.restored + " 次",
+        result.context_loss.lost === 0]
+    ];
+    var html = "<table>";
+    rows.forEach(function (r) {
+      html += "<tr><td class='k'>" + r[0] + "</td><td class='" +
+        (r[2] ? "ok" : "bad") + "'>" + r[1] + "</td></tr>";
+    });
+    html += "</table>";
+    document.getElementById("summary").innerHTML = html;
+    document.getElementById("raw").textContent = JSON.stringify(result, null, 2);
+    document.getElementById("state").textContent = c.hasContext && c.shaderOk
+      ? "探测完成：" + c.which + " 可用，渲染路径 = " + c.gpuPath
+      : "探测完成：存在失败项（见上表红字）";
+  }
+
+  function publish(c) {
+    if (published) return;
+    published = true;
+    result.generated_at = new Date().toISOString();
+    result.timing.probe_done_ms = performance.now() - result.timing.page_start_ms;
+    renderSummary(c);
+    var ok = c.hasContext && c.shaderOk && c.benchOk;
+    document.body.dataset.state = ok ? "done" : "done-failed";
+    document.title = ok ? "G0 OK" : "G0 FAIL";
+    console.log("G0_PROBE_DONE");
+    console.log("G0_PROBE_RESULT:" + JSON.stringify(result));
+    window.__G0_PROBE_RESULT = result;
+
+    var report = new URLSearchParams(location.search).get("report");
+    if (report) {
+      fetch(report, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(result)
+      }).then(function (resp) {
+        result.report_upload = resp.ok ? "uploaded" : "http_" + resp.status;
+        console.log("G0_PROBE_REPORT:" + result.report_upload);
+      }).catch(function (e) {
+        result.report_upload = "error:" + String(e).slice(0, 120);
+        console.log("G0_PROBE_REPORT:" + result.report_upload);
+      });
+    } else {
+      result.report_upload = "no_report_url";
+    }
+  }
+
+  // 主流程
+  function publishNow() {
+    result.input.observed = result.input.pointer_events > 0;
+    publish(classify());
+  }
+  // 基准结束后：inputwait>0 且尚无指针事件时，推迟上报等待交互注入
+  function finishWithInputWait() {
+    if (INPUT_WAIT_MS > 0 && result.input.pointer_events === 0) {
+      console.log("G0_PROBE_INPUT_WAIT");
+      var timer = setTimeout(function () {
+        inputWaitWake = null;
+        publishNow();
+      }, INPUT_WAIT_MS);
+      inputWaitWake = function () {
+        clearTimeout(timer);
+        publishNow();
+      };
+      return;
+    }
+    publishNow();
+  }
+  if (PROBE_DEADLINE_MS > 0) {
+    setTimeout(function () {
+      if (!published) {
+        console.log("G0_PROBE_DEADLINE");
+        publish(classify());
+      }
+    }, PROBE_DEADLINE_MS);
+  }
+  try {
+    result.webgl1 = probe(1);
+    result.webgl2 = probe(2);
+    if (bench) {
+      benchmark(bench).then(function (bm) {
+        result.benchmark = bm;
+        finishWithInputWait();
+      });
+    } else {
+      result.benchmark = { context: null, requested_frames: BENCH_FRAMES,
+                           captured_frames: 0, avg_frame_ms: null,
+                           median_frame_ms: null, p95_frame_ms: null, fps: null };
+      publishNow();
+    }
+  } catch (e) {
+    result.probe_error = String(e && e.message || e);
+    document.getElementById("state").textContent = "探针异常：" + result.probe_error;
+    document.body.dataset.state = "done-failed";
+    document.title = "G0 FAIL";
+    console.log("G0_PROBE_RESULT:" + JSON.stringify(result));
+    window.__G0_PROBE_RESULT = result;
+    publish(classify());
+  }
+})();
+</script>
+</body>
+</html>

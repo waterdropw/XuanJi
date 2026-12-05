@@ -105,9 +105,11 @@ run_in_container() {
     local name_args=()
     [ -n "${CONTAINER_NAME:-}" ] && name_args=(--name "$CONTAINER_NAME")
     # shellcheck disable=SC2086
-    docker run --rm $it --init "${name_args[@]}" \
+    # ${arr[@]+...}：macOS 自带 bash 3.2 在 set -u 下禁止展开空数组
+    docker run --rm $it --init ${name_args[@]+"${name_args[@]}"} \
         --add-host=host.docker.internal:host-gateway \
         -e FORCE_UNSAFE_CONFIGURE=1 \
+        -e QEMU_GL -e QEMU_GL_DISPLAY -e QEMU_VNC -e QEMU_SERIAL \
         -v "$PWD":/work \
         -v "$OUTPUT_VOLUME":"$O_DIR" \
         -w /work \

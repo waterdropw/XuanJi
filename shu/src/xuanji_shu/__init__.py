@@ -3,6 +3,8 @@
 from xuanji_shu.contracts import (
     AgentDecision,
     AgentRequest,
+    ArtifactRef,
+    ArtifactRequest,
     DeviceHello,
     InputEvent,
     SurfaceAck,
@@ -13,6 +15,8 @@ from xuanji_shu.contracts import (
 __all__ = [
     "AgentDecision",
     "AgentRequest",
+    "ArtifactRef",
+    "ArtifactRequest",
     "DeviceHello",
     "InputEvent",
     "SurfaceAck",

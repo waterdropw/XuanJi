@@ -37,11 +37,27 @@ class InputEvent(BaseModel):
     text: str = Field(min_length=1)
 
 
+class ArtifactRef(BaseModel):
+    """页面制品引用：契约只传引用（id/版本/完整性），不传代码内容。"""
+
+    artifact_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")
+    version: int = Field(ge=1)
+    integrity: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ArtifactRequest(BaseModel):
+    """决策请求展示某个版本化页面制品（§10.2 展示层产物）。"""
+
+    artifact: ArtifactRef
+
+
 class AgentRequest(BaseModel):
     session_id: str
     run_id: str
     device_id: str
     text: str
+    contract_ver: int = Field(default=1, ge=1)
+    agent_capabilities: list[str] = []
     allowed_tools: list[str] = []
     ui_catalog: list[str] = ["TextPanel", "Column", "Text", "Button"]
 
@@ -49,10 +65,12 @@ class AgentRequest(BaseModel):
 class AgentDecision(BaseModel):
     session_id: str
     run_id: str
+    contract_ver: int = Field(default=1, ge=1)
     message: str
     ui_intent: dict[str, Any]
     presentation_request: dict[str, Any] | None = None
     action_request: dict[str, Any] | None = None
+    artifact_request: ArtifactRequest | None = None
 
 
 class UiIntent(BaseModel):

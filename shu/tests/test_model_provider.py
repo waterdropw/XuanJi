@@ -765,6 +765,10 @@ _ALL_CREDENTIAL_VARS = (
     "XUANJI_OPENAI_API_KEY",
     "OPENAI_API_KEY",
     "XUANJI_GENESIS_CONFIG",
+    # Endpoint/model selectors are cleared too: developer shells inherit
+    # Claude Code's ANTHROPIC_* environment (e.g. a DeepSeek gateway).
+    "ANTHROPIC_BASE_URL", "XUANJI_ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL", "XUANJI_ANTHROPIC_MODEL",
 )
 
 
@@ -807,6 +811,22 @@ def test_provider_from_env_reads_standard_fallback_names(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-standard")
     assert isinstance(provider_from_env(), AnthropicProvider)
+
+
+def test_provider_from_env_reads_claude_code_endpoint_and_model(monkeypatch):
+    """复用 Claude Code 的 ANTHROPIC_BASE_URL/ANTHROPIC_MODEL（如 DeepSeek）。"""
+    for var in _ALL_CREDENTIAL_VARS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic")
+    monkeypatch.setenv("ANTHROPIC_MODEL", "deepseek-flash")
+    provider = provider_from_env()
+    assert isinstance(provider, AnthropicProvider)
+    assert provider.base_url == "https://api.deepseek.com/anthropic"
+    assert provider.model == "deepseek-flash"
+    # XUANJI_* 显式配置优先于标准名
+    monkeypatch.setenv("XUANJI_ANTHROPIC_MODEL", "deepseek-v4-pro")
+    assert provider_from_env().model == "deepseek-v4-pro"
 
 
 def test_provider_from_env_builds_anthropic_from_auth_token(monkeypatch):
@@ -1086,6 +1106,24 @@ async def test_total_deadline_and_cancel_reach_transport_and_release_slot(kind, 
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", _PROVIDER_KINDS)
+async def test_non_200_logs_status_only_provider_failure(kind, caplog):
+    """e2e 以该行认定“真实 provider 失败”，只记状态码、不泄漏内容。"""
+    provider = kind(
+        api_key="marker-secret",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(403, text="private-provider-body")),
+    )
+    with pytest.raises(AgentUnavailable):
+        await provider.decide(make_request("private-user-text"))
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert f"model provider {kind.__name__} request failed with HTTP403" in logs
+    assert "marker-secret" not in logs and "private-user-text" not in logs
+    assert "private-provider-body" not in logs
+    await provider.aclose()
 
 
 @pytest.mark.asyncio

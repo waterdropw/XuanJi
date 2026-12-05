@@ -105,10 +105,24 @@ for rnode in /sys/class/drm/renderD[0-9]*; do
     fi
 done
 case "$RENDER_DRIVER" in
-    virtio_gpu | virtio-* | "")
+    virtio_gpu | virtio-*)
+        # QEMU_GL=1 时 run-qemu.sh 在 cmdline 注入 xuanji.gl=virgl，
+        # 表示 virtio-gpu 带 virgl 3D 能力：保留 Mesa virgl 驱动
+        # （DRI 名 virtio_gpu），不能压成 swrast。
+        if grep -q 'xuanji.gl=virgl' /proc/cmdline 2>/dev/null; then
+            unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER
+            export MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu
+            echo "cog-supervisor: 渲染模式=virtio-gpu virgl，DRM 驱动='$RENDER_DRIVER'" >&2
+        else
+            export LIBGL_ALWAYS_SOFTWARE=1
+            export MESA_LOADER_DRIVER_OVERRIDE=swrast
+            echo "cog-supervisor: 渲染模式=软渲染(swrast)，DRM 驱动='$RENDER_DRIVER'" >&2
+        fi
+        ;;
+    "")
         export LIBGL_ALWAYS_SOFTWARE=1
         export MESA_LOADER_DRIVER_OVERRIDE=swrast
-        echo "cog-supervisor: 渲染模式=软渲染(swrast)，DRM 驱动='${RENDER_DRIVER:-无}'" >&2
+        echo "cog-supervisor: 渲染模式=软渲染(swrast)，DRM 驱动='无'" >&2
         ;;
     *)
         echo "cog-supervisor: 渲染模式=硬件加速，DRM 驱动='$RENDER_DRIVER'" >&2
@@ -130,6 +144,8 @@ if [ -f /tmp/xuanji-debug ]; then
     # 进程——渲染进程被自己的日志卡死（e2e 踩坑）。改落 tmpfs 文件，
     # 需要 Cog 日志时直接 cat /tmp/cog.log
     export G_MESSAGES_DEBUG=all
+    # WebKit Console 通道：页面 console.log（如 G0_PROBE_*）落 /tmp/cog.log
+    export WEBKIT_DEBUG=Console
     exec 1>>/tmp/cog.log 2>&1
 fi
 

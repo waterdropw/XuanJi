@@ -4,10 +4,14 @@
 # 用法：
 #   ./scripts/run-qemu.sh [镜像目录]     # 默认 buildroot/output/images
 #
-# 宿主为 Linux 且支持 virgl 时，可加 GL 加速（GPU 渲染路径近似真机）：
-#   QEMU_GL=1 ./scripts/run-qemu.sh
-# macOS 宿主 virgl 支持很弱，默认走 llvmpipe 软件渲染——
-# 页面逻辑可信，性能数字不可信（docs/development.md "只能近似验证的部分"）。
+# GL（virgl）路径：QEMU_GL=1 ./scripts/run-qemu.sh
+#   显示后端自动选择：桌面 → gtk,gl=on；有 render node 的无头 Linux →
+#   egl-headless；其余（含 macOS Docker）→ Xvfb + gtk,gl=on（llvmpipe）。
+#   可用 QEMU_GL_DISPLAY 显式覆盖（如 "gtk,gl=on" / "egl-headless"）。
+# macOS/Docker 没有 GPU 直通：virgl 协议路径真实，但宿主 GL 是 llvmpipe，
+# 页面逻辑可信、性能数字不可信（docs/development.md "只能近似验证的部分"）。
+#
+# 自动化挂串口控制台：QEMU_SERIAL_SOCK=/tmp/serial.sock（G0/e2e 驱动使用）。
 set -euo pipefail
 
 IMAGES="${1:-$(dirname "$0")/../buildroot/output/images}"
@@ -18,7 +22,7 @@ ROOTFS="$IMAGES/rootfs.ext2"
 # AB 模式不依赖直启产物（其自身的产物在下方检查）
 if [ "${XUANJI_AB:-0}" != "1" ]; then
     for f in "$KERNEL" "$ROOTFS"; do
-        [ -f "$f" ] || { echo "缺少镜像：$f（先运行 make build）" >&2; exit 1; }
+        [ -f "$f" ] || { echo "缺少镜像：${f}（先运行 make build）" >&2; exit 1; }
     done
 fi
 
@@ -36,27 +40,72 @@ GPU_ARGS=(-device virtio-gpu-pci)
 #    evdev/libinput → Cog DRM（030 补丁解耦 cursor plane）→ 页面 tap 闭环。
 INPUT_ARGS=(-device virtio-tablet-pci)
 DISPLAY_ARGS=()
-if [ "${QEMU_GL:-0}" = "1" ]; then
-    GPU_ARGS=(-device virtio-gpu-gl-pci -display gtk,gl=on)
+SERIAL_ARGS=()
+QEMU_BIN=(qemu-system-aarch64)
+KERNEL_APPEND_EXTRA=""
+
+# 串口：显式 UNIX socket（自动化驱动挂控制台）优先，其次 QEMU_SERIAL=1 打 stdio。
+# 不在这里追加 display——显示后端由下方分支统一决定。
+if [ -n "${QEMU_SERIAL_SOCK:-}" ]; then
+    SERIAL_ARGS=(-serial "unix:${QEMU_SERIAL_SOCK},server=on,wait=off")
 elif [ "${QEMU_SERIAL:-0}" = "1" ]; then
-    # 无显示输出，串口控制台打到 stdout——CI 冒烟/无头验证用
-    # （启动日志、S50cog 输出均可直接 grep；退出用 Ctrl-A X）
-    # 注意：headless（-display none）下 usb-tablet 不绑定任何 QemuConsole，
-    # QEMU 6.2 的 input-send-event 会静默丢弃注入事件（e2e 触控注入失败）。
-    # QEMU_VNC=1 时叠加一个 VNC 图形 console（无需客户端连接），输入设备
-    # 绑定到它后注入通路即可工作——e2e-shu.sh 默认启用。
-    DISPLAY_ARGS=(-serial stdio)
-    if [ "${QEMU_VNC:-0}" = "1" ]; then
-        # 叠加 VNC 图形 console：headless（-display none）下 usb-tablet 不绑定
-        # 任何 QemuConsole，QEMU 6.2 的 input-send-event 会静默丢弃注入事件
-        # （e2e 触控注入失败）。VNC 无需客户端连接，e2e-shu.sh 默认启用。
-        DISPLAY_ARGS+=(-vnc :0)
-    else
-        DISPLAY_ARGS+=(-display none)
+    SERIAL_ARGS=(-serial stdio)
+fi
+
+if [ "${QEMU_GL:-0}" = "1" ]; then
+    # virgl 路径：guest Mesa virgl → QEMU virglrenderer → 宿主 GL。
+    # QEMU 要求 GL 设备绑定一个 GL 显示后端：
+    #   * Linux 桌面（有 DISPLAY/WAYLAND_DISPLAY）→ gtk,gl=on
+    #   * 有 DRM render node 的无头 Linux → egl-headless
+    #   * 其余（macOS Docker、无 GPU 容器）→ Xvfb + gtk,gl=on（llvmpipe）
+    # 注意 macOS Docker 的 Docker VM 无 GPU 直通：virgl 协议路径真实，
+    # 但宿主 GL 是 llvmpipe，性能/驱动行为不代表真机（docs/development.md）。
+    GL_DISPLAY="${QEMU_GL_DISPLAY:-auto}"
+    if [ "$GL_DISPLAY" = "auto" ]; then
+        if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+            GL_DISPLAY="gtk,gl=on"
+        elif ls /dev/dri/renderD[0-9]* >/dev/null 2>&1; then
+            GL_DISPLAY="egl-headless"
+        else
+            GL_DISPLAY="gtk,gl=on"
+        fi
+    fi
+    case "$GL_DISPLAY" in
+        gtk*)
+            if [ -z "${DISPLAY:-}" ]; then
+                command -v xvfb-run >/dev/null 2>&1 || {
+                    echo "QEMU_GL=1 需要 GL 显示：无 DISPLAY 且未找到 xvfb-run" >&2
+                    exit 1
+                }
+                QEMU_BIN=(xvfb-run -a qemu-system-aarch64)
+            fi
+            # 驱动自管 Xvfb 时让窗口铺满虚拟屏，便于整屏截图
+            if [ "${QEMU_GL_FULLSCREEN:-0}" = "1" ]; then
+                case ",$GL_DISPLAY," in
+                    *",full-screen="*) ;;
+                    *) GL_DISPLAY="$GL_DISPLAY,full-screen=on" ;;
+                esac
+            fi
+            ;;
+    esac
+    # Xvfb + GTK 时 QEMU 默认设备的 option ROM（efi-virtio.rom）在 Ubuntu
+    # 包里不存在，会直接启动失败；-nodefaults 后所有设备均由下方显式给出。
+    GPU_ARGS=(-nodefaults -device virtio-gpu-gl-pci,romfile=)
+    DISPLAY_ARGS=(-display "$GL_DISPLAY")
+    # guest 侧信号：cog-supervisor 据此保留 virgl，不强制 swrast
+    KERNEL_APPEND_EXTRA=" xuanji.gl=virgl"
+    # QEMU_KERNEL_EXTRA 追加任意内核参数（如 drm.debug=0x1e 诊断 atomic）
+    if [ -n "${QEMU_KERNEL_EXTRA:-}" ]; then
+        KERNEL_APPEND_EXTRA="${KERNEL_APPEND_EXTRA} ${QEMU_KERNEL_EXTRA}"
     fi
 elif [ "${QEMU_VNC:-0}" = "1" ]; then
     # 无头环境（Docker 容器）：画面经 VNC 输出，客户端连 :5900
     DISPLAY_ARGS=(-vnc :0)
+elif [ "${QEMU_SERIAL:-0}" = "1" ] || [ -n "${QEMU_SERIAL_SOCK:-}" ]; then
+    # 无显示输出：CI 冒烟/无头验证用（退出用 Ctrl-A X）
+    # 注意：headless（-display none）下 usb-tablet 不绑定任何 QemuConsole，
+    # QEMU 6.2 的 input-send-event 会静默丢弃注入事件（e2e 触控注入失败）。
+    DISPLAY_ARGS=(-display none)
 fi
 
 # 可选 QEMU monitor：QEMU_MONITOR_SOCK=/tmp/mon.sock 启用（冒烟脚本经
@@ -82,7 +131,7 @@ if [ "${XUANJI_AB:-0}" = "1" ]; then
     AB_DISK="$IMAGES/xuanji-ab.img"
     ENV1="$IMAGES/uboot-env.img"
     for f in "$UBOOT_BIN" "$AB_DISK" "$ENV1"; do
-        [ -f "$f" ] || { echo "缺少 AB 模式产物：$f（先运行 make build）" >&2; exit 1; }
+        [ -f "$f" ] || { echo "缺少 AB 模式产物：${f}（先运行 make build）" >&2; exit 1; }
     done
     AB_ARGS=(
         -drive if=pflash,format=raw,file="$UBOOT_BIN"
@@ -92,15 +141,19 @@ if [ "${XUANJI_AB:-0}" = "1" ]; then
 else
     AB_ARGS=(
         -kernel "$KERNEL"
-        -append "root=/dev/vda ro console=ttyAMA0"
-        -drive file="$ROOTFS",format=raw,if=virtio
+        -append "root=/dev/vda ro console=ttyAMA0${KERNEL_APPEND_EXTRA}"
+        # snapshot=on：guest 写入落到临时快照、退出即弃——交互/冒烟运行常
+        # 以 SIGKILL 收场，直接写会让共享 backing 带上未回放日志，之后
+        # e2e 的 readonly=on 只读挂载无法回放日志而 VFS panic。
+        -drive file="$ROOTFS",format=raw,if=virtio,snapshot=on
     )
 fi
 
-exec qemu-system-aarch64 \
+exec "${QEMU_BIN[@]}" \
     -machine virt -cpu cortex-a57 -smp 4 -m 1024 \
     "${GPU_ARGS[@]}" \
     "${INPUT_ARGS[@]}" \
+    ${SERIAL_ARGS[@]+"${SERIAL_ARGS[@]}"} \
     ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} \
     ${MONITOR_ARGS[@]+"${MONITOR_ARGS[@]}"} \
     ${AB_ARGS[@]+"${AB_ARGS[@]}"} \

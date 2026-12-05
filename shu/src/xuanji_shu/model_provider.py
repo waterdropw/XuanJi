@@ -33,6 +33,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import tomllib
 from typing import Any
 
@@ -40,8 +41,10 @@ import httpx
 from pydantic import ValidationError
 
 from .agent_runtime import AgentUnavailable
-from .contracts import AgentDecision, AgentRequest
+from .artifact_publisher import ArtifactPublishError, ArtifactPublisher
+from .contracts import AgentDecision, AgentRequest, ArtifactRef, ArtifactRequest
 from .ui import build_snapshot, validate_device_ui_tree
+from .web_runtime import threejs
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +54,11 @@ DEFAULT_TIMEOUT_SECONDS = 20.0
 MAX_OUTPUT_TOKENS = 128 * 1024
 DEFAULT_MAX_TOKENS = MAX_OUTPUT_TOKENS
 DEFAULT_MAX_CONCURRENCY = 4
+DEFAULT_PUBLISH_BASE_URL = "http://127.0.0.1:8000"
+# 页面生成能力开关（G1）：仅当请求的 allowed_tools 携带 page.render 时，
+# 模型的 page_draft 才会被发布为版本化制品；未授权时草稿被直接丢弃
+PAGE_RENDER_TOOL = "page.render"
+MAX_PAGE_DRAFT_BYTES = 2 * 1024 * 1024
 
 
 def _validate_timeout(value: float) -> float:
@@ -112,7 +120,22 @@ _SYSTEM_PROMPT = (
     "props.action, presentation_request or action_request. For touch or wake "
     "input, display a short helpful message in a TextPanel, without inventing an action. "
     "No gap, padding, title, label, style or other props are supported. "
-    "Use props.text for all displayed text."
+    "Use props.text for all displayed text. "
+    "Page generation: when allowed_tools contains page.render and the user "
+    "asks for a visual, interactive or richly formatted result (charts, "
+    "3D, animations, dashboards, documents), set page_draft to an object "
+    "with a short title and an html field holding one complete standalone "
+    "HTML document (<!DOCTYPE html>, all CSS and JS inline, no external "
+    "network resources), keep message a one-sentence summary, and keep "
+    "ui_intent a simple TextPanel carrying that summary. Otherwise omit "
+    "page_draft entirely. When allowed_tools lacks page.render you must "
+    "never emit page_draft. When the envelope contains page_engine, any "
+    "3D or WebGL page draft must render with that locked engine: import "
+    "it as an ES module using the exact specifier in page_engine.import "
+    "(a relative URL resolved against the page URL, e.g. write "
+    "await import(<the page_engine.import string>)); that engine module "
+    "is the only permitted external import — every other CSS/JS resource "
+    "stays inline."
 )
 
 # The shared shape both providers constrain the model with: the
@@ -130,19 +153,37 @@ _DECISION_SCHEMA_PROPERTIES: dict[str, Any] = {
     },
     "presentation_request": {"type": ["object", "null"]},
     "action_request": {"type": ["object", "null"]},
+    "page_draft": {
+        "type": ["object", "null"],
+        "description": (
+            "Generated page draft; only when allowed_tools contains "
+            "page.render. Fields: title (string) and html (complete "
+            "standalone HTML document, inline CSS/JS)."
+        ),
+        "properties": {
+            "title": {"type": "string", "maxLength": 200},
+            "html": {"type": "string"},
+        },
+        "additionalProperties": False,
+    },
 }
 _REQUIRED_FIELDS = ["session_id", "run_id", "message", "ui_intent"]
 
 EMIT_DECISION_TOOL_NAME = "emit_decision"
 
 
-def _user_content(request: AgentRequest) -> str:
+def _user_content(
+    request: AgentRequest, engine: dict[str, Any] | None = None,
+) -> str:
     """The JSON envelope the model actually reads the IDs from.
 
     Real-model smoke showed that sending only the raw text leaves the
     model inventing placeholder IDs (session_1/run_1); the envelope puts
     the authoritative session_id/run_id (plus text and, when present,
     allowed_tools and ui_catalog) where the model can quote them.
+
+    ``engine``（page_engine 字段）是锁定三维引擎的生成侧引用：相对
+    import 说明符 + 版本，供 3D 页面草稿使用（见 _engine_envelope）。
     """
     envelope: dict[str, Any] = {
         "session_id": request.session_id,
@@ -153,6 +194,8 @@ def _user_content(request: AgentRequest) -> str:
         envelope["allowed_tools"] = list(request.allowed_tools)
     if request.ui_catalog:
         envelope["ui_catalog"] = list(request.ui_catalog)
+    if engine is not None:
+        envelope["page_engine"] = engine
     return json.dumps(envelope, ensure_ascii=False)
 
 
@@ -284,12 +327,55 @@ class _ModelProvider:
         max_tokens: int = DEFAULT_MAX_TOKENS,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         transport: httpx.AsyncBaseTransport | None = None,
+        publish_base_url: str | None = None,
     ) -> None:
         self.timeout = _validate_timeout(timeout)
         self.max_tokens = _validate_bound(max_tokens, MAX_OUTPUT_TOKENS, "max_tokens")
         self.max_concurrency = _validate_bound(max_concurrency, 32, "max_concurrency")
         self._in_flight = 0
         self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport)
+        # 页面制品发布通道：与模型共用注入的 transport（测试注入一致性），
+        # 生命周期随 provider：aclose 一并释放
+        self._publisher = (
+            ArtifactPublisher(publish_base_url, timeout=self.timeout, transport=transport)
+            if publish_base_url else None
+        )
+        self._engine_ref: dict[str, Any] | None = None
+        self._engine_failed = False
+
+    async def _engine_envelope(self, request: AgentRequest) -> dict[str, Any] | None:
+        """锁定三维引擎的生成侧引用（G0 引擎锁定接入生成通道）。
+
+        page.render 授权时把 vendored Three.js 发布为版本化制品（内容寻址
+        幂等，版本稳定），返回注入 envelope 的相对 import 说明符——页面
+        制品与引擎制品同源于枢 ``/artifacts/``，相对路径与设备可达地址
+        （10.0.2.2 / 局域网 IP）无关。发布失败仅关闭本次引擎能力并降级
+        为纯内联页面，不影响文本决策。
+        """
+        if PAGE_RENDER_TOOL not in request.allowed_tools:
+            return None
+        if self._publisher is None or self._engine_failed:
+            return None
+        if self._engine_ref is None:
+            try:
+                ref = await self._publisher.publish(
+                    threejs.ENGINE_ARTIFACT_ID,
+                    threejs.engine_bytes().decode("utf-8"),
+                    content_type=threejs.ENGINE_CONTENT_TYPE,
+                )
+            except ArtifactPublishError as exc:
+                logger.error(
+                    "engine artifact publish failed (%s); 3D import disabled",
+                    str(exc),
+                )
+                self._engine_failed = True
+                return None
+            self._engine_ref = {
+                "name": "three.js",
+                "revision": threejs.ENGINE_REVISION,
+                "import": f"../{ref['artifact_id']}/v{ref['version']}",
+            }
+        return self._engine_ref
 
     async def decide(self, request: AgentRequest) -> AgentDecision:
         # Atomic on the serving loop: no await between admission and increment.
@@ -328,6 +414,13 @@ class _ModelProvider:
             )
             raise AgentUnavailable("model provider unreachable") from exc
         if response.status_code != 200:
+            # Status-only evidence: the dual-QEMU acceptance verifies a real
+            # provider failure from this line. Never log the endpoint,
+            # headers or response body.
+            logger.error(
+                "model provider %s request failed with HTTP%s",
+                type(self).__name__, response.status_code,
+            )
             raise AgentUnavailable(
                 f"model provider returned HTTP {response.status_code}"
             )
@@ -347,8 +440,11 @@ class _ModelProvider:
         }, sort_keys=True))
         raise AgentUnavailable("model provider response was truncated")
 
-    def _decision(self, payload: Any, request: AgentRequest) -> AgentDecision:
+    async def _decision(self, payload: Any, request: AgentRequest) -> AgentDecision:
         decision = _validated_decision(payload, request)
+        draft = payload.get("page_draft") if isinstance(payload, dict) else None
+        if draft is not None:
+            decision = await self._attach_page_artifact(draft, decision, request)
         # A validated real HTTP response, not an offline runtime echo. Hash the
         # UI for acceptance correlation without logging user/response content.
         ui_hash = hashlib.sha256(json.dumps(
@@ -358,13 +454,51 @@ class _ModelProvider:
         logger.info("model decision verified %s", json.dumps({
             "name": type(self).__name__, "model": self.model,
             "session_id": decision.session_id, "run_id": decision.run_id,
+            "artifact_published": decision.artifact_request is not None,
             "ui_sha256": ui_hash, "http_status": 200,
         }, sort_keys=True))
+        return decision
+
+    async def _attach_page_artifact(
+        self, draft: Any, decision: AgentDecision, request: AgentRequest,
+    ) -> AgentDecision:
+        """把模型页面草稿发布为枢侧版本化制品，并在决策中回引引用。
+
+        任何失败（能力未授权、草稿无效、超尺寸、发布失败）都降级为纯文本
+        决策：页面生成失败不是服务故障，绝不抛 AgentUnavailable。草稿
+        原文只存在于本方法内，不进入 AgentDecision，也不进入日志。
+        """
+        if PAGE_RENDER_TOOL not in request.allowed_tools:
+            logger.info("page draft dropped: %s not granted", PAGE_RENDER_TOOL)
+            return decision
+        html = draft.get("html") if isinstance(draft, dict) else None
+        if not isinstance(html, str) or not html.strip():
+            logger.info("page draft dropped: empty or invalid html")
+            return decision
+        if len(html.encode("utf-8")) > MAX_PAGE_DRAFT_BYTES:
+            logger.info("page draft dropped: exceeds size limit")
+            return decision
+        if self._publisher is None:
+            logger.info("page draft dropped: no artifact publisher configured")
+            return decision
+        safe_run = re.sub(r"[^a-z0-9-]", "", request.run_id.lower())[:32]
+        artifact_id = f"page-{safe_run or 'run'}"
+        try:
+            ref = await self._publisher.publish(artifact_id, html)
+        except ArtifactPublishError as exc:
+            logger.error(
+                "artifact publish failed (%s); degrading to text-only decision",
+                str(exc),
+            )
+            return decision
+        decision.artifact_request = ArtifactRequest(artifact=ArtifactRef(**ref))
         return decision
 
     async def aclose(self) -> None:
         """Release the connection pool and the injected transport."""
         await self._client.aclose()
+        if self._publisher is not None:
+            await self._publisher.aclose()
 
 
 class AnthropicProvider(_ModelProvider):
@@ -389,6 +523,7 @@ class AnthropicProvider(_ModelProvider):
         max_tokens: int = DEFAULT_MAX_TOKENS,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         thinking_disabled: bool = False,
+        publish_base_url: str | None = None,
     ) -> None:
         if (api_key is None) == (auth_token is None):
             raise ValueError(
@@ -399,6 +534,7 @@ class AnthropicProvider(_ModelProvider):
         super().__init__(
             timeout=timeout, transport=transport,
             max_tokens=max_tokens, max_concurrency=max_concurrency,
+            publish_base_url=publish_base_url,
         )
         self._api_key = api_key
         self._auth_token = auth_token
@@ -410,6 +546,7 @@ class AnthropicProvider(_ModelProvider):
         self.thinking_disabled = thinking_disabled
 
     async def _decide(self, request: AgentRequest) -> AgentDecision:
+        engine = await self._engine_envelope(request)
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
@@ -417,7 +554,7 @@ class AnthropicProvider(_ModelProvider):
                 components=", ".join(request.ui_catalog)
             ),
             "messages": [
-                {"role": "user", "content": _user_content(request)}
+                {"role": "user", "content": _user_content(request, engine)}
             ],
             "tools": [_emit_decision_tool(request.ui_catalog)],
             "tool_choice": {
@@ -451,7 +588,7 @@ class AnthropicProvider(_ModelProvider):
             raise AgentUnavailable(
                 "anthropic response must contain exactly one emit_decision tool_use block"
             )
-        return self._decision(decisions[0].get("input"), request)
+        return await self._decision(decisions[0].get("input"), request)
 
 
 class OpenAICompatibleProvider(_ModelProvider):
@@ -467,16 +604,19 @@ class OpenAICompatibleProvider(_ModelProvider):
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+        publish_base_url: str | None = None,
     ) -> None:
         super().__init__(
             timeout=timeout, transport=transport,
             max_tokens=max_tokens, max_concurrency=max_concurrency,
+            publish_base_url=publish_base_url,
         )
         self._api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
 
     async def _decide(self, request: AgentRequest) -> AgentDecision:
+        engine = await self._engine_envelope(request)
         payload = {
             "model": self.model,
             "messages": [
@@ -486,7 +626,7 @@ class OpenAICompatibleProvider(_ModelProvider):
                         components=", ".join(request.ui_catalog)
                     ),
                 },
-                {"role": "user", "content": _user_content(request)},
+                {"role": "user", "content": _user_content(request, engine)},
             ],
             "response_format": DECISION_RESPONSE_FORMAT,
             "max_completion_tokens": self.max_tokens,
@@ -512,7 +652,7 @@ class OpenAICompatibleProvider(_ModelProvider):
             raise AgentUnavailable(
                 "openai-compatible response content is not valid JSON"
             ) from exc
-        return self._decision(decision_payload, request)
+        return await self._decision(decision_payload, request)
 
 
 _TRUE_FLAGS = {"1", "true", "yes", "on"}
@@ -540,7 +680,7 @@ def _parse_env_flag(name: str) -> bool | None:
 
 def _provider_from_genesis(
     config_path: str, transport: httpx.AsyncBaseTransport | None,
-    limits: dict[str, Any],
+    limits: dict[str, Any], publish_base_url: str | None,
 ) -> AnthropicProvider:
     """Explicit opt-in to a local Genesis profile; never discover secrets.
 
@@ -577,7 +717,7 @@ def _provider_from_genesis(
     flag = _parse_env_flag("XUANJI_ANTHROPIC_DISABLE_THINKING")
     return AnthropicProvider(
         auth_token=token, model=model, base_url=base_url, transport=transport,
-        thinking_disabled=bool(flag), **limits,
+        thinking_disabled=bool(flag), publish_base_url=publish_base_url, **limits,
     )
 
 
@@ -600,9 +740,15 @@ def provider_from_env(
     SDK's own ordering. ``transport`` is an injection point for tests.
     """
     limits = _provider_limits_from_env()
+    # 页面制品发布通道（G1）：默认指向本机枢的制品端点；设为空字符串可
+    # 显式禁用（降级为纯文本决策）。发布失败不会影响文本回答。
+    publish_raw = os.environ.get("SHU_ARTIFACT_API_URL", DEFAULT_PUBLISH_BASE_URL)
+    publish_base_url = publish_raw.strip() or None
     genesis_config = os.environ.get("XUANJI_GENESIS_CONFIG")
     if genesis_config:
-        return _provider_from_genesis(genesis_config, transport, limits)
+        return _provider_from_genesis(
+            genesis_config, transport, limits, publish_base_url
+        )
     anthropic_token = os.environ.get(
         "XUANJI_ANTHROPIC_AUTH_TOKEN"
     ) or os.environ.get("ANTHROPIC_AUTH_TOKEN")
@@ -610,9 +756,19 @@ def provider_from_env(
         "XUANJI_ANTHROPIC_API_KEY"
     ) or os.environ.get("ANTHROPIC_API_KEY")
     if anthropic_token or anthropic_key:
-        model = os.environ.get("XUANJI_ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL)
-        base_url = os.environ.get(
-            "XUANJI_ANTHROPIC_BASE_URL", DEFAULT_ANTHROPIC_BASE_URL
+        # Claude Code style configuration sets ANTHROPIC_BASE_URL /
+        # ANTHROPIC_MODEL in the environment (e.g. a DeepSeek gateway);
+        # honour those standard names so the harness reuses the same
+        # provider the developer already runs. XUANJI_* wins when present.
+        model = (
+            os.environ.get("XUANJI_ANTHROPIC_MODEL")
+            or os.environ.get("ANTHROPIC_MODEL")
+            or DEFAULT_ANTHROPIC_MODEL
+        )
+        base_url = (
+            os.environ.get("XUANJI_ANTHROPIC_BASE_URL")
+            or os.environ.get("ANTHROPIC_BASE_URL")
+            or DEFAULT_ANTHROPIC_BASE_URL
         )
         thinking_disabled = bool(
             _parse_env_flag("XUANJI_ANTHROPIC_DISABLE_THINKING")
@@ -623,14 +779,16 @@ def provider_from_env(
                 model=model,
                 base_url=base_url,
                 transport=transport,
-                thinking_disabled=thinking_disabled, **limits,
+                thinking_disabled=thinking_disabled,
+                publish_base_url=publish_base_url, **limits,
             )
         return AnthropicProvider(
             api_key=anthropic_key,
             model=model,
             base_url=base_url,
             transport=transport,
-            thinking_disabled=thinking_disabled, **limits,
+            thinking_disabled=thinking_disabled,
+            publish_base_url=publish_base_url, **limits,
         )
     openai_key = os.environ.get(
         "XUANJI_OPENAI_API_KEY"
@@ -642,6 +800,7 @@ def provider_from_env(
             base_url=os.environ.get(
                 "XUANJI_OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL
             ),
-            transport=transport, **limits,
+            transport=transport,
+            publish_base_url=publish_base_url, **limits,
         )
     return None

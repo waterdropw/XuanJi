@@ -1,0 +1,32 @@
+From: XuanJi <dev@xuanji.local>
+Subject: [PATCH] drm/virtio: allow ARGB8888 on the primary plane
+
+The virtio-gpu primary plane only advertises DRM_FORMAT_HOST_XRGB8888.
+A GL compositor (WPE/Cog over virgl) may hand the first frames to the
+scanout plane as ARGB8888, which the atomic core rejects with EINVAL:
+
+  [PLANE:31:plane-0] invalid pixel format AR24 ... atomic core check failed
+
+The virtio-gpu protocol already supports VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM
+(virtio_gpu_translate_format handles it), and alpha is ignored during
+scanout. Accept ARGB8888 as well so the GL path can present without a
+failed page flip.
+
+---
+ drivers/gpu/drm/virtio/virtgpu_plane.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/gpu/drm/virtio/virtgpu_plane.c b/drivers/gpu/drm/virtio/virtgpu_plane.c
+--- a/drivers/gpu/drm/virtio/virtgpu_plane.c
++++ b/drivers/gpu/drm/virtio/virtgpu_plane.c
+@@ -32,5 +32,10 @@
+ static const uint32_t virtio_gpu_formats[] = {
+ 	DRM_FORMAT_HOST_XRGB8888,
++	/*
++	 * virgl/GL compositors may scan out ARGB8888 frames; the protocol
++	 * supports B8G8R8A8_UNORM and alpha is ignored for scanout.
++	 */
++	DRM_FORMAT_HOST_ARGB8888,
+ };
+
+ static const uint32_t virtio_gpu_cursor_formats[] = {

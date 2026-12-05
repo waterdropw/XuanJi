@@ -29,6 +29,8 @@
   .ui-col { display: flex; flex-direction: column; gap: 2vmin; align-items: center; }
   .ui-btn { color: inherit; background: transparent; font: inherit; font-size: 3.6vmin;
     padding: 1.6vmin 4vmin; border: .3vmin solid rgba(232,228,216,.4); border-radius: 1.5vmin; }
+  .ui-page { width: 84vmin; height: 56vmin; border: .25vmin solid rgba(232,228,216,.3);
+    background: #fff; }
   #diagnostic-controls { position: fixed; right: 2vmin; bottom: 2vmin; z-index: 10; }
   #diagnostic-controls button { font-size: 2.4vmin; padding: 1vmin 2vmin; }
   #blackout { position: fixed; inset: 0; z-index: 2147483647; background: #000;
@@ -63,7 +65,7 @@ var PAGE_ID = window.crypto && typeof window.crypto.randomUUID === 'function' ? 
   : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
 var buttonNodes = Object.create(null);
 var ACTIONS = Object.freeze({ 'counter.increment': 'counter.increment' });
-var COMPONENTS = Object.freeze({ TextPanel: 'ui-panel', Column: 'ui-col', Text: 'ui-text', Button: 'ui-btn' });
+var COMPONENTS = Object.freeze({ TextPanel: 'ui-panel', Column: 'ui-col', Text: 'ui-text', Button: 'ui-btn', PageView: 'ui-page' });
 function record(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
 function uint(v) { return Number.isSafeInteger(v) && v >= 0; }
 function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
@@ -104,21 +106,35 @@ function validateTree(tree) {
     var p = n.props === undefined ? {} : n.props;
     var children = n.children === undefined ? [] : n.children;
     if (!record(p) || !Array.isArray(children) || children.length > MAX_NODES) throw new Error('shape');
+    if (n.component === 'PageView' && children.length > 0) throw new Error('pageview children');
     var props = {};
     Object.keys(p).forEach(function (k) {
-      if (k !== 'text' && !(k === 'action' && n.component === 'Button')) throw new Error('prop');
+      if (k !== 'text' && !(k === 'action' && n.component === 'Button')
+          && !(k === 'src' && n.component === 'PageView')) throw new Error('prop');
       if (typeof p[k] !== 'string' || p[k].length > 8192) throw new Error('prop value');
+      if (k === 'src' && !/^https?:\/\//.test(p[k])) throw new Error('src scheme');
       textBytes += utf8Size(p[k]);
       if (textBytes > 32768) throw new Error('text size');
       if (k === 'action' && !own(ACTIONS, p[k])) throw new Error('unknown action');
       props[k] = p[k];
     });
+    if (n.component === 'PageView' && typeof props.src !== 'string') throw new Error('pageview src');
     return Object.freeze({ component: n.component, props: Object.freeze(props),
       children: Object.freeze(children.map(function (ch) { return visit(ch, depth + 1); })) });
   }
   return visit(tree, 1);
 }
 function buildNode(n, bounds) {
+  if (n.component === 'PageView') {
+    // 生成页面容器：独立 iframe + sandbox（无 allow-same-origin，隔离壳页
+    // 来源）；故障/切换时随 replaceChildren 释放，控制通道不受影响。
+    var frame = document.createElement('iframe');
+    frame.className = COMPONENTS.PageView;
+    frame.src = n.props.src;
+    frame.setAttribute('sandbox', 'allow-scripts allow-pointer-lock');
+    frame.setAttribute('title', 'xuanji-page');
+    return frame;
+  }
   var el = document.createElement(n.component === 'Button' ? 'button' : 'div');
   el.className = COMPONENTS[n.component];
   el.textContent = n.props.text || '';
