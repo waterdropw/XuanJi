@@ -9,7 +9,8 @@
 #   G0_TIMEOUT=240     等待端侧报告的秒数
 #   G0_INPUT=0         关闭 QMP 交互注入（默认 1：注入指针拖动，验收 input.observed）
 #   G0_PAGE=probe|three 页面选择：three = 只加载 three.js 实验样机并截图
-#   G0_THREE_SETTLE=25 three 模式等待渲染的秒数
+#   G0_PAGE_URL=http(s)://… 直接加载任意页面（如枢托管的模型生成制品）并截图/拖动
+#   G0_THREE_SETTLE=25 视觉模式等待渲染的秒数
 #   G0_OUTPUT=DIR      归档目录（默认 output/g0-probe/<UTC 时间戳>）
 #   QEMU_GL_DISPLAY    透传显示后端（gtk,gl=on / egl-headless）
 #   G0_REBUILD_IMAGE=1 强制重建 Docker 构建镜像（Dockerfile 变更后）
@@ -60,6 +61,7 @@ run_docker() {
         "G0_INPUT_ATTEMPTS=${G0_INPUT_ATTEMPTS:-12}"
         "G0_INPUT_INTERVAL=${G0_INPUT_INTERVAL:-1.5}"
         "G0_PAGE=${G0_PAGE:-probe}"
+        "G0_PAGE_URL=${G0_PAGE_URL:-}"
         "G0_THREE_SETTLE=${G0_THREE_SETTLE:-25}"
         "G0_HOST_PLATFORM=$HOST_PLATFORM"
         "G0_HOST_UNAME=$HOST_UNAME"
@@ -106,6 +108,7 @@ run_native() {
         "G0_INPUT_ATTEMPTS=${G0_INPUT_ATTEMPTS:-12}"
         "G0_INPUT_INTERVAL=${G0_INPUT_INTERVAL:-1.5}"
         "G0_PAGE=${G0_PAGE:-probe}"
+        "G0_PAGE_URL=${G0_PAGE_URL:-}"
         "G0_THREE_SETTLE=${G0_THREE_SETTLE:-25}"
         "G0_HOST_PLATFORM=$HOST_PLATFORM"
         "G0_HOST_UNAME=$HOST_UNAME"

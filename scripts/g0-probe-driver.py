@@ -51,8 +51,12 @@ OWNER_GID = int(os.environ.get("G0_GID", "0") or 0)
 COLLECTOR = ROOT / "shu/src/xuanji_shu/web_runtime/g0webgl/collector.py"
 # G0_PAGE=three：同一 GL/QEMU 链路只加载 three.js 实验样机并截图，
 # 不等待探针报告（样机页不上报）。用于“简化为单 QEMU 看效果”的验证。
+# G0_PAGE_URL=<http url>：加载任意外部页面（典型用途：枢托管/模型生成的
+# 页面制品）并截图 + 注入拖动，同样不等待探针报告。
 PAGE = os.environ.get("G0_PAGE", "probe")
+PAGE_URL = os.environ.get("G0_PAGE_URL", "").strip()
 THREE_PAGE = PAGE == "three"
+VISUAL_PAGE = THREE_PAGE or bool(PAGE_URL)
 THREE_SETTLE = float(os.environ.get("G0_THREE_SETTLE", "25"))
 
 STATE = {"serial": None, "qmp": None, "server": None, "thread": None,
@@ -299,6 +303,17 @@ def start_xvfb():
         os.environ["DISPLAY"] = display
         os.environ["QEMU_GL_FULLSCREEN"] = "1"
         STATE["xvfb"] = proc
+        # 无 WM 时 GTK 的 full-screen 不生效，QEMU 窗口停在 640x520，
+        # guest 会选 640x505。matchbox 让窗口铺满 Xvfb 屏，截图即全分辨率。
+        wm = shutil.which("matchbox-window-manager")
+        if wm:
+            state_wm = subprocess.Popen(
+                [wm, "-use_titlebar", "no"],
+                env={**os.environ, "DISPLAY": display},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+            STATE["wm"] = state_wm
+            time.sleep(0.5)
         log(f">>> Xvfb {display}（{XVFB_SCREEN}）")
         return proc, display
     log("!! 无法启动 Xvfb，GL 显示与截图将不可用")
@@ -533,6 +548,10 @@ def main() -> int:
     port = start_collector()
     if THREE_PAGE:
         url = f"http://10.0.2.2:{port}/three.html?spin=0"
+    elif PAGE_URL:
+        if not PAGE_URL.startswith(("http://", "https://")):
+            raise ValueError("G0_PAGE_URL must be an http(s) URL")
+        url = PAGE_URL
     else:
         url = (f"http://10.0.2.2:{port}/probe.html"
                f"?report=http://10.0.2.2:{port}/report&deadline={DEADLINE}")
@@ -584,7 +603,7 @@ def main() -> int:
     }.items():
         _, guest[key] = serial.run(cmd, timeout=45)
 
-    log(f">>> 端侧加载探针：{url}")
+    log(f">>> 端侧加载{'页面' if VISUAL_PAGE else '探针'}：{url}")
     serial.run(f"printf '%s\\n' '{url}' > /tmp/xuanji-url")
     # 调试日志（Cog/WPE GL 错误落 /tmp/cog.log），同时启用 inspector
     serial.run("touch /tmp/xuanji-debug")
@@ -595,9 +614,9 @@ def main() -> int:
     rc, out = serial.run(f"wget -q -T 5 -O- http://10.0.2.2:{port}/health", timeout=30)
     log(f">>> guest→收集器连通性：rc={rc} body={out[:60]!r}")
 
-    if THREE_PAGE:
-        # 只验证 three.js 样机效果：等待首帧上屏 → 截图 → 注入拖动 → 再截图。
-        log(f">>> three.js 样机已加载，等待渲染 {THREE_SETTLE:.0f}s…")
+    if VISUAL_PAGE:
+        # 只验证页面视觉效果：等待首帧上屏 → 截图 → 注入拖动 → 再截图。
+        log(f">>> 页面已加载，等待渲染 {THREE_SETTLE:.0f}s…")
         time.sleep(THREE_SETTLE)
 
         def capture(name):
@@ -611,6 +630,7 @@ def main() -> int:
                     log(f"!! 截图失败：{type(exc).__name__}: {exc}")
             return False
 
+        dragged_name = "three-dragged.png" if THREE_PAGE else "dragged.png"
         shots = []
         if capture("screen.png"):
             shots.append("screen.png")
@@ -621,25 +641,26 @@ def main() -> int:
             qmp.drag(x0, y, x1, y, width, height)
             log(f">>> 注入拖动 ({x0},{y}) -> ({x1},{y})，分辨率 {width}x{height}")
             time.sleep(5)
-            if capture("three-dragged.png"):
-                shots.append("three-dragged.png")
+            if capture(dragged_name):
+                shots.append(dragged_name)
         serial_text = (OUT / "serial.log").read_text(
             encoding="utf-8", errors="replace")
         render = re.search(r"cog-supervisor: 渲染模式=[^\r\n]*", serial_text)
         meta = {
             "schema": 1, "generated_at": started, "finished_at": utc_now(),
-            "page": "three", "url": url, "qemu_gl": GL,
+            "page": "three" if THREE_PAGE else "url", "url": url, "qemu_gl": GL,
             "gl_display": GL_DISPLAY or "auto", "qemu_version": qemu_version(),
             "xvfb_display": xvfb_display,
-            "engine_revision": load_threejs().ENGINE_REVISION,
             "screenshots": shots,
             "guest": {**guest, "supervisor_render":
                       render.group(0) if render else "未捕获"},
         }
+        if THREE_PAGE:
+            meta["engine_revision"] = load_threejs().ENGINE_REVISION
         (OUT / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         chown_tree(OUT)
-        log(f"=== three 样机截图完成：{', '.join(shots) or '无截图'} ===")
+        log(f"=== 页面截图完成：{', '.join(shots) or '无截图'} ===")
         return 0 if shots else 1
 
     log(">>> Cog 已重启，等待探针上报…")
@@ -747,6 +768,12 @@ def cleanup() -> None:
     qmp = STATE.get("qmp")
     if qmp is not None:
         qmp.close()
+    wm = STATE.get("wm")
+    if wm is not None and wm.poll() is None:
+        try:
+            os.killpg(os.getpgid(wm.pid), signal.SIGTERM)
+        except OSError:
+            pass
     xvfb = STATE.get("xvfb")
     if xvfb is not None and xvfb.poll() is None:
         try:

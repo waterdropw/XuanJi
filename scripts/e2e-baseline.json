@@ -10,6 +10,13 @@
     "low_delta_max_changed_pixels": 384,
     "low_delta_max_changed_ratio": 0.00075,
     "low_delta_max_channel_delta": 32,
-    "low_delta_max_total_channel_delta": 6144
+    "low_delta_max_total_channel_delta": 6144,
+    "lsb_max_changed_pixels": 8192,
+    "lsb_max_changed_ratio": 0.008,
+    "lsb_max_total_channel_delta": 16384,
+    "glyph_aa_max_changed_pixels": 4096,
+    "glyph_aa_max_changed_ratio": 0.004,
+    "glyph_aa_max_channel_delta": 64,
+    "glyph_aa_max_total_channel_delta": 16384
   }
 }

@@ -41,6 +41,7 @@ RUN set -e; \
         qemu-system-gui qemu-system-modules-opengl \
         xvfb libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri \
         libgbm1 libgles2 x11-apps netpbm \
+        matchbox-window-manager \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work

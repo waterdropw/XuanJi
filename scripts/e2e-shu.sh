@@ -6,6 +6,10 @@
 #   SHU_QEMU_SMP=N               每台 vCPU 数（TCG 下 2 常比 4 快）
 #   SHU_QEMU_MEMORY_MIB=N        每台内存
 #   SHU_SOAK_SECONDS=0           缩短 soak 迭代
+#   SHU_QEMU_GL=1|0              默认 1：virgl/GLES（WebGL2，3D 验收）；
+#                                0 = 软件渲染（保留给纯协议回归/CI 低配）
+#   SHU_GL_DISPLAY=auto|gtk,gl=on|egl-headless  GL 显示后端（默认自动）
+#   SHU_XVFB_SCREEN=1280x800x24  自管 Xvfb 的屏幕尺寸（须与基线分辨率一致）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd -P)"
@@ -204,6 +208,9 @@ printf -v DRIVER_COMMAND '%q ' env \
     "SHU_E2E_TIMEOUT=${SHU_E2E_TIMEOUT:-180}" \
     "SHU_AGENT_REQUIRED=${SHU_AGENT_REQUIRED:-1}" \
     "SHU_THREE_ONLY=$THREE_ONLY" \
+    "SHU_QEMU_GL=${SHU_QEMU_GL:-1}" \
+    "SHU_GL_DISPLAY=${SHU_GL_DISPLAY:-auto}" \
+    "SHU_XVFB_SCREEN=${SHU_XVFB_SCREEN:-1280x800x24}" \
     "SHU_RESTART_CHECKS=${SHU_RESTART_CHECKS:-0}" \
     "SHU_RESTART_SERVICE=${SHU_RESTART_SERVICE:-0}" \
     "SHU_GUEST_DIAGNOSTICS_PATH=${SHU_GUEST_DIAGNOSTICS_PATH:-/run/xuanji/diagnostics.json}"

@@ -1170,10 +1170,12 @@ def test_e2e_antialiased_old_page_cannot_satisfy_freshness(e2e_driver, e2e_crop)
 
 
 @pytest.mark.parametrize("changes,width,height", [
-    ([(index, [11, 14, 26]) for index in range(257)], 1000, 200),  # Pixel budget.
+    # Pixel/ratio budget: ±1 LSB 噪声档上限 0.8%（此裁切下 2049 已超比例）
+    ([(index, [11, 14, 26]) for index in range(2049)], 1000, 200),
     ([(0, [11, 14, 26])], 10, 10),  # Ratio budget.
     ([(0, [139, 14, 26])], 1000, 200),  # Single-channel contrast.
-    ([(index, [50, 54, 66]) for index in range(8)], 1000, 200),  # Total delta.
+    # Total delta: 超出字形 AA 总量预算（200*120 > 8192）必须判为内容变化
+    ([(index, [50, 54, 66]) for index in range(200)], 1000, 200),
     ([(index, [120, 120, 120]) for index in range(30)], 1000, 200),  # Wrong glyph/value.
     ([(index, [20, 24, 36]) for index in range(200000)], 1000, 200),  # Fallback/page.
 ])

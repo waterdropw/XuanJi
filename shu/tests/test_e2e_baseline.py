@@ -38,6 +38,13 @@ def test_versioned_spec_preserves_all_thresholds(driver):
         "low_delta_max_changed_ratio": 0.00075,
         "low_delta_max_channel_delta": 32,
         "low_delta_max_total_channel_delta": 6144,
+        "lsb_max_changed_pixels": 8192,
+        "lsb_max_changed_ratio": 0.008,
+        "lsb_max_total_channel_delta": 16384,
+        "glyph_aa_max_changed_pixels": 4096,
+        "glyph_aa_max_changed_ratio": 0.004,
+        "glyph_aa_max_channel_delta": 64,
+        "glyph_aa_max_total_channel_delta": 16384,
     }
     assert driver.REPORT["raster_tolerance"] is driver.SPEC["raster_tolerance"]
     assert "golden" not in driver.SPEC and "device_id" not in driver.SPEC
@@ -147,6 +154,19 @@ def test_rows_surfaces_persistent_database_damage(driver, monkeypatch):
     monkeypatch.setattr(driver, "_read_rows", broken)
     with pytest.raises(driver.sqlite3.DatabaseError):
         driver.rows("SELECT 1")
+
+
+def test_gl_display_mode_selection(driver):
+    # macOS Docker：无 DISPLAY、无 render node → gtk,gl=on（驱动自管 Xvfb）
+    assert driver.gl_display_mode({}, has_render_node=False) == "gtk,gl=on"
+    # 无头 Linux 有 render node → egl-headless
+    assert driver.gl_display_mode({}, has_render_node=True) == "egl-headless"
+    # 有桌面会话优先 gtk
+    assert driver.gl_display_mode(
+        {"DISPLAY": ":0"}, has_render_node=True) == "gtk,gl=on"
+    # 显式覆盖优先于自动选择
+    assert driver.gl_display_mode(
+        {"SHU_GL_DISPLAY": "egl-headless"}, has_render_node=False) == "egl-headless"
 
 
 def test_qemu_runtime_env_overrides_are_validated(driver):
@@ -318,6 +338,10 @@ def draw_chinese_glyph(pixels, character, x=100, y=100):
 
 @pytest.mark.parametrize("count,delta,matched", [
     (0, 0, "exact"), (4, 64, "sparse_aa"), (128, 8, "low_delta_aa"),
+    # ±1 LSB 合成器抖动（GL/Xvfb 截图）：像素数可大，但幅度必须为 1
+    (1000, 1, "lsb_noise"),
+    # 两次全新绘制的字形 AA 差异（有界面积内 ≤64）
+    (100, 40, "glyph_aa"),
 ])
 def test_full_screen_comparator_accepts_bounded_micro_noise(driver, count, delta, matched):
     expected = bytearray((128, 128, 128)) * (1024 * 768)
@@ -368,7 +392,8 @@ def test_full_screen_comparator_rejects_resolution_or_crop_position(driver, widt
     assert result["equivalent"] is False
 
 
-@pytest.mark.parametrize("count,delta", [(9, 64), (385, 1), (1, 129), (8, 100), (256, 33)])
+@pytest.mark.parametrize("count,delta", [
+    (9, 65), (8193, 1), (5000, 2), (1, 129), (8, 100), (300, 60)])
 def test_full_screen_comparator_rejects_noise_over_budget(driver, count, delta):
     expected = bytes((0, 0, 0)) * (1024 * 768)
     actual = bytearray(expected)

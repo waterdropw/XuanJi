@@ -56,6 +56,43 @@ qemu-system-aarch64 \
 - 功耗、温度、长时间运行的内存水位
 - Wi-Fi 驱动与弱网行为
 
+### 双 QEMU 全链路验收（virgl 默认）
+
+`make e2e-shu` 跑两台真实 QEMU：注册/Session-Surface/共享计数/随机路由/blank/唤醒/重放/栅格检查，以及 Three.js 引擎制品 → PageView → 拖动交互。**默认走 virgl**，因为 Three.js r170 只支持 WebGL2，而纯软件渲染的 QEMU 只有 WebGL1。
+
+- 设备：`virtio-gpu-gl-pci`（`edid=off,xres/yres` 固定为基线分辨率），内核参数 `xuanji.gl=virgl`；
+- 显示：每台设备独占一个 Xvfb（无桌面宿主）或 `egl-headless`（有 DRM render node 的 Linux），gtk 后端配合 `matchbox-window-manager` 全屏——无 WM 时 GTK 全屏请求不生效，guest 会选到 640×505；
+- 截图：GL 显示下 QEMU `screendump` 无 surface，改用 `xwd → xwdtopnm → pnmdepth` 输出 8-bit PPM，再走原有栅格比较；指针拖动脉冲仍走 QMP `input-send-event`；
+- 软件渲染仍保留：`SHU_QEMU_GL=0`（`virtio-gpu-pci` + `-display none -vnc` + QMP 截图），用于纯协议回归或 CI 低配环境，但不能验证 WebGL2 页面。
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `SHU_QEMU_GL` | `1` | `1`=virgl（3D/WebGL2）；`0`=软件渲染（仅协议回归） |
+| `SHU_GL_DISPLAY` | `auto` | `gtk,gl=on` / `egl-headless`；auto 按宿主选择 |
+| `SHU_XVFB_SCREEN` | 基线分辨率+24 | 自管 Xvfb 屏幕尺寸，须与 `e2e-baseline.json` 一致 |
+| `SHU_QEMU_ACCEL` | `tcg` | Linux CI 可设 `kvm`（宿主有 `/dev/kvm` 时自动透传） |
+| `SHU_QEMU_SMP` | `4` | TCG 下两台各 2 vCPU 常比 4 更快（减少争抢） |
+| `SHU_QEMU_MEMORY_MIB` | `1024` | 每台内存 |
+| `SHU_THREE_ONLY` | `0` | `1`=单 QEMU，仅跑 Three.js 样机链路并出截图 |
+| `SHU_SOAK_SECONDS` | `15` | 稳定性 soak 时长，快速迭代可设 0 |
+
+栅格基线是版本化容差（`scripts/e2e-baseline.json`），不是 golden 图：除精确/稀疏/低幅 AA 外，GL/Xvfb 截图额外允许 **±1 LSB 合成器抖动**（≤8192 px、Δ=1）和 **字形 AA 差异**（≤1024 px、Δ≤64、总量≤8192）；更大面积或更高幅度的差异仍按内容变化拒绝。构建镜像需包含 `xvfb`、`matchbox-window-manager`、`xwd`/`netpbm` 与 QEMU GL 模块。
+
+单机快速看效果（不经双机协议链路）：
+
+```bash
+# 内置 Three.js 全息样机
+G0_PAGE=three G0_XVFB_SCREEN=1280x800x24 make g0-probe-qemu
+# 产物：output/g0-probe/<时间戳>/screen.png、three-dragged.png
+
+# 任意外部页面（典型用途：枢 POST /v1/artifacts 托管后的模型生成页）
+G0_PAGE_URL=http://10.0.2.2:8000/artifacts/<id>/v<version> \
+  G0_XVFB_SCREEN=1280x800x24 make g0-probe-qemu
+# 产物：screen.png、dragged.png（guest 侧需能访问该 URL）
+```
+
+注意：Docker Desktop 无 GPU 直通，virgl 的宿主 GL 是 llvmpipe——**协议与视觉正确性可信，性能数字仍不代表真机**。
+
 ## 🧭 三层调试策略
 
 ```

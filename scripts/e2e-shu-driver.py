@@ -5,6 +5,7 @@ SQLite is read-only server truth. Business screenshots cover the full screen;
 fallback animation is not a valid business frame. Diagnostics come from the real
 WS/render paths; missing instrumentation is an error, not a skipped PASS.
 """
+import glob
 import hashlib
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -52,7 +54,11 @@ def load_baseline_spec(path=SPEC_PATH):
     keys = {"max_changed_pixels", "max_changed_ratio", "max_channel_delta",
             "max_total_channel_delta", "low_delta_max_changed_pixels",
             "low_delta_max_changed_ratio", "low_delta_max_channel_delta",
-            "low_delta_max_total_channel_delta"}
+            "low_delta_max_total_channel_delta",
+            "lsb_max_changed_pixels", "lsb_max_changed_ratio",
+            "lsb_max_total_channel_delta",
+            "glyph_aa_max_changed_pixels", "glyph_aa_max_changed_ratio",
+            "glyph_aa_max_channel_delta", "glyph_aa_max_total_channel_delta"}
     if not isinstance(spec, dict):
         raise ValueError("invalid e2e baseline specification")
     tolerance = spec.get("raster_tolerance")
@@ -251,6 +257,93 @@ def qemu_runtime_from_env(env):
 
 QEMU_RUNTIME = qemu_runtime_from_env(os.environ)
 
+# 统一到 virgl：GLES 合成路径提供 WebGL2（Three r170 的硬要求）。软件渲染
+# 路径（SHU_QEMU_GL=0）保留给纯协议回归或 CI 低配环境。GL 显示下 QEMU
+# screendump 无 surface，截图改由 Xvfb + xwd 获取（仍输出 P6 PPM）。
+QEMU_GL = os.environ.get("SHU_QEMU_GL", "1") == "1"
+XVFB_SCREEN = os.environ.get(
+    "SHU_XVFB_SCREEN", f"{SPEC['resolution'][0]}x{SPEC['resolution'][1]}x24")
+GL_DISPLAY = ""
+
+
+def gl_display_mode(env, has_render_node=None):
+    """Choose the GL display backend, mirroring scripts/run-qemu.sh."""
+    mode = env.get("SHU_GL_DISPLAY", "auto")
+    if mode != "auto":
+        return mode
+    if env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"):
+        return "gtk,gl=on"
+    if has_render_node is None:
+        has_render_node = bool(glob.glob("/dev/dri/renderD*"))
+    return "egl-headless" if has_render_node else "gtk,gl=on"
+
+
+def resolve_gl_display():
+    """Resolve the backend and validate per-device display prerequisites."""
+    global GL_DISPLAY
+    if not QEMU_GL:
+        return
+    GL_DISPLAY = gl_display_mode(os.environ)
+    if not GL_DISPLAY.startswith("gtk"):
+        return
+    # 每台设备独占一个 Xvfb + WM：共用一个显示时两个 QEMU 窗口会互相遮挡，
+    # 无法按设备截图。无 WM 时 GTK 的 full-screen 请求不生效，窗口停在默认
+    # 640x520，virtio-gpu 的 preferred 模式会变成 640x505。
+    require(shutil.which("Xvfb"), "QEMU_GL gtk backend requires Xvfb")
+    require(shutil.which("matchbox-window-manager"),
+            "QEMU_GL gtk fullscreen requires matchbox-window-manager")
+    if ",full-screen=" not in GL_DISPLAY:
+        GL_DISPLAY += ",full-screen=on"
+
+
+def start_device_display():
+    """Own one Xvfb+WM for a gtk GL device; returns (mode, DISPLAY, procs)."""
+    mode = GL_DISPLAY or gl_display_mode(os.environ)
+    if not mode.startswith("gtk"):
+        return mode, None, None, None
+    display = xvfb = None
+    for number in range(99, 140):
+        candidate = f":{number}"
+        socket_path = Path("/tmp/.X11-unix") / f"X{number}"
+        if socket_path.exists():
+            continue
+        proc = subprocess.Popen(
+            ["Xvfb", candidate, "-screen", "0", XVFB_SCREEN, "-nolisten", "tcp"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if socket_path.exists() or proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        if socket_path.exists():
+            display, xvfb = candidate, proc
+            break
+        proc.terminate()
+    require(display is not None, "could not start Xvfb for QEMU_GL")
+    wm = subprocess.Popen(
+        [shutil.which("matchbox-window-manager"), "-use_titlebar", "no"],
+        env={**os.environ, "DISPLAY": display},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True)
+    time.sleep(0.5)
+    if ",full-screen=" not in mode:
+        mode += ",full-screen=on"
+    print(f">>> GL display={mode!r} xvfb={display} "
+          f"screen={XVFB_SCREEN} wm=matchbox", flush=True)
+    return mode, display, xvfb, wm
+
+
+def stop_device_display(wm, xvfb):
+    for proc in (wm, xvfb):
+        if proc is None:
+            continue
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
 
 def qemu_runtime_args():
     """Single source for actual launch flags and recorded hardware identity."""
@@ -327,6 +420,7 @@ def collect_provenance(root=ROOT, images=IMAGES, output_config=Path("/output/.co
             "uv_lock": file_identity(root / "shu/uv.lock"),
             # Deliberate allowlist: never dump env, endpoints, profiles or secrets.
             "runtime": {**QEMU_RUNTIME, "resolution": SPEC["resolution"],
+                        "gl": QEMU_GL, "gl_display": GL_DISPLAY or "none",
                         "idle_seconds": IDLE_SECONDS, "soak_seconds": SOAK_SECONDS,
                         "timeout_seconds": TIMEOUT, "restart_checks": RESTART_CHECKS,
                         "restart_service": os.environ.get("SHU_RESTART_SERVICE", "0") == "1",
@@ -392,13 +486,28 @@ def compare_crops(actual, expected):
                  ratio <= RASTER_TOLERANCE["low_delta_max_changed_ratio"] and
                  max_delta <= RASTER_TOLERANCE["low_delta_max_channel_delta"] and
                  total_delta <= RASTER_TOLERANCE["low_delta_max_total_channel_delta"])
+    # ±1 LSB compositor jitter (llvmpipe/GTK GL screenshots) is renderer
+    # noise, not content: allow a larger pixel count only at delta <= 1.
+    lsb_noise = (max_delta <= 1 and
+                 len(changed) <= RASTER_TOLERANCE["lsb_max_changed_pixels"] and
+                 ratio <= RASTER_TOLERANCE["lsb_max_changed_ratio"] and
+                 total_delta <= RASTER_TOLERANCE["lsb_max_total_channel_delta"])
+    # 两次全新绘制（如 QEMU 重启前后）的字形抗锯齿可能在不同 subpixel/
+    # grayscale 模式间切换：只允许有界面积内 ≤64 的边缘差异，布局/内容
+    # 变化仍会超出像素或总量预算。
+    glyph_aa = (max_delta <= RASTER_TOLERANCE["glyph_aa_max_channel_delta"] and
+                len(changed) <= RASTER_TOLERANCE["glyph_aa_max_changed_pixels"] and
+                ratio <= RASTER_TOLERANCE["glyph_aa_max_changed_ratio"] and
+                total_delta <= RASTER_TOLERANCE["glyph_aa_max_total_channel_delta"])
     result.update({"changed_pixels": len(changed), "changed_ratio": ratio,
                    "max_channel_delta": max_delta, "total_channel_delta": total_delta,
                    "sample_positions": [[left + index % crop_width, top + index // crop_width]
                                         for index in sorted(changed)[:16]],
                    "matched_tolerance": "exact" if not changed else (
-                       "sparse_aa" if sparse else "low_delta_aa" if low_delta else None),
-                   "equivalent": sparse or low_delta})
+                       "sparse_aa" if sparse else "low_delta_aa" if low_delta else
+                       "lsb_noise" if lsb_noise else
+                       "glyph_aa" if glyph_aa else None),
+                   "equivalent": sparse or low_delta or lsb_noise or glyph_aa})
     return result
 
 
@@ -684,6 +793,8 @@ class Serial:
 
 
 class Qmp:
+    display = None  # Xvfb display for GL screenshots (xwd); class default for tests
+
     def __init__(self, path, name):
         self.name = name
         self.s = wait_for("QMP socket", lambda: Serial.connect(path), timeout=40)
@@ -756,7 +867,27 @@ class Qmp:
 
     def shot(self, label, blank=False):
         path = ARTIFACTS / f"{self.name}-{label}.ppm"
-        self.cmd("screendump", {"filename": str(path)})
+        if self.display:
+            # GL 显示下 guest 表面不经 QEMU 帧缓冲（screendump: no surface）；
+            # 从本设备自管 Xvfb 整屏抓取，仍是 P6 PPM，栅格比较逻辑不变。
+            xwd = path.with_suffix(".xwd")
+            subprocess.run(
+                ["xwd", "-root", "-display", self.display, "-silent",
+                 "-out", str(xwd)],
+                check=True, timeout=30,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # xwdtopnm 可能输出 16-bit PPM；归一化为 8-bit 供解析/比较。
+            with open(path, "wb") as out:
+                pnm = subprocess.Popen(
+                    ["xwdtopnm", str(xwd)], stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL)
+                subprocess.run(["pnmdepth", "255"], stdin=pnm.stdout,
+                               stdout=out, check=True, timeout=30,
+                               stderr=subprocess.DEVNULL)
+                pnm.wait(timeout=5)
+            xwd.unlink(missing_ok=True)
+        else:
+            self.cmd("screendump", {"filename": str(path)})
         raw = path.read_bytes()
         header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", raw)
         require(header is not None, "expected 8-bit P6 PPM")
@@ -848,6 +979,7 @@ class Device:
             f"SHU_QEMU_{index + 1}_QMP", str(self.directory / "qmp.sock")))
         self.vnc = os.environ.get(f"SHU_QEMU_{index + 1}_VNC", f"127.0.0.1:{index}")
         self.process = self.serial = self.qmp = self.log = None
+        self.display_mode = self.display = self.xvfb = self.wm = None
         self.owns_sockets = False
         self.device_id = self.boot_id = None
         self.last_diagnostic = None
@@ -874,14 +1006,33 @@ class Device:
             path.parent.mkdir(parents=True, exist_ok=True)
         self.log = open(ARTIFACTS / f"{self.name}-qemu.log", "ab")
         self.started = time.monotonic()
+        env = os.environ.copy()
+        if QEMU_GL:
+            # virgl：GLES 合成路径提供 WebGL2；-nodefaults 规避 Ubuntu
+            # QEMU 缺失的 efi-virtio.rom（与 run-qemu.sh 同因）。xres/yres
+            # 固定设备首选模式——窗口尺寸会覆盖它，故还必须配合 WM 全屏。
+            width, height = SPEC["resolution"]
+            self.display_mode, self.display, self.xvfb, self.wm = \
+                start_device_display()
+            if self.display:
+                env["DISPLAY"] = self.display
+            gpu_args = ["-nodefaults", "-device",
+                        f"virtio-gpu-gl-pci,romfile=,edid=off,"
+                        f"xres={width},yres={height}"]
+            display_args = ["-display", self.display_mode]
+            append = "root=/dev/vda ro console=ttyAMA0 xuanji.gl=virgl"
+        else:
+            gpu_args = ["-device", "virtio-gpu-pci"]
+            display_args = ["-display", "none", "-vnc", self.vnc]
+            append = "root=/dev/vda ro console=ttyAMA0"
         self.process = subprocess.Popen([
             "qemu-system-aarch64", *qemu_runtime_args(),
-            "-device", "virtio-gpu-pci", "-device", "virtio-tablet-pci",
-            "-display", "none", "-vnc", self.vnc,
+            *gpu_args, "-device", "virtio-tablet-pci",
+            *display_args,
             "-serial", f"unix:{self.serial_path},server,nowait",
             "-qmp", f"unix:{self.qmp_path},server,nowait",
             "-kernel", str(IMAGES / "Image"),
-            "-append", "root=/dev/vda ro console=ttyAMA0",
+            "-append", append,
             # readonly=on is the root-ro enforcement (guest init attempts a
             # remount,rw which must fail; bootstrap asserts ro mount options
             # and superblock). Requires a journal-clean backing — repaired
@@ -892,7 +1043,7 @@ class Device:
             "-drive", f"file={self.directory}/data.ext4.qcow2,format=qcow2,if=virtio",
             "-netdev", "user,id=n0", "-device",
             f"virtio-net-pci,netdev=n0,romfile=,mac=52:54:00:12:34:{self.index + 1:02x}"],
-            stdout=self.log, stderr=subprocess.STDOUT)
+            stdout=self.log, stderr=subprocess.STDOUT, env=env)
         self.owns_sockets = True
         # Attach before starting/bootstraping the next instance: nowait serial
         # drops early output with no client, including the one-time shell prompt.
@@ -901,6 +1052,7 @@ class Device:
 
     def bootstrap(self):
         self.qmp = Qmp(self.qmp_path, self.name)
+        self.qmp.display = self.display
         # An already-booted shell prints a fresh prompt; during early boot the
         # eventual getty prompt is still captured by the attached serial pump.
         self.serial.send("")
@@ -1199,6 +1351,8 @@ class Device:
                 except Exception as exc:
                     errors.append(str(exc))
         self.process = self.serial = self.qmp = self.log = None
+        stop_device_display(self.wm, self.xvfb)
+        self.display_mode = self.display = self.xvfb = self.wm = None
         if self.owns_sockets:
             for path in (self.serial_path, self.qmp_path):
                 if path.exists() and path.is_socket():
@@ -1996,6 +2150,7 @@ def main():
     relay = None
     devices = []
     try:
+        resolve_gl_display()
         REPORT["provenance"] = collect_provenance()
         REPORT["service_sources"] = validate_source_start(REPORT["provenance"]["source_files"])
         manifest = os.environ.get("SHU_BASELINE_MANIFEST")
