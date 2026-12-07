@@ -33,18 +33,21 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
+import time
 import tomllib
 from typing import Any
 
 import httpx
 from pydantic import ValidationError
 
+from . import profiles
 from .agent_runtime import AgentUnavailable
 from .artifact_publisher import ArtifactPublishError, ArtifactPublisher
 from .contracts import AgentDecision, AgentRequest, ArtifactRef, ArtifactRequest
-from .ui import build_snapshot, validate_device_ui_tree
-from .web_runtime import threejs
+from .page_assets import page_artifact_id, publish_engine_ref
+from .provenance import ProvenanceLog, contract_record
+from .ui import CATALOG_ID, MAX_PROP_CHARS, build_snapshot, validate_surface
+from .web_runtime.threejs import scene_template
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +58,8 @@ MAX_OUTPUT_TOKENS = 128 * 1024
 DEFAULT_MAX_TOKENS = MAX_OUTPUT_TOKENS
 DEFAULT_MAX_CONCURRENCY = 4
 DEFAULT_PUBLISH_BASE_URL = "http://127.0.0.1:8000"
+# 生成 provenance：每行一条 JSON 的 append-only 日志；空字符串显式禁用。
+DEFAULT_PROVENANCE_LOG = "xuanji-provenance.jsonl"
 # 页面生成能力开关（G1）：仅当请求的 allowed_tools 携带 page.render 时，
 # 模型的 page_draft 才会被发布为版本化制品；未授权时草稿被直接丢弃
 PAGE_RENDER_TOOL = "page.render"
@@ -101,42 +106,11 @@ DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 
 ANTHROPIC_VERSION = "2023-06-01"
 
-_SYSTEM_PROMPT = (
-    "You are the agent of an embedded device. Answer the user by emitting "
-    "exactly one agent decision. The user message is a JSON envelope; echo "
-    "its session_id and run_id back unchanged in your decision. "
-    "ui_intent is a UI tree node with exactly three required fields: "
-    "component (a string, one of: {components}), props (an "
-    "object containing only text (a string), and optionally action on a "
-    "Button with the sole supported value counter.increment) and children (an array of nested UI "
-    "tree nodes, each with the same three fields). The field is named "
-    "component — never type, name or kind. Never emit markup, scripts "
-    "or component names outside this list. ui_intent must be an actual JSON "
-    "object, never a JSON-encoded string. Always include presentation_request "
-    "and action_request as null unless the user explicitly requests a "
-    "supported capability in allowed_tools. An absent or empty allowed_tools "
-    "list grants no actions. If text is empty or whitespace-only, ask the "
-    "user what they want to do in a TextPanel: do not invent a task, Button, "
-    "props.action, presentation_request or action_request. For touch or wake "
-    "input, display a short helpful message in a TextPanel, without inventing an action. "
-    "No gap, padding, title, label, style or other props are supported. "
-    "Use props.text for all displayed text. "
-    "Page generation: when allowed_tools contains page.render and the user "
-    "asks for a visual, interactive or richly formatted result (charts, "
-    "3D, animations, dashboards, documents), set page_draft to an object "
-    "with a short title and an html field holding one complete standalone "
-    "HTML document (<!DOCTYPE html>, all CSS and JS inline, no external "
-    "network resources), keep message a one-sentence summary, and keep "
-    "ui_intent a simple TextPanel carrying that summary. Otherwise omit "
-    "page_draft entirely. When allowed_tools lacks page.render you must "
-    "never emit page_draft. When the envelope contains page_engine, any "
-    "3D or WebGL page draft must render with that locked engine: import "
-    "it as an ES module using the exact specifier in page_engine.import "
-    "(a relative URL resolved against the page URL, e.g. write "
-    "await import(<the page_engine.import string>)); that engine module "
-    "is the only permitted external import — every other CSS/JS resource "
-    "stays inline."
-)
+# 默认 profile 在导入时解析一次（含 manifest + system.md 的内容哈希）。
+# 模块级别名保留给测试与工具（generate-page --prompt-file）覆盖。
+_DEFAULT_PROFILE = profiles.resolve_profile(None)
+_SYSTEM_PROMPT = _DEFAULT_PROFILE.system_prompt
+
 
 # The shared shape both providers constrain the model with: the
 # ``AgentDecision`` DTO from Task 1.
@@ -144,11 +118,13 @@ _DECISION_SCHEMA_PROPERTIES: dict[str, Any] = {
     "session_id": {"type": "string"},
     "run_id": {"type": "string"},
     "message": {"type": "string"},
-    "ui_intent": {
-        "type": "object",
+    "surface": {
+        "type": ["object", "null"],
         "description": (
-            "UI tree node with required component/props/children; "
-            "component must be one of the allowed components."
+            "Optional A2UI v1.0 inline surface payload: a flat components "
+            "adjacency list plus a dataModel, constrained to the device "
+            "catalog (xuanji/display@1). Omit for pure-text answers; the "
+            "shell renders a deterministic message panel."
         ),
     },
     "presentation_request": {"type": ["object", "null"]},
@@ -166,14 +142,79 @@ _DECISION_SCHEMA_PROPERTIES: dict[str, Any] = {
         },
         "additionalProperties": False,
     },
+    "scene_spec": {
+        "type": ["object", "null"],
+        "description": (
+            "Data-only 3D scene spec for the trusted page template; only "
+            "when the envelope contains page_template. Conform to "
+            "page_template.spec_schema. Never contain HTML, JavaScript, "
+            "CSS, URLs or code."
+        ),
+    },
 }
-_REQUIRED_FIELDS = ["session_id", "run_id", "message", "ui_intent"]
+_REQUIRED_FIELDS = ["session_id", "run_id", "message"]
+
+
+def _surface_tool_schema(ui_catalog: list[str]) -> dict[str, Any]:
+    """The pinned A2UI v1.0 surface schema the model must answer through.
+
+    Component ``type`` is an enum over the request's catalog; the only
+    props described here are the shell's current text/action/src
+    vocabulary. Catalog validation in ``_validated_decision`` remains the
+    security boundary — this schema just keeps the model on-format.
+    """
+    return {
+        "type": ["object", "null"],
+        "description": (
+            "A2UI v1.0 inline surface: flat components adjacency list plus "
+            "dataModel. Null for pure-text answers."
+        ),
+        "properties": {
+            "surfaceId": {"type": "string"},
+            "catalogId": {"type": "string", "const": CATALOG_ID},
+            "components": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "component": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": list(ui_catalog),
+                                    "description": "Exactly one of the allowed components.",
+                                },
+                                "child": {"type": "string"},
+                                "children": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Referenced component ids.",
+                                },
+                                "text": {"type": "string", "maxLength": MAX_PROP_CHARS},
+                                "action": {"type": "string", "enum": ["counter.increment"]},
+                                "src": {"type": "string"},
+                            },
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["id", "component"],
+                    "additionalProperties": False,
+                },
+            },
+            "dataModel": {"type": ["object", "null"]},
+        },
+        "required": ["surfaceId", "catalogId", "components"],
+        "additionalProperties": False,
+    }
 
 EMIT_DECISION_TOOL_NAME = "emit_decision"
 
 
 def _user_content(
     request: AgentRequest, engine: dict[str, Any] | None = None,
+    template: dict[str, Any] | None = None,
 ) -> str:
     """The JSON envelope the model actually reads the IDs from.
 
@@ -184,6 +225,8 @@ def _user_content(
 
     ``engine``（page_engine 字段）是锁定三维引擎的生成侧引用：相对
     import 说明符 + 版本，供 3D 页面草稿使用（见 _engine_envelope）。
+    ``template``（page_template 字段）是受信场景模板的名称/版本与
+    scene_spec schema，仅在页面能力与引擎可用时下发。
     """
     envelope: dict[str, Any] = {
         "session_id": request.session_id,
@@ -196,6 +239,8 @@ def _user_content(
         envelope["ui_catalog"] = list(request.ui_catalog)
     if engine is not None:
         envelope["page_engine"] = engine
+    if template is not None:
+        envelope["page_template"] = template
     return json.dumps(envelope, ensure_ascii=False)
 
 
@@ -203,12 +248,11 @@ def _emit_decision_tool(ui_catalog: list[str]) -> dict[str, Any]:
     """Anthropic tool definition: ``tool_choice`` in ``decide`` forces the
     model to answer through this tool and nothing else.
 
-    ``ui_intent`` is pinned to a recursive ``ui_node`` definition with
-    required component/props/children and a component enum drawn from
-    the request's catalog — the structure is explicit so the model has
-    no reason to invent a ``type`` alias. ``props`` describes the current
-    shell's text/action vocabulary; local validation remains the security
-    boundary, not the schema.
+    ``surface`` is pinned to the A2UI v1.0 inline payload shape with a
+    component ``type`` enum drawn from the request's catalog — the
+    structure is explicit so the model has no reason to invent an alias.
+    Local catalog validation remains the security boundary, not the
+    schema.
     """
     tool = {
         "name": EMIT_DECISION_TOOL_NAME,
@@ -217,58 +261,22 @@ def _emit_decision_tool(ui_catalog: list[str]) -> dict[str, Any]:
             "type": "object",
             "properties": {
                 **_DECISION_SCHEMA_PROPERTIES,
-                "ui_intent": {"$ref": "#/$defs/ui_node"},
+                "surface": _surface_tool_schema(ui_catalog),
             },
             "required": _REQUIRED_FIELDS,
-            "$defs": {
-                "ui_node": {
-                    "type": "object",
-                    "description": "One node of the device UI tree.",
-                    "properties": {
-                        "component": {
-                            "type": "string",
-                            "enum": list(ui_catalog),
-                            "description": (
-                                "Exactly one of the allowed components."
-                            ),
-                        },
-                        "props": {
-                            "type": "object",
-                            "properties": {
-                                "text": {"type": "string", "maxLength": 8192},
-                                "action": {"type": "string", "enum": ["counter.increment"]},
-                            },
-                            "additionalProperties": False,
-                            "description": "Only text; action only for Button. No layout props.",
-                        },
-                        "children": {
-                            "type": "array",
-                            "items": {"$ref": "#/$defs/ui_node"},
-                            "description": "Nested UI tree nodes.",
-                        },
-                    },
-                    "required": ["component", "props", "children"],
-                },
-            },
         },
     }
-    # Inline the root node type: gateways translating tools for GLM can treat
-    # a ref-only parameter as a string. Keep recursive refs for child nodes,
-    # and retain exactly the same local DTO/UI whitelist validation.
-    schema = tool["input_schema"]
-    schema["properties"]["ui_intent"] = dict(schema["$defs"]["ui_node"])
     return tool
 
 # OpenAI-compatible structured output: the message content must be JSON
 # conforming to the AgentDecision schema. ``strict`` is deliberately
 # False: strict mode requires every nested object to enumerate its
 # properties with ``additionalProperties: false``, which is impossible
-# for the free-form ``ui_intent`` props tree the protocol mandates (the
-# device UI vocabulary must stay open-ended, not schema-frozen). The
+# for the open-ended dataModel the A2UI surface payload carries. The
 # schema therefore only *guides* the model; the hard security boundary
-# stays local — ``AgentDecision`` validation plus ``validate_device_ui_tree``
-# whitelist enforcement in ``_validated_decision`` reject anything the
-# device cannot render.
+# stays local — ``AgentDecision`` validation plus catalog-based
+# ``validate_surface`` enforcement in ``_validated_decision`` reject
+# anything the device cannot render.
 DECISION_RESPONSE_FORMAT: dict[str, Any] = {
     "type": "json_schema",
     "json_schema": {
@@ -300,12 +308,11 @@ def _validated_decision(payload: Any, request: AgentRequest) -> AgentDecision:
             "model decision does not belong to the originating request"
         )
     try:
-        decision.ui_intent = validate_device_ui_tree(
-            build_snapshot(decision.ui_intent, decision.message)
-        )
+        if decision.surface is not None:
+            decision.surface = validate_surface(decision.surface)
     except ValueError as exc:
         raise AgentUnavailable(
-            "model decision ui_intent is not whitelisted"
+            "model decision surface is not catalog-conformant"
         ) from exc
     return decision
 
@@ -328,7 +335,14 @@ class _ModelProvider:
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         transport: httpx.AsyncBaseTransport | None = None,
         publish_base_url: str | None = None,
+        system_prompt: str | None = None,
+        profile: profiles.GenerationProfile | None = None,
+        provenance_log: str | Path | None = None,
     ) -> None:
+        if system_prompt is not None and not isinstance(system_prompt, str):
+            raise ValueError("system_prompt must be a string")
+        if profile is not None and not isinstance(profile, profiles.GenerationProfile):
+            raise ValueError("profile must be a GenerationProfile")
         self.timeout = _validate_timeout(timeout)
         self.max_tokens = _validate_bound(max_tokens, MAX_OUTPUT_TOKENS, "max_tokens")
         self.max_concurrency = _validate_bound(max_concurrency, 32, "max_concurrency")
@@ -342,6 +356,27 @@ class _ModelProvider:
         )
         self._engine_ref: dict[str, Any] | None = None
         self._engine_failed = False
+        # 生成侧覆盖（prompt-lab / A-B 调优）；None 用默认 profile。
+        self._system_prompt_override = system_prompt
+        self._profile = profile
+        self._provenance = (
+            ProvenanceLog(provenance_log)
+            if provenance_log is not None and str(provenance_log).strip()
+            else None
+        )
+
+    def _system_prompt(self, request: AgentRequest) -> str:
+        if self._system_prompt_override is not None:
+            template = self._system_prompt_override
+        elif self._profile is not None:
+            template = self._profile.system_prompt
+        else:
+            # 默认：模块常量（保持 generate-page --prompt-file 覆盖可用）。
+            template = _SYSTEM_PROMPT
+        return profiles.render_system_prompt(request.ui_catalog, template)
+
+    def _profile_meta(self) -> profiles.GenerationProfile:
+        return self._profile or _DEFAULT_PROFILE
 
     async def _engine_envelope(self, request: AgentRequest) -> dict[str, Any] | None:
         """锁定三维引擎的生成侧引用（G0 引擎锁定接入生成通道）。
@@ -357,25 +392,23 @@ class _ModelProvider:
         if self._publisher is None or self._engine_failed:
             return None
         if self._engine_ref is None:
-            try:
-                ref = await self._publisher.publish(
-                    threejs.ENGINE_ARTIFACT_ID,
-                    threejs.engine_bytes().decode("utf-8"),
-                    content_type=threejs.ENGINE_CONTENT_TYPE,
-                )
-            except ArtifactPublishError as exc:
+            ref = await publish_engine_ref(self._publisher)
+            if ref is None:
                 logger.error(
-                    "engine artifact publish failed (%s); 3D import disabled",
-                    str(exc),
-                )
+                    "engine artifact publish failed; 3D import disabled")
                 self._engine_failed = True
                 return None
-            self._engine_ref = {
-                "name": "three.js",
-                "revision": threejs.ENGINE_REVISION,
-                "import": f"../{ref['artifact_id']}/v{ref['version']}",
-            }
+            self._engine_ref = ref
         return self._engine_ref
+
+    async def _page_envelope(
+        self, request: AgentRequest,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """引擎引用 + 受信场景模板（schema 只随页面请求下发）。"""
+        engine = await self._engine_envelope(request)
+        if engine is None:
+            return None, None
+        return engine, scene_template.template_envelope()
 
     async def decide(self, request: AgentRequest) -> AgentDecision:
         # Atomic on the serving loop: no await between admission and increment.
@@ -383,20 +416,31 @@ class _ModelProvider:
         if self._in_flight >= self.max_concurrency:
             raise AgentUnavailable("model provider concurrency limit reached")
         self._in_flight += 1
+        started = time.monotonic()
         try:
             async with asyncio.timeout(self.timeout):
-                return await self._decide(request)
+                return await self._decide(request, started)
         except TimeoutError as exc:
+            self._record_provenance(
+                request, started, outcome="error",
+                degrade_reason="timeout", page_kind="none")
             logger.error(
                 "model provider %s request failed with %s",
                 type(self).__name__, type(exc).__name__,
             )
             raise AgentUnavailable("model provider unreachable") from exc
+        except AgentUnavailable:
+            self._record_provenance(
+                request, started, outcome="error",
+                degrade_reason="provider_unavailable", page_kind="none")
+            raise
         finally:
             # CancelledError propagates unchanged, also releasing admission.
             self._in_flight -= 1
 
-    async def _decide(self, request: AgentRequest) -> AgentDecision:
+    async def _decide(
+        self, request: AgentRequest, started: float,
+    ) -> AgentDecision:
         raise NotImplementedError
 
     async def _post_json(
@@ -440,49 +484,175 @@ class _ModelProvider:
         }, sort_keys=True))
         raise AgentUnavailable("model provider response was truncated")
 
-    async def _decision(self, payload: Any, request: AgentRequest) -> AgentDecision:
+    async def _decision(
+        self, payload: Any, request: AgentRequest, started: float, *,
+        template: dict[str, Any] | None = None,
+        engine: dict[str, Any] | None = None,
+        prompt_sha256: str | None = None,
+    ) -> AgentDecision:
         decision = _validated_decision(payload, request)
-        draft = payload.get("page_draft") if isinstance(payload, dict) else None
-        if draft is not None:
-            decision = await self._attach_page_artifact(draft, decision, request)
+        scene = payload.get("scene_spec") if isinstance(payload, dict) else None
+        draft = None
+        page_kind = "none"
+        degrade_reason: str | None = None
+        if scene is not None:
+            decision, reason = await self._attach_scene_artifact(
+                scene, decision, request)
+            if reason is None:
+                page_kind = "scene"
+            else:
+                degrade_reason = reason
+        if page_kind == "none":
+            draft = (payload.get("page_draft")
+                     if isinstance(payload, dict) else None)
+            if draft is not None:
+                decision, reason = await self._attach_page_artifact(
+                    draft, decision, request)
+                if reason is None:
+                    page_kind = "html"
+                elif degrade_reason is None:
+                    degrade_reason = reason
         # A validated real HTTP response, not an offline runtime echo. Hash the
         # UI for acceptance correlation without logging user/response content.
         ui_hash = hashlib.sha256(json.dumps(
-            build_snapshot(decision.ui_intent, decision.message), ensure_ascii=False, sort_keys=True,
+            build_snapshot(decision.surface, decision.message), ensure_ascii=False, sort_keys=True,
             separators=(",", ":"),
         ).encode()).hexdigest()
         logger.info("model decision verified %s", json.dumps({
             "name": type(self).__name__, "model": self.model,
             "session_id": decision.session_id, "run_id": decision.run_id,
             "artifact_published": decision.artifact_request is not None,
+            "page_kind": page_kind,
             "ui_sha256": ui_hash, "http_status": 200,
         }, sort_keys=True))
+        # 只记录生成尝试：已发布、模型给出 scene_spec/page_draft 但被降级。
+        # 纯文本回答不占用 provenance 日志（模型失败另由 decide 记录）。
+        if page_kind != "none" or scene is not None or draft is not None:
+            self._record_provenance(
+                request, started,
+                outcome="published" if page_kind != "none" else "text_only",
+                degrade_reason=degrade_reason, page_kind=page_kind,
+                decision=decision, template=template, engine=engine,
+                prompt_sha256=prompt_sha256,
+            )
         return decision
+
+    def _record_provenance(
+        self, request: AgentRequest, started: float, *,
+        outcome: str, degrade_reason: str | None, page_kind: str,
+        decision: AgentDecision | None = None,
+        template: dict[str, Any] | None = None,
+        engine: dict[str, Any] | None = None,
+        prompt_sha256: str | None = None,
+    ) -> None:
+        """Write one content-free generation record (best-effort)."""
+        if self._provenance is None:
+            return
+        try:
+            profile = self._profile_meta()
+            artifact = None
+            if (decision is not None and page_kind != "none"
+                    and decision.artifact_request is not None):
+                artifact = decision.artifact_request.artifact.model_dump()
+            contract = contract_record(template, engine)
+            prompt_hash = prompt_sha256 or hashlib.sha256(
+                self._system_prompt(request).encode("utf-8")).hexdigest()
+            self._provenance.record({
+                "event": "generation",
+                "run_id": request.run_id,
+                "session_id": request.session_id,
+                "device_id": request.device_id,
+                "outcome": outcome,
+                "degrade_reason": degrade_reason,
+                "page_kind": page_kind,
+                "artifact": artifact,
+                "profile": {
+                    "id": profile.id,
+                    "version": profile.version,
+                    "integrity": profile.integrity,
+                },
+                # 调优覆盖（prompt-lab / --prompt-file）时提示词已不是 profile
+                # 原文；如实标记，避免 provenance 把覆盖结果归到 profile pin。
+                "prompt_override": (
+                    self._system_prompt_override is not None
+                    or _SYSTEM_PROMPT != _DEFAULT_PROFILE.system_prompt
+                ),
+                "contract": contract,
+                "model": {
+                    "provider": type(self).__name__, "name": self.model,
+                },
+                "prompt_sha256": prompt_hash,
+                "input_sha256": hashlib.sha256(
+                    request.text.encode("utf-8")).hexdigest(),
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            })
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            # Record building must never fail a decision; ProvenanceLog
+            # already swallows write errors.
+            logger.warning(
+                "provenance record dropped (%s)", type(exc).__name__)
+
+    async def _attach_scene_artifact(
+        self, spec: Any, decision: AgentDecision, request: AgentRequest,
+    ) -> tuple[AgentDecision, str | None]:
+        """把数据型 scene_spec 交给受信模板构建并发布页面制品。
+
+        模板运行时与 spec 一起打进页面制品；成功返回 ``(decision, None)``，
+        失败（未授权、spec 无效、引擎不可用、发布失败）返回降级原因字符串，
+        由调用方回退到 ``page_draft`` 或纯文本。spec 原文不进入决策、日志、
+        provenance 或异常文本。
+        """
+        if PAGE_RENDER_TOOL not in request.allowed_tools:
+            logger.info("scene spec dropped: %s not granted", PAGE_RENDER_TOOL)
+            return decision, "not_granted"
+        if self._publisher is None:
+            logger.info("scene spec dropped: no artifact publisher configured")
+            return decision, "no_publisher"
+        if self._engine_ref is None:
+            logger.info("scene spec dropped: locked engine unavailable")
+            return decision, "engine_unavailable"
+        try:
+            normalized = scene_template.validate_scene_spec(spec)
+            html = scene_template.build_scene_page_html(
+                self._engine_ref["import"], normalized)
+        except ValueError as exc:
+            logger.info("scene spec dropped: %s", str(exc)[:160])
+            return decision, "invalid_spec"
+        artifact_id = page_artifact_id(request.run_id)
+        try:
+            ref = await self._publisher.publish(artifact_id, html)
+        except ArtifactPublishError as exc:
+            logger.error(
+                "scene artifact publish failed (%s); degrading",
+                str(exc),
+            )
+            return decision, "publish_failed"
+        decision.artifact_request = ArtifactRequest(artifact=ArtifactRef(**ref))
+        return decision, None
 
     async def _attach_page_artifact(
         self, draft: Any, decision: AgentDecision, request: AgentRequest,
-    ) -> AgentDecision:
+    ) -> tuple[AgentDecision, str | None]:
         """把模型页面草稿发布为枢侧版本化制品，并在决策中回引引用。
 
         任何失败（能力未授权、草稿无效、超尺寸、发布失败）都降级为纯文本
         决策：页面生成失败不是服务故障，绝不抛 AgentUnavailable。草稿
-        原文只存在于本方法内，不进入 AgentDecision，也不进入日志。
+        原文只存在于本方法内，不进入 AgentDecision、provenance 或日志。
         """
         if PAGE_RENDER_TOOL not in request.allowed_tools:
             logger.info("page draft dropped: %s not granted", PAGE_RENDER_TOOL)
-            return decision
+            return decision, "not_granted"
         html = draft.get("html") if isinstance(draft, dict) else None
         if not isinstance(html, str) or not html.strip():
             logger.info("page draft dropped: empty or invalid html")
-            return decision
+            return decision, "empty_html"
         if len(html.encode("utf-8")) > MAX_PAGE_DRAFT_BYTES:
             logger.info("page draft dropped: exceeds size limit")
-            return decision
+            return decision, "too_large"
         if self._publisher is None:
             logger.info("page draft dropped: no artifact publisher configured")
-            return decision
-        safe_run = re.sub(r"[^a-z0-9-]", "", request.run_id.lower())[:32]
-        artifact_id = f"page-{safe_run or 'run'}"
+            return decision, "no_publisher"
+        artifact_id = page_artifact_id(request.run_id)
         try:
             ref = await self._publisher.publish(artifact_id, html)
         except ArtifactPublishError as exc:
@@ -490,9 +660,9 @@ class _ModelProvider:
                 "artifact publish failed (%s); degrading to text-only decision",
                 str(exc),
             )
-            return decision
+            return decision, "publish_failed"
         decision.artifact_request = ArtifactRequest(artifact=ArtifactRef(**ref))
-        return decision
+        return decision, None
 
     async def aclose(self) -> None:
         """Release the connection pool and the injected transport."""
@@ -524,6 +694,9 @@ class AnthropicProvider(_ModelProvider):
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         thinking_disabled: bool = False,
         publish_base_url: str | None = None,
+        system_prompt: str | None = None,
+        profile: profiles.GenerationProfile | None = None,
+        provenance_log: str | Path | None = None,
     ) -> None:
         if (api_key is None) == (auth_token is None):
             raise ValueError(
@@ -534,7 +707,8 @@ class AnthropicProvider(_ModelProvider):
         super().__init__(
             timeout=timeout, transport=transport,
             max_tokens=max_tokens, max_concurrency=max_concurrency,
-            publish_base_url=publish_base_url,
+            publish_base_url=publish_base_url, system_prompt=system_prompt,
+            profile=profile, provenance_log=provenance_log,
         )
         self._api_key = api_key
         self._auth_token = auth_token
@@ -545,16 +719,18 @@ class AnthropicProvider(_ModelProvider):
         # call path usable. Default False preserves official behavior.
         self.thinking_disabled = thinking_disabled
 
-    async def _decide(self, request: AgentRequest) -> AgentDecision:
-        engine = await self._engine_envelope(request)
+    async def _decide(
+        self, request: AgentRequest, started: float,
+    ) -> AgentDecision:
+        engine, template = await self._page_envelope(request)
+        system_prompt = self._system_prompt(request)
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "system": _SYSTEM_PROMPT.format(
-                components=", ".join(request.ui_catalog)
-            ),
+            "system": system_prompt,
             "messages": [
-                {"role": "user", "content": _user_content(request, engine)}
+                {"role": "user",
+                 "content": _user_content(request, engine, template)}
             ],
             "tools": [_emit_decision_tool(request.ui_catalog)],
             "tool_choice": {
@@ -588,7 +764,11 @@ class AnthropicProvider(_ModelProvider):
             raise AgentUnavailable(
                 "anthropic response must contain exactly one emit_decision tool_use block"
             )
-        return await self._decision(decisions[0].get("input"), request)
+        return await self._decision(
+            decisions[0].get("input"), request, started,
+            template=template, engine=engine,
+            prompt_sha256=hashlib.sha256(
+                system_prompt.encode("utf-8")).hexdigest())
 
 
 class OpenAICompatibleProvider(_ModelProvider):
@@ -605,28 +785,34 @@ class OpenAICompatibleProvider(_ModelProvider):
         max_tokens: int = DEFAULT_MAX_TOKENS,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         publish_base_url: str | None = None,
+        system_prompt: str | None = None,
+        profile: profiles.GenerationProfile | None = None,
+        provenance_log: str | Path | None = None,
     ) -> None:
         super().__init__(
             timeout=timeout, transport=transport,
             max_tokens=max_tokens, max_concurrency=max_concurrency,
-            publish_base_url=publish_base_url,
+            publish_base_url=publish_base_url, system_prompt=system_prompt,
+            profile=profile, provenance_log=provenance_log,
         )
         self._api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
 
-    async def _decide(self, request: AgentRequest) -> AgentDecision:
-        engine = await self._engine_envelope(request)
+    async def _decide(
+        self, request: AgentRequest, started: float,
+    ) -> AgentDecision:
+        engine, template = await self._page_envelope(request)
+        system_prompt = self._system_prompt(request)
         payload = {
             "model": self.model,
             "messages": [
                 {
                     "role": "system",
-                    "content": _SYSTEM_PROMPT.format(
-                        components=", ".join(request.ui_catalog)
-                    ),
+                    "content": system_prompt,
                 },
-                {"role": "user", "content": _user_content(request, engine)},
+                {"role": "user",
+                 "content": _user_content(request, engine, template)},
             ],
             "response_format": DECISION_RESPONSE_FORMAT,
             "max_completion_tokens": self.max_tokens,
@@ -652,7 +838,11 @@ class OpenAICompatibleProvider(_ModelProvider):
             raise AgentUnavailable(
                 "openai-compatible response content is not valid JSON"
             ) from exc
-        return await self._decision(decision_payload, request)
+        return await self._decision(
+            decision_payload, request, started,
+            template=template, engine=engine,
+            prompt_sha256=hashlib.sha256(
+                system_prompt.encode("utf-8")).hexdigest())
 
 
 _TRUE_FLAGS = {"1", "true", "yes", "on"}
@@ -678,9 +868,26 @@ def _parse_env_flag(name: str) -> bool | None:
     raise ValueError(f"{name} must be a boolean value")
 
 
+def _profile_from_env() -> profiles.GenerationProfile:
+    """Resolve ``XUANJI_GEN_PROFILE`` (``"workbench"`` / ``"workbench:v2"``)."""
+    ref = os.environ.get("XUANJI_GEN_PROFILE", "").strip() or None
+    try:
+        return profiles.resolve_profile(ref)
+    except (ValueError, RuntimeError):
+        raise ValueError("XUANJI_GEN_PROFILE is invalid") from None
+
+
+def _provenance_path_from_env() -> str | None:
+    """Provenance log path; empty string explicitly disables the log."""
+    raw = os.environ.get("XUANJI_PROVENANCE_LOG", DEFAULT_PROVENANCE_LOG)
+    return raw.strip() or None
+
+
 def _provider_from_genesis(
     config_path: str, transport: httpx.AsyncBaseTransport | None,
     limits: dict[str, Any], publish_base_url: str | None,
+    generation_profile: profiles.GenerationProfile,
+    provenance_log: str | None,
 ) -> AnthropicProvider:
     """Explicit opt-in to a local Genesis profile; never discover secrets.
 
@@ -717,7 +924,8 @@ def _provider_from_genesis(
     flag = _parse_env_flag("XUANJI_ANTHROPIC_DISABLE_THINKING")
     return AnthropicProvider(
         auth_token=token, model=model, base_url=base_url, transport=transport,
-        thinking_disabled=bool(flag), publish_base_url=publish_base_url, **limits,
+        thinking_disabled=bool(flag), publish_base_url=publish_base_url,
+        profile=generation_profile, provenance_log=provenance_log, **limits,
     )
 
 
@@ -744,10 +952,13 @@ def provider_from_env(
     # 显式禁用（降级为纯文本决策）。发布失败不会影响文本回答。
     publish_raw = os.environ.get("SHU_ARTIFACT_API_URL", DEFAULT_PUBLISH_BASE_URL)
     publish_base_url = publish_raw.strip() or None
+    profile = _profile_from_env()
+    provenance_log = _provenance_path_from_env()
     genesis_config = os.environ.get("XUANJI_GENESIS_CONFIG")
     if genesis_config:
         return _provider_from_genesis(
-            genesis_config, transport, limits, publish_base_url
+            genesis_config, transport, limits, publish_base_url,
+            generation_profile=profile, provenance_log=provenance_log,
         )
     anthropic_token = os.environ.get(
         "XUANJI_ANTHROPIC_AUTH_TOKEN"
@@ -780,7 +991,8 @@ def provider_from_env(
                 base_url=base_url,
                 transport=transport,
                 thinking_disabled=thinking_disabled,
-                publish_base_url=publish_base_url, **limits,
+                publish_base_url=publish_base_url,
+                profile=profile, provenance_log=provenance_log, **limits,
             )
         return AnthropicProvider(
             api_key=anthropic_key,
@@ -788,7 +1000,8 @@ def provider_from_env(
             base_url=base_url,
             transport=transport,
             thinking_disabled=thinking_disabled,
-            publish_base_url=publish_base_url, **limits,
+            publish_base_url=publish_base_url,
+            profile=profile, provenance_log=provenance_log, **limits,
         )
     openai_key = os.environ.get(
         "XUANJI_OPENAI_API_KEY"
@@ -801,6 +1014,7 @@ def provider_from_env(
                 "XUANJI_OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL
             ),
             transport=transport,
-            publish_base_url=publish_base_url, **limits,
+            publish_base_url=publish_base_url,
+            profile=profile, provenance_log=provenance_log, **limits,
         )
     return None

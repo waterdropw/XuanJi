@@ -9,7 +9,6 @@ from xuanji_shu.contracts import (
     InputEvent,
     SurfaceAck,
     SurfaceSwitch,
-    UiIntent,
 )
 
 __all__ = [
@@ -21,5 +20,4 @@ __all__ = [
     "InputEvent",
     "SurfaceAck",
     "SurfaceSwitch",
-    "UiIntent",
 ]

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import logging.handlers
 import os
 import random
 import time
@@ -33,7 +34,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, WebSocket
-from fastapi.responses import Response
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
@@ -41,6 +42,7 @@ from .agent_client import AgentClient, resolved_agent_timeout
 from .artifacts import ArtifactStore
 from .contracts import DeviceHello, Heartbeat, InputEvent, SurfaceAck
 from .mdns_publish import ShuMdnsPublisher
+from .metrics import metrics
 from .orchestrator import Orchestrator
 from .power import DEFAULT_IDLE_SECONDS, IdlePowerPolicy
 from .store import Store
@@ -51,8 +53,48 @@ IDLE_TICK_SECONDS = 1
 SWEEP_TICK_SECONDS = 10
 MAX_PENDING_INPUTS = 8
 DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 75  # ≈ 3 × 20s 设备心跳周期
+DEFAULT_DB_VACUUM_INTERVAL_SECONDS = 3600  # 1 hour
+DEFAULT_ARTIFACT_CLEANUP_INTERVAL_SECONDS = 600  # 10 minutes
+DEFAULT_ARTIFACT_MAX_BYTES = 500 * 1024 * 1024  # 500 MB
+# 页面引用的锁定引擎版本不参与配额驱逐；逗号分隔可覆盖。
+DEFAULT_ARTIFACT_PROTECTED_IDS = "threejs-engine"
 
 logger = logging.getLogger(__name__)
+
+
+def configure_logging() -> None:
+    """Configure application logging with optional rotation.
+
+    When ``SHU_LOG_FILE`` is set, logs are written to that file with
+    rotation (10 MB per file, 5 backups). Console output is always kept
+    so systemd/journald can capture it. ``SHU_LOG_LEVEL`` controls the
+    root logger level (default ``INFO``).
+    """
+    log_file = os.environ.get("SHU_LOG_FILE", "").strip()
+    level_name = os.environ.get("SHU_LOG_LEVEL", "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    root = logging.getLogger()
+    # Avoid duplicate handlers if called multiple times (e.g., in tests)
+    if any(isinstance(h, logging.handlers.RotatingFileHandler) for h in root.handlers):
+        root.setLevel(level)
+        return
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
+    if log_file:
+        handler = logging.handlers.RotatingFileHandler(
+            log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        )
+        handler.setFormatter(formatter)
+        root.addHandler(handler)
+        logger.info("file logging enabled: %s", log_file)
+    root.setLevel(level)
+    # Also set level on console handler if it exists (uvicorn adds one)
+    for handler in root.handlers:
+        if isinstance(handler, logging.StreamHandler) and not isinstance(
+            handler, logging.handlers.RotatingFileHandler
+        ):
+            handler.setLevel(level)
 
 
 def select_random_device(candidates: Sequence[str]) -> str:
@@ -236,6 +278,14 @@ def create_app(
     the dual-QEMU harness selects DELETE because it reads the DB file from
     the container side of a bind mount, where WAL's shared-memory index does
     not propagate commits reliably.
+
+    ``SHU_DB_VACUUM_INTERVAL_S`` (default 3600) controls how often the store
+    runs a WAL checkpoint and, when the database exceeds 100 MB, a VACUUM.
+    Set to 0 to disable.
+
+    ``SHU_ARTIFACT_MAX_BYTES`` (default 500 MB) sets the artifact store quota;
+    ``SHU_ARTIFACT_CLEANUP_INTERVAL_S`` (default 600) controls how often LRU
+    eviction runs when the quota is exceeded. Set interval to 0 to disable.
     """
     if agent_client is None:
         agent_client = AgentClient(
@@ -281,6 +331,45 @@ def create_app(
                 sweep_interval if sweep_interval is not None else SWEEP_TICK_SECONDS,
             )
         )
+        vacuum_interval = float(
+            os.environ.get(
+                "SHU_DB_VACUUM_INTERVAL_S",
+                str(DEFAULT_DB_VACUUM_INTERVAL_SECONDS),
+            )
+        )
+        maintenance_task = None
+        if vacuum_interval > 0:
+            maintenance_task = asyncio.create_task(
+                _run_store_maintenance(store, vacuum_interval)
+            )
+        artifact_cleanup_interval = float(
+            os.environ.get(
+                "SHU_ARTIFACT_CLEANUP_INTERVAL_S",
+                str(DEFAULT_ARTIFACT_CLEANUP_INTERVAL_SECONDS),
+            )
+        )
+        artifact_max_bytes = int(
+            os.environ.get(
+                "SHU_ARTIFACT_MAX_BYTES",
+                str(DEFAULT_ARTIFACT_MAX_BYTES),
+            )
+        )
+        artifact_protected_ids = tuple(
+            item.strip()
+            for item in os.environ.get(
+                "SHU_ARTIFACT_PROTECTED_IDS",
+                DEFAULT_ARTIFACT_PROTECTED_IDS,
+            ).split(",")
+            if item.strip()
+        )
+        artifact_task = None
+        if artifact_store is not None and artifact_cleanup_interval > 0:
+            artifact_task = asyncio.create_task(
+                _run_artifact_maintenance(
+                    artifact_store, artifact_max_bytes,
+                    artifact_cleanup_interval, artifact_protected_ids,
+                )
+            )
         published = False
         if mdns_publisher is not None:
             try:
@@ -299,9 +388,14 @@ def create_app(
                     )
             # consume the schedulers' fate first: a crashed scheduler must
             # neither skip the cleanup below nor escape shutdown
-            idle_task.cancel()
-            sweep_task.cancel()
-            for task in (idle_task, sweep_task):
+            tasks_to_cancel = [idle_task, sweep_task]
+            if maintenance_task is not None:
+                tasks_to_cancel.append(maintenance_task)
+            if artifact_task is not None:
+                tasks_to_cancel.append(artifact_task)
+            for task in tasks_to_cancel:
+                task.cancel()
+            for task in tasks_to_cancel:
                 try:
                     await task
                 except asyncio.CancelledError:
@@ -332,6 +426,73 @@ def create_app(
     app.state.idle_policy = policy
     app.state.pusher = pusher
     app.state.artifact_store = artifact_store
+
+    @app.get("/metrics")
+    async def get_metrics() -> PlainTextResponse:
+        """Prometheus-format metrics for local monitoring."""
+        # Refresh gauges before rendering
+        metrics.set_gauge("xuanji_db_size_bytes", store.db_size_bytes())
+        metrics.set_gauge("xuanji_devices_registered", store.count_devices())
+        metrics.set_gauge(
+            "xuanji_websocket_connections_active", len(connections)
+        )
+        if artifact_store is not None:
+            metrics.set_gauge(
+                "xuanji_artifact_total_bytes", artifact_store.total_size_bytes()
+            )
+            metrics.set_gauge(
+                "xuanji_artifact_count", artifact_store.artifact_count()
+            )
+        return PlainTextResponse(
+            metrics.render(), media_type="text/plain; version=0.0.4"
+        )
+
+    @app.get("/debug/state")
+    async def debug_state() -> dict:
+        """Runtime state introspection for development and diagnostics.
+
+        Exposes internal connection and surface state; intended for local
+        development only. In production this endpoint should be blocked
+        by the reverse proxy or bound to localhost only.
+        """
+        device_list = []
+        for device in store.list_devices():
+            device_id = device["device_id"]
+            device_list.append({
+                "device_id": device_id,
+                "boot_id": device["boot_id"],
+                "role": device["role"],
+                "connection_id": device["connection_id"],
+                "online": online_socket(device) is not None,
+                "surfaces": [
+                    {
+                        "surface_id": sid,
+                        "view": store.get_surface_view(device_id, sid),
+                    }
+                    for sid in store.list_surfaces(device_id)
+                ],
+            })
+        return {
+            "connections": {
+                "active": len(connections),
+                "ids": list(connections.keys()),
+            },
+            "devices": device_list,
+            "agent": {
+                "url": getattr(agent_client, "_base_url", None),
+                "type": type(agent_client).__name__,
+            },
+            "artifacts": {
+                "enabled": artifact_store is not None,
+                "count": artifact_store.artifact_count() if artifact_store else 0,
+                "total_bytes": artifact_store.total_size_bytes() if artifact_store else 0,
+            },
+            "database": {
+                "path": store.path,
+                "journal_mode": store.journal_mode,
+                "size_bytes": store.db_size_bytes(),
+            },
+        }
 
     @app.post("/v1/artifacts")
     async def publish_artifact(body: ArtifactPublishRequest) -> dict:
@@ -576,6 +737,7 @@ def create_app(
         await websocket.accept()
         connection_id = uuid4().hex
         connections[connection_id] = (websocket, time.monotonic())
+        metrics.inc("xuanji_ws_connections_total")
         input_tasks: set[asyncio.Task] = set()
 
         async def process(message: Any) -> None:
@@ -611,6 +773,7 @@ def create_app(
                             "type": "input.rejected", "event_id": message.get("event_id"),
                             "reason": "busy",
                         })
+                        metrics.inc("xuanji_input_events_total", status="rejected", reason="busy")
                         continue
                     task = asyncio.create_task(process(message))
                     input_tasks.add(task)
@@ -626,6 +789,7 @@ def create_app(
             connections.pop(connection_id, None)
             orchestrator.unbind(connection_id)
             pusher.unbind(websocket)
+            metrics.inc("xuanji_ws_connections_closed_total")
 
     return app
 
@@ -652,6 +816,72 @@ async def _run_idle_policy(
                 type(exc).__name__,
             )
         await asyncio.sleep(IDLE_TICK_SECONDS)
+
+
+async def _run_store_maintenance(store: Store, interval_seconds: float) -> None:
+    """Periodically checkpoint WAL and VACUUM the SQLite database.
+
+    Checkpoints run every interval; VACUUM runs only when the database file
+    exceeds a threshold (100 MB) to avoid unnecessary I/O on small databases.
+    One failed tick never kills the scheduler.
+    """
+    vacuum_threshold_bytes = 100 * 1024 * 1024  # 100 MB
+    while True:
+        try:
+            result = store.wal_checkpoint("TRUNCATE")
+            logger.info(
+                "WAL checkpoint: busy=%s log=%s checkpointed=%s",
+                result["busy"], result["log"], result["checkpointed"],
+            )
+            if store.db_size_bytes() > vacuum_threshold_bytes:
+                logger.info("database exceeds %d bytes; running VACUUM", vacuum_threshold_bytes)
+                store.vacuum()
+                logger.info("VACUUM completed; new size=%d bytes", store.db_size_bytes())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "store maintenance failed with %s; retrying next tick",
+                type(exc).__name__,
+            )
+        await asyncio.sleep(interval_seconds)
+
+
+async def _run_artifact_maintenance(
+    artifact_store: ArtifactStore,
+    max_total_bytes: int,
+    interval_seconds: float,
+    protected_ids: tuple[str, ...] = (),
+) -> None:
+    """Periodically enforce artifact store quota via LRU eviction.
+
+    Protected artifact versions (for example the locked engine referenced by
+    pages) are retained even under quota pressure. One failed tick never kills
+    the scheduler.
+    """
+    while True:
+        try:
+            evicted = artifact_store.enforce_quota(
+                max_total_bytes, protected_ids=protected_ids)
+            if evicted["versions"]:
+                logger.info(
+                    "artifact quota enforced: evicted %d version(s), %d bytes freed",
+                    evicted["versions"], evicted["bytes"],
+                )
+            if (evicted["protected_versions"]
+                    and artifact_store.total_size_bytes() > max_total_bytes):
+                logger.warning(
+                    "protected artifacts exceed quota (%d > %d bytes)",
+                    artifact_store.total_size_bytes(), max_total_bytes,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "artifact maintenance failed with %s; retrying next tick",
+                type(exc).__name__,
+            )
+        await asyncio.sleep(interval_seconds)
 
 
 async def _run_heartbeat_sweep(
@@ -723,10 +953,17 @@ async def _handle_message(
         event = InputEvent.model_validate(message)
         # Only accepted input refreshes idle activity; stale, duplicate or
         # foreign input must not keep a device awake.
+        start = time.monotonic()
         replies = await orchestrator.handle_input(event, connection_id=connection_id)
+        duration = time.monotonic() - start
+        metrics.observe("xuanji_input_event_duration_seconds", duration)
         if not replies or replies[0].get("type") != "input.rejected":
             device_id = orchestrator.authorize_surface(connection_id, event.surface_id)
             policy.mark_activity(device_id, event.surface_id)
+            metrics.inc("xuanji_input_events_total", status="accepted")
+        else:
+            reason = replies[0].get("reason", "unknown") if replies else "unknown"
+            metrics.inc("xuanji_input_events_total", status="rejected", reason=reason)
         return replies
     if kind == "surface.ack":
         ack = SurfaceAck.model_validate(message)

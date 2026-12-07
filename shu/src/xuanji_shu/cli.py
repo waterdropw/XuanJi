@@ -24,11 +24,15 @@ import uvicorn
 from .agent_app import create_app as create_agent_app
 from .agent_client import AgentClient, resolved_agent_timeout
 from .agent_runtime import AgentRuntime
-from .app import create_app as create_shu_app
+from .app import configure_logging, create_app as create_shu_app
 from .artifacts import ArtifactStore
 from .artifact_publisher import ArtifactPublisher
 from .mdns_publish import ShuMdnsPublisher
-from .model_provider import DEFAULT_PUBLISH_BASE_URL, provider_from_env
+from .model_provider import (
+    DEFAULT_PROVENANCE_LOG,
+    DEFAULT_PUBLISH_BASE_URL,
+    provider_from_env,
+)
 
 DEFAULT_DB_PATH = "xuanji-shu.db"
 DEFAULT_AGENT_URL = "http://127.0.0.1:8001"
@@ -63,6 +67,13 @@ def agent_settings(env: dict[str, str] | None = None) -> dict:
     }
 
 
+def offline_provenance_log(env: dict[str, str] | None = None) -> str | None:
+    """Provenance path for the offline runtime; empty string disables it."""
+    source = os.environ if env is None else env
+    raw = source.get("XUANJI_PROVENANCE_LOG", DEFAULT_PROVENANCE_LOG)
+    return raw.strip() or None
+
+
 def service_source_identity(role: str) -> dict:
     """Identify loaded package sources without paths or code in the event."""
     expected = Path(__file__).resolve().parent
@@ -92,8 +103,36 @@ def log_service_source(role: str) -> None:
     logger.info("service source identity %s", json.dumps(service_source_identity(role), sort_keys=True))
 
 
+def _maybe_enable_debugpy() -> None:
+    """Enable debugpy remote debugging when ``SHU_DEBUGPY`` is set.
+
+    The value is the listen port (default ``5678``). The debugger waits
+    for the client to attach before continuing, so set
+    ``SHU_DEBUGPY_WAIT=1`` to block startup until attached.
+    """
+    port_str = os.environ.get("SHU_DEBUGPY", "").strip()
+    if not port_str:
+        return
+    try:
+        import debugpy
+    except ImportError:
+        logger = logging.getLogger(__name__)
+        logger.warning("SHU_DEBUGPY set but debugpy is not installed")
+        return
+    port = int(port_str)
+    debugpy.listen(("127.0.0.1", port))
+    logger = logging.getLogger(__name__)
+    logger.info("debugpy listening on 127.0.0.1:%d", port)
+    if os.environ.get("SHU_DEBUGPY_WAIT", "").strip() in {"1", "true", "yes"}:
+        logger.info("waiting for debugger to attach...")
+        debugpy.wait_for_client()
+        logger.info("debugger attached")
+
+
 def run_shu() -> None:
     """Serve the Shu app (``/health`` + ``/ws/v1``)."""
+    configure_logging()
+    _maybe_enable_debugpy()
     settings = shu_settings()
     publisher = None
     if os.environ.get("SHU_MDNS", "1") != "0":
@@ -125,8 +164,54 @@ def run_shu() -> None:
     uvicorn.run(app, host=settings["host"], port=settings["port"])
 
 
+def run_shu_dev() -> None:
+    """Development server with auto-reload and debug logging.
+
+    Enables uvicorn's ``--reload`` (watches ``shu/src``) and sets
+    ``SHU_LOG_LEVEL=DEBUG`` unless already configured.
+    """
+    os.environ.setdefault("SHU_LOG_LEVEL", "DEBUG")
+    configure_logging()
+    _maybe_enable_debugpy()
+    settings = shu_settings()
+    publisher = None
+    if os.environ.get("SHU_MDNS", "1") != "0":
+        publisher = ShuMdnsPublisher(
+            settings["port"],
+            site=os.environ.get("SHU_SITE", DEFAULT_SITE),
+            cluster=os.environ.get("SHU_CLUSTER", DEFAULT_CLUSTER),
+            instance=os.environ.get("SHU_INSTANCE") or None,
+        )
+    artifact_base_url = (
+        settings["artifact_base_url"]
+        or f"http://127.0.0.1:{settings['port']}"
+    )
+    app = create_shu_app(
+        database_path=settings["database_path"],
+        agent_client=AgentClient(
+            settings["agent_url"], timeout=settings["agent_timeout"]
+        ),
+        mdns_publisher=publisher,
+        artifact_store=ArtifactStore(settings["artifact_dir"]),
+        artifact_base_url=artifact_base_url,
+        db_journal_mode=settings["db_journal_mode"],
+    )
+    log_service_source("shu")
+    uvicorn.run(
+        "xuanji_shu.app:create_app",
+        factory=True,
+        host=settings["host"],
+        port=settings["port"],
+        reload=True,
+        reload_dirs=["shu/src"],
+        log_level="debug",
+    )
+
+
 def run_agent() -> None:
     """Serve the agent worker; its lifespan releases the provider."""
+    configure_logging()
+    _maybe_enable_debugpy()
     settings = agent_settings()
     # Only this safe evidence logger is enabled; HTTP debug logs can expose
     # headers and user content and must not be enabled for model acceptance.
@@ -144,7 +229,10 @@ def run_agent() -> None:
         publisher = ArtifactPublisher(
             os.environ.get("SHU_ARTIFACT_API_URL", DEFAULT_PUBLISH_BASE_URL)
         )
-        runtime = AgentRuntime(provider=None, publisher=publisher)
+        runtime = AgentRuntime(
+            provider=None, publisher=publisher,
+            provenance_log=offline_provenance_log(),
+        )
     else:
         # Hash the normalized endpoint; never log the URL, credentials, env,
         # request content or provider __dict__. These are effective settings.
@@ -164,3 +252,48 @@ def run_agent() -> None:
     app = create_agent_app(runtime)
     log_service_source("agent")
     uvicorn.run(app, host=settings["host"], port=settings["port"])
+
+
+def run_agent_dev() -> None:
+    """Development agent worker with auto-reload and debug logging."""
+    os.environ.setdefault("SHU_LOG_LEVEL", "DEBUG")
+    configure_logging()
+    _maybe_enable_debugpy()
+    settings = agent_settings()
+    evidence_logger = logging.getLogger("xuanji_shu.model_provider")
+    evidence_logger.setLevel(logging.DEBUG)
+    evidence_logger.addHandler(logging.StreamHandler())
+    evidence_logger.propagate = False
+    provider = provider_from_env()
+    if provider is None:
+        evidence_logger.info("model provider offline")
+        publisher = ArtifactPublisher(
+            os.environ.get("SHU_ARTIFACT_API_URL", DEFAULT_PUBLISH_BASE_URL)
+        )
+        runtime = AgentRuntime(
+            provider=None, publisher=publisher,
+            provenance_log=offline_provenance_log(),
+        )
+    else:
+        try:
+            endpoint = str(httpx.URL(provider.base_url)).rstrip("/")
+        except (httpx.InvalidURL, ValueError):
+            raise ValueError("model provider endpoint cannot be normalized") from None
+        evidence_logger.info("model provider configured %s", json.dumps({
+            "name": type(provider).__name__, "model": provider.model,
+            "max_tokens": provider.max_tokens, "timeout_seconds": provider.timeout,
+            "max_concurrency": provider.max_concurrency,
+            "thinking_disabled": getattr(provider, "thinking_disabled", False),
+            "endpoint_sha256": hashlib.sha256(endpoint.encode()).hexdigest(),
+        }, sort_keys=True, allow_nan=False))
+        runtime = AgentRuntime(provider=provider)
+    app = create_agent_app(runtime)
+    log_service_source("agent")
+    uvicorn.run(
+        "xuanji_shu.agent_app:app",
+        host=settings["host"],
+        port=settings["port"],
+        reload=True,
+        reload_dirs=["shu/src"],
+        log_level="debug",
+    )

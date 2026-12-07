@@ -20,6 +20,9 @@ function harness(options = {}) {
       this.tagName = tag; this.children = []; this.parentNode = null; this.style = {};
       this.className = ''; this._text = ''; this.listeners = new Map();
       this.classList = { toggle: () => {} };
+      this.clientLeft = 0; this.clientTop = 0;
+      this.clientWidth = 140; this.clientHeight = 60;
+      this.contentWindow = {};
     }
     setAttribute(name, value) { this[name] = value; }
     set id(value) { this._id = value; elements.set(value, this); }
@@ -104,10 +107,32 @@ function harness(options = {}) {
 const text = value => ({ component: 'Text', props: { text: value }, children: [] });
 const button = (label = '+1', action = 'counter.increment') => ({ component: 'Button', props: { text: label, action }, children: [] });
 const column = (...children) => ({ component: 'Column', props: {}, children });
-const sw = (rev, ui = text(`rev ${rev}`), extra = {}) => ({ type: 'surface.switch', surface_id: 'main', session_id: 's1', view_rev: rev, display: 'on', ui, ...extra });
+// A2UI fixture builders: nested ergonomics flatten into the wire payload.
+let uid = 0;
+function flatten(node, list) {
+  const id = 'c' + (++uid);
+  const entry = { id, component: { type: node.component, ...node.props } };
+  const kids = node.children.map(ch => flatten(ch, list));
+  if (kids.length === 1) entry.component.child = kids[0];
+  else if (kids.length > 1) entry.component.children = kids;
+  list.push(entry);
+  return id;
+}
+const payload = tree => { uid = 0; const list = []; flatten(tree, list);
+  return { surfaceId: 'main', catalogId: 'xuanji/display@1', components: list, dataModel: {} }; };
+const raw = (components, dataModel = {}) =>
+  ({ surfaceId: 'main', catalogId: 'xuanji/display@1', components, dataModel });
+const counterPayload = (value = 0) => ({ surfaceId: 'main', catalogId: 'xuanji/display@1', components: [
+  { id: 'root', component: { type: 'Column', children: ['value', 'inc'] } },
+  { id: 'value', component: { type: 'Text', text: { path: '$.dataModel.counter.value' } } },
+  { id: 'inc', component: { type: 'Button', text: '+1', action: 'counter.increment' } }],
+  dataModel: { counter: { value } } });
+const sw = (rev, ui = text(`rev ${rev}`), extra = {}) => ({ type: 'surface.switch', surface_id: 'main', session_id: 's1', view_rev: rev, display: 'on', ui: ui && ui.catalogId ? ui : payload(ui), ...extra });
 const blank = (rev, wake = ['network', 'touch']) => ({ type: 'surface.blank', surface_id: 'main', view_rev: rev, display: 'off', wake_mask: wake });
 const patch = (base, rev, ops, extra = {}) => ({ type: 'surface.patch', surface_id: 'main', session_id: 's1', base_view_rev: base, view_rev: rev, ops, ...extra });
-function active() { const h = harness(); h.ready(); h.msg(sw(1, column(text('0'), button()))); h.paint(); return h; }
+const dm = value => ({ type: 'updateDataModel', values: { '/counter/value': value } });
+const dm2 = (pointer, value) => ({ type: 'updateDataModel', values: { [pointer]: value } });
+function active() { const h = harness(); h.ready(); h.msg(sw(1, counterPayload(0))); h.paint(); return h; }
 
 test('page script syntax and CGI executable syntax', () => {
   new vm.Script(source);
@@ -126,7 +151,7 @@ test('hello uses identity/boot baseline and no business storage', () => {
 });
 test('not ready, foreign surface/device/boot and malformed frames cannot render', () => {
   const h = harness(); h.sockets[0].open(); h.msg(sw(10));
-  assert.equal(h.c.session.tree, null); h.msg({ type: 'device.ready' });
+  assert.equal(h.c.session.surface, null); h.msg({ type: 'device.ready' });
   [null, [], 42, '{broken', sw(10, text('wrong'), { surface_id: 'secondary' }),
     sw(10, text('wrong'), { device_id: 'panel-b' }), sw(10, text('wrong'), { boot_id: 'boot-b' })].forEach(m => h.msg(m));
   assert.equal(h.c.session.rev, 0); assert.equal(h.messages('surface.resync').length, 0);
@@ -137,7 +162,7 @@ test('monotonic switch/blank, duplicate switch disallowed except pending resync'
   h.c.requestResync(); h.msg(sw(4, text('resynced'))); h.paint();
   assert.equal(h.elements.get('surface').textContent, 'resynced'); assert.equal(h.c.session.resyncPending, false);
   h.msg(blank(5)); h.msg(sw(4)); h.msg(blank(3)); h.paint();
-  assert.equal(h.c.session.rev, 5); assert.equal(h.c.session.tree, null);
+  assert.equal(h.c.session.rev, 5); assert.equal(h.c.session.surface, null);
   assert.equal(h.elements.get('blackout').style.display, 'block');
   assert.equal(h.elements.get('surface').children.length, 0);
   assert.equal(h.messages('surface.ack').at(-1).view_rev, 5);
@@ -167,7 +192,7 @@ test('opaque full-screen static business layer stacks above animated fallback', 
 });
 test('shared broadcasts without input_seq still apply after local input and same-rev resync is accepted', () => {
   const h = active(); h.c.sendInput('counter.increment'); h.c.sendInput('counter.increment');
-  h.msg(patch(1, 2, [{ path: [0], ui: text('shared 2') }]));
+  h.msg(patch(1, 2, [dm('shared 2')]));
   assert.equal(h.c.session.rev, 2); assert.equal(h.c.session.inputSeq, 2);
   h.msg(sw(3, column(text('shared snapshot'), button())));
   assert.equal(h.c.session.rev, 3);
@@ -184,36 +209,36 @@ test('ACK waits for two frames and superseded/old epoch callbacks cannot ACK', (
   h.msg(sw(3)); h.sockets[0].close(); h.paint();
   assert.equal(h.messages('surface.ack').length, 1);
 });
-test('patch child indices and root replacements atomically commit immutable trees', () => {
-  const h = active(), old = h.c.session.tree, oldDOM = h.elements.get('surface').children[0];
-  h.msg(patch(1, 2, [{ path: [0], ui: text('1') }]));
-  assert.equal(old.children[0].props.text, '0'); assert.ok(Object.isFrozen(h.c.session.tree.children));
+test('updateDataModel patches commit atomically, mutate only dataModel and re-render bindings', () => {
+  const h = active(), old = h.c.session.surface, oldDOM = h.elements.get('surface').children[0];
+  h.msg(patch(1, 2, [dm(1)]));
+  assert.equal(old.dataModel.counter.value, 0); assert.ok(Object.isFrozen(h.c.session.surface.components));
   assert.notEqual(h.elements.get('surface').children[0], oldDOM);
   assert.equal(h.elements.get('surface').textContent, '1+1');
-  h.msg(patch(2, 3, [{ path: [], ui: text('root') }])); h.paint();
-  assert.equal(h.elements.get('surface').textContent, 'root');
+  h.msg(patch(2, 3, [dm('root')])); h.paint();
+  assert.equal(h.elements.get('surface').textContent, 'root+1');
+  assert.equal(h.c.session.surface.dataModel.counter.value, 'root');
   assert.equal(h.messages('surface.ack').at(-1).view_rev, 3);
 });
 test('patch base_rev alias supported but conflicting canonical base rejected', () => {
   const h = active();
-  const p = patch(1, 2, [{ ui: text('alias') }]); delete p.base_view_rev; p.base_rev = 1;
+  const p = patch(1, 2, [dm('alias')]); delete p.base_view_rev; p.base_rev = 1;
   h.msg(p); assert.equal(h.c.session.rev, 2);
-  h.msg(patch(99, 3, [{ ui: text('bad') }], { base_rev: 2 }));
+  h.msg(patch(99, 3, [dm('bad')], { base_rev: 2 }));
   assert.equal(h.c.session.rev, 2); assert.equal(h.c.session.resyncPending, true);
 });
 for (const [name, make] of Object.entries({
-  baseline: () => patch(0, 2, [{ ui: text('bad') }]),
-  session: () => patch(1, 2, [{ ui: text('bad') }], { session_id: 's2' }),
-  path: () => patch(1, 2, [{ path: [99], ui: text('bad') }]),
-  negative: () => patch(1, 2, [{ path: [-1], ui: text('bad') }]),
-  fractional: () => patch(1, 2, [{ path: [0.5], ui: text('bad') }]),
-  boolean: () => patch(1, 2, [{ path: [true], ui: text('bad') }]),
-  stringPath: () => patch(1, 2, [{ path: '__proto__', ui: text('bad') }]),
-  unsupportedOp: () => patch(1, 2, [{ path: [], ui: text('bad'), op: 'eval' }]),
-  partialFailure: () => patch(1, 2, [{ path: [0], ui: text('changed') }, { path: [9], ui: text('bad') }]),
-  tooManyOps: () => patch(1, 2, Array.from({ length: 129 }, () => ({ ui: text('bad') }))),
+  baseline: () => patch(0, 2, [dm(2)]),
+  session: () => patch(1, 2, [dm(2)], { session_id: 's2' }),
+  missingPointer: () => patch(1, 2, [dm2('/counter/nope', 2)]),
+  stringPointer: () => patch(1, 2, [{ type: 'updateDataModel', values: { 'counter.value': 2 } }]),
+  unsupportedOp: () => patch(1, 2, [{ type: 'updateDataModel', values: { '/counter/value': 2 }, op: 'eval' }]),
+  legacyTreeOp: () => patch(1, 2, [{ path: [], ui: text('legacy') }]),
+  partialFailure: () => patch(1, 2, [dm(2), dm2('/counter/nope', 3)]),
+  tooManyOps: () => patch(1, 2, Array.from({ length: 129 }, () => dm(2))),
   noOps: () => patch(1, 2, []),
-  badTree: () => patch(1, 2, [{ ui: { component: 'Script' } }])
+  missingType: () => patch(1, 2, [{ values: { '/counter/value': 2 } }]),
+  missingValues: () => patch(1, 2, [{ type: 'updateDataModel' }])
 })) test(`invalid patch ${name} preserves DOM/rev and requests one resync`, () => {
   const h = active(), node = h.elements.get('surface').children[0];
   h.msg(make()); h.msg(make());
@@ -223,14 +248,14 @@ for (const [name, make] of Object.entries({
 test('resync times out/retries, newer patch cannot bypass pending snapshot, same version recovery', () => {
   const h = active(); h.c.requestResync(); h.c.requestResync();
   h.advance(3000); assert.equal(h.messages('surface.resync').length, 2);
-  h.msg(patch(1, 2, [{ ui: text('not snapshot') }])); assert.equal(h.c.session.rev, 1);
+  h.msg(patch(1, 2, [dm(2)])); assert.equal(h.c.session.rev, 1);
   h.msg(sw(1, text('full'))); h.advance(3000);
   assert.equal(h.messages('surface.resync').length, 2); assert.equal(h.c.session.resyncPending, false);
 });
 test('resync sends at most three attempts then reconnects and registers for a full snapshot', () => {
   const h = active(); h.c.requestResync(); h.advance(9000);
   assert.equal(h.messages('surface.resync').length, 3);
-  assert.equal(h.c.session.ready, false); assert.equal(h.c.session.tree, null);
+  assert.equal(h.c.session.ready, false); assert.equal(h.c.session.surface, null);
   assert.equal(h.c.session.resyncPending, false);
   h.advance(1000); h.ready(); h.msg(sw(1, text('replayed')));
   assert.equal(h.messages('device.hello').length, 2); assert.equal(h.c.session.ready, true);
@@ -238,33 +263,42 @@ test('resync sends at most three attempts then reconnects and registers for a fu
 });
 test('late old revisions neither request resync nor force a reconnect', () => {
   const h = active(); h.msg(sw(10));
-  for (let i = 0; i < 10; i++) { h.msg(sw(2)); h.msg(blank(3)); h.msg(patch(1, 2, [{ ui: text('old') }])); }
+  for (let i = 0; i < 10; i++) { h.msg(sw(2)); h.msg(blank(3)); h.msg(patch(1, 2, [dm(2)])); }
   assert.equal(h.c.session.rev, 10); assert.equal(h.messages('surface.resync').length, 0);
   assert.equal(h.sockets.length, 1); assert.equal(h.c.session.ready, true);
 });
 test('blank resync same version ends retry without restoring business tree', () => {
   const h = active(); h.msg(blank(2)); h.c.requestResync(); h.msg(blank(2)); h.advance(3000);
-  assert.equal(h.c.session.rev, 2); assert.equal(h.c.session.tree, null);
+  assert.equal(h.c.session.rev, 2); assert.equal(h.c.session.surface, null);
   assert.equal(h.c.session.resyncPending, false); assert.equal(h.messages('surface.resync').length, 1);
 });
-for (const [name, tree] of Object.entries({
-  component: { component: 'iframe', props: {}, children: [] },
-  dangerousProp: { component: 'Text', props: { onclick: 'alert(1)' } },
-  style: { component: 'Text', props: { style: 'display:none' } },
-  url: { component: 'Text', props: { src: 'https://evil' } },
-  prototype: JSON.parse('{"component":"Text","props":{"__proto__":{}}}'),
-  unknownAction: button('evil', 'shell.exec'),
-  actionOnText: { component: 'Text', props: { action: 'counter.increment' } },
-  objectText: { component: 'Text', props: { text: {} } },
-  arrayProps: { component: 'Text', props: [] },
-  nullChild: column(null),
-  unknownNodeKey: { ...text('bad'), html: '<script>' },
-  textLimit: text('a'.repeat(8193)),
-  nodeLimit: column(...Array.from({ length: 512 }, () => text('a'))),
-  totalTextLimit: column(...Array.from({ length: 5 }, () => text('a'.repeat(8192)))),
-  depthLimit: Array.from({ length: 32 }).reduce(node => column(node), text('deep'))
+for (const [name, make] of Object.entries({
+  component: () => raw([{ id: 'a', component: { type: 'iframe' } }]),
+  dangerousProp: () => raw([{ id: 'a', component: { type: 'Text', text: 'x', onclick: 'alert(1)' } }]),
+  style: () => raw([{ id: 'a', component: { type: 'Text', text: 'x', style: 'display:none' } }]),
+  url: () => raw([{ id: 'a', component: { type: 'Text', text: 'x', src: 'https://evil' } }]),
+  prototype: () => JSON.parse('{"surfaceId":"main","catalogId":"xuanji/display@1","components":[{"id":"a","component":{"type":"Text","text":"x","__proto__":{}}}],"dataModel":{}}'),
+  unknownAction: () => payload(button('evil', 'shell.exec')),
+  actionOnText: () => raw([{ id: 'a', component: { type: 'Text', text: 'x', action: 'counter.increment' } }]),
+  objectText: () => raw([{ id: 'a', component: { type: 'Text', text: {} } }]),
+  arrayComponent: () => raw([{ id: 'a', component: [] }]),
+  nullChild: () => raw([{ id: 'a', component: { type: 'Column', children: [null] } }]),
+  unknownEntryKey: () => ({ ...raw([{ id: 'a', component: { type: 'Text', text: 'x' } }]), html: '<script>' }),
+  badCatalog: () => ({ ...raw([{ id: 'a', component: { type: 'Text', text: 'x' } }]), catalogId: 'other@1' }),
+  twoRoots: () => raw([{ id: 'a', component: { type: 'Text', text: 'x' } }, { id: 'b', component: { type: 'Text', text: 'y' } }]),
+  missingRef: () => raw([{ id: 'a', component: { type: 'Column', children: ['ghost'] } }]),
+  cycle: () => raw([{ id: 'a', component: { type: 'Column', children: ['b'] } }, { id: 'b', component: { type: 'Column', children: ['a'] } }, { id: 'r', component: { type: 'Text', text: 'r' } }]),
+  unreachable: () => raw([{ id: 'r', component: { type: 'Text', text: 'r' } }, { id: 'a', component: { type: 'Column', children: ['b'] } }, { id: 'b', component: { type: 'Column', children: ['a'] } }]),
+  childXor: () => raw([{ id: 'a', component: { type: 'Column', child: 'b', children: ['b'] } }, { id: 'b', component: { type: 'Text', text: 'x' } }]),
+  boundMissing: () => raw([{ id: 'a', component: { type: 'Text', text: { path: '$.dataModel.missing' } } }]),
+  badBindingPath: () => raw([{ id: 'a', component: { type: 'Text', text: { path: 'dataModel.x' } } }]),
+  bindingObject: () => raw([{ id: 'a', component: { type: 'Text', text: { path: '$.dataModel.obj' } } }], { obj: {} }),
+  textLimit: () => payload(text('a'.repeat(8193))),
+  nodeLimit: () => payload(column(...Array.from({ length: 512 }, () => text('a')))),
+  totalTextLimit: () => payload(column(...Array.from({ length: 5 }, () => text('a'.repeat(8192))))),
+  depthLimit: () => payload(Array.from({ length: 32 }).reduce(node => column(node), text('deep')))
 })) test(`unsafe/oversized switch ${name} is rejected before any DOM mutation`, () => {
-  const h = active(), node = h.elements.get('surface').children[0]; h.msg(sw(2, tree));
+  const h = active(), node = h.elements.get('surface').children[0]; h.msg(sw(2, make()));
   assert.equal(h.c.session.rev, 1); assert.equal(h.elements.get('surface').children[0], node);
   assert.equal(h.messages('surface.resync').length, 1);
 });
@@ -285,6 +319,9 @@ test('PageView renders a sandboxed iframe; unsafe srcs/children stay rejected', 
   assert.equal(frame.title, 'xuanji-page');
   assert.equal(frame.className, 'ui-page');
   assert.equal(frame.children.length, 0);
+  // 诊断上报 iframe 内容盒：页面内坐标 ↔ 屏幕坐标的映射依据。
+  assert.deepEqual(h.snapshot().page_view_bounds,
+    { x: 100, y: 200, width: 140, height: 60 });
   // 非 http(s) scheme、无 src、携带 children、src 出现在非 PageView 上：全部拒绝并只请求一次 resync
   for (const bad of [page('javascript:alert(1)'), page('data:text/html,<b>x</b>'), page(null),
                      page('https://x', [text('in')]), { component: 'Text', props: { src: 'https://evil' }, children: [] }]) {
@@ -294,6 +331,45 @@ test('PageView renders a sandboxed iframe; unsafe srcs/children stay rejected', 
   assert.equal(h.elements.get('surface').children[0].children[1].tagName, 'iframe');
   assert.equal(h.messages('surface.resync').length, 1);
   assert.equal(h.c.session.resyncPending, true);
+});
+test('PageView markers relay only whitelisted iframe messages with a monotonic seq', () => {
+  const h = active();
+  const page = { component: 'PageView', props: { src: 'http://10.0.2.2:8000/artifacts/demo/v1' }, children: [] };
+  h.msg(sw(2, column(text('页面'), page)));
+  const frame = h.elements.get('surface').children[0].children[1];
+  const marker = (data, source = frame.contentWindow) => h.emit('message', { source, data });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PAGE_READY' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_CONTROL:explode:10,20,30,40' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PART:cap:320,180' });
+  // 非法来源/类型/语法/长度一律忽略。
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PICK:core' }, {});
+  marker({ type: 'other', marker: 'XUANJI_PICK:core' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PICK:' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PART:cap:1' });
+  marker({ type: 'xuanji-page-marker', marker: 'X' + 'A'.repeat(200) });
+  const snapshot = h.snapshot();
+  assert.deepEqual(snapshot.page_markers, [
+    { seq: 1, marker: 'XUANJI_PAGE_READY' },
+    { seq: 2, marker: 'XUANJI_CONTROL:explode:10,20,30,40' },
+    { seq: 3, marker: 'XUANJI_PART:cap:320,180' }]);
+  assert.equal(snapshot.marker_seq, 3);
+  // 灭屏/切换后旧 iframe 不再可注入。
+  h.msg(blank(4)); h.paint();
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PICK:core' });
+  assert.equal(h.snapshot().marker_seq, 3);
+});
+test('root PageView enters full-screen page mode and leaves it on other trees', () => {
+  const h = active();
+  h.msg(sw(2, { component: 'PageView',
+    props: { src: 'http://10.0.2.2:8000/artifacts/demo/v1' }, children: [] }));
+  assert.equal(h.elements.get('surface').className, 'page-mode');
+  assert.equal(h.elements.get('surface').children[0].tagName, 'iframe');
+  h.msg(sw(3, text('plain')));
+  assert.equal(h.elements.get('surface').className, '');
+  h.msg(sw(4, { component: 'PageView',
+    props: { src: 'http://10.0.2.2:8000/artifacts/demo/v1' }, children: [] }));
+  h.msg(blank(5)); h.paint();
+  assert.equal(h.elements.get('surface').className, '');
 });
 test('Button action, not label, maps to input text; old detached buttons cannot input', () => {
   const h = active(), node = h.elements.get('surface').children[0].children[1]; node.pointer();
@@ -312,18 +388,22 @@ test('black fallback does not reveal shell/debug and touch wake never locally se
   assert.deepEqual(h.snapshot().button_bounds, {});
   h.msg(blank(3, ['touch'])); h.emit('pointerdown', {});
   assert.equal(h.messages('input.event').at(-1).text, '唤醒');
-  assert.equal(h.c.session.display, 'off'); assert.equal(h.c.session.tree, null);
+  assert.equal(h.c.session.display, 'off'); assert.equal(h.c.session.surface, null);
   h.msg(sw(4, text('network wake'))); assert.equal(h.c.session.display, 'on');
   assert.equal(h.elements.get('blackout').style.display, 'none'); assert.equal(h.snapshot().business_visible, true);
 });
 test('display off switch keeps only current snapshot and patch preserves black mask', () => {
-  const h = active(); h.msg(sw(2, column(text('hidden'), button()), { display: 'off' }));
-  assert.ok(h.c.session.tree); assert.equal(h.snapshot().business_visible, false);
-  h.msg(patch(2, 3, [{ path: [0], ui: text('hidden patch') }])); h.paint();
+  const h = active(); h.msg(sw(2, raw([
+    { id: 'root', component: { type: 'Column', children: ['value', 'inc'] } },
+    { id: 'value', component: { type: 'Text', text: { path: '$.dataModel.counter.value' } } },
+    { id: 'inc', component: { type: 'Button', text: '+1', action: 'counter.increment' } }],
+    { counter: { value: 'hidden' } }), { display: 'off' }));
+  assert.ok(h.c.session.surface); assert.equal(h.snapshot().business_visible, false);
+  h.msg(patch(2, 3, [dm('hidden patch')])); h.paint();
   assert.equal(h.c.session.rev, 3); assert.equal(h.c.session.display, 'off');
   assert.equal(h.elements.get('blackout').style.display, 'block');
   assert.equal(h.messages('surface.ack').at(-1).view_rev, 3);
-  h.msg(blank(4)); assert.equal(h.c.session.tree, null);
+  h.msg(blank(4)); assert.equal(h.c.session.surface, null);
 });
 test('native bridge off/on and unsupported result still ACK logical black', () => {
   const h = harness({ bridge: true }); h.ready(); h.msg(sw(1)); h.msg(blank(2));
@@ -345,7 +425,7 @@ test('ping continues during blank, pong seq/RTT validated, missing pong clears o
   h.msg({ type: 'pong', seq: 1 }); h.msg({ type: 'pong', seq: 999 }); h.msg({ type: 'pong', seq: true });
   assert.equal(h.c.session.pongSeq, 2); h.advance(10000);
   assert.equal(h.c.session.ready, false); assert.equal(h.c.session.display, 'on');
-  assert.equal(h.c.session.rev, 0); assert.equal(h.c.session.tree, null);
+  assert.equal(h.c.session.rev, 0); assert.equal(h.c.session.surface, null);
 });
 test('busy incoming surface traffic cannot replace a pong for heartbeat', () => {
   const h = active(); h.advance(10000); h.msg(sw(2)); h.advance(5000);
@@ -355,7 +435,7 @@ test('close clears old business/rev/pending and new epoch starts with full snaps
   const h = active(); h.c.requestResync(); h.sockets[0].close();
   assert.equal(h.c.session.ready, false); assert.equal(h.c.session.resyncPending, false);
   assert.equal(h.elements.get('surface').children.length, 0); assert.equal(h.c.session.sessionId, null);
-  h.advance(1000); h.ready(); h.msg(patch(1, 2, [{ ui: text('no baseline') }]));
+  h.advance(1000); h.ready(); h.msg(patch(1, 2, [dm(1)]));
   assert.equal(h.c.session.rev, 0); h.msg(sw(1, text('new epoch'))); assert.equal(h.c.session.rev, 1);
 });
 test('old socket open/message/close/error cannot pollute current connection or send old ACK', () => {
@@ -400,7 +480,8 @@ test('real diagnostics pointer emits surface.resync and actual bounds/visibility
   assert.equal(h.messages('surface.resync').length, 1); assert.equal(h.messages('input.event').length, 0);
   const snapshot = h.snapshot();
   assert.deepEqual(Object.keys(snapshot).sort(), ['connected', 'business_visible', 'session_id', 'view_rev', 'display',
-    'input_seq', 'pong_seq', 'resync_count', 'resync_pending', 'button_bounds', 'power_mode',
+    'input_seq', 'pong_seq', 'resync_count', 'resync_pending', 'button_bounds', 'page_view_bounds',
+    'page_markers', 'marker_seq', 'power_mode',
     'power_ack_count', 'page_id', 'diag_seq', 'sent_at'].sort());
   assert.deepEqual(snapshot.button_bounds['counter.increment'], { x: 100, y: 200, width: 140, height: 60 });
   assert.ok(snapshot.button_bounds['surface.resync']);

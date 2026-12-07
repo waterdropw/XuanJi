@@ -6,6 +6,11 @@
 #   SHU_QEMU_SMP=N               每台 vCPU 数（TCG 下 2 常比 4 快）
 #   SHU_QEMU_MEMORY_MIB=N        每台内存
 #   SHU_SOAK_SECONDS=0           缩短 soak 迭代
+#   SHU_THREE_ONLY=1             单 QEMU：仅 three.js 引擎/样机链路
+#   SHU_PAGE_GEN_ONLY=1          单 QEMU：真实模型页面生成 → 制品 → PageView
+#                                （默认要求真实模型；离线 demo 需 SHU_AGENT_REQUIRED=0）
+#   SHU_WORKBENCH_GEN=1          单 QEMU：模型生成三维工作台，再生成修改版
+#                                （两轮都要求新制品 + 引擎引用 + 上屏/拖动）
 #   SHU_QEMU_GL=1|0              默认 1：virgl/GLES（WebGL2，3D 验收）；
 #                                0 = 软件渲染（保留给纯协议回归/CI 低配）
 #   SHU_GL_DISPLAY=auto|gtk,gl=on|egl-headless  GL 显示后端（默认自动）
@@ -14,9 +19,25 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd -P)"
 THREE_ONLY="${SHU_THREE_ONLY:-0}"
-# 视觉验证不经过模型；未显式要求时允许离线 Agent。
+PAGE_GEN_ONLY="${SHU_PAGE_GEN_ONLY:-0}"
+WORKBENCH_GEN="${SHU_WORKBENCH_GEN:-0}"
+# three 视觉验证不经过模型；未显式要求时允许离线 Agent。
+# pagegen 默认需要真实模型（离线时走确定性 demo 页，需显式 SHU_AGENT_REQUIRED=0）。
 if [ "$THREE_ONLY" = "1" ] && [ -z "${SHU_AGENT_REQUIRED+x}" ]; then
     SHU_AGENT_REQUIRED=0
+fi
+# 本地模型凭据（不入库）：根目录 .env（KEY=VALUE 每行一条，# 为注释）。
+# 仅注入当前 shell 未设置的变量——显式环境变量优先；离线运行
+# （SHU_AGENT_REQUIRED=0）不注入，保持确定性离线路径。
+ENV_FILE="$ROOT/.env"
+if [ "${SHU_AGENT_REQUIRED:-1}" != "0" ] && [ -f "$ENV_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|\#*) continue ;; esac
+        key="${line%%=*}"
+        if [ -n "$key" ] && [ -z "${!key:-}" ]; then
+            export "$key=${line#*=}"
+        fi
+    done < "$ENV_FILE"
 fi
 case "${SHU_AGENT_REQUIRED:-1}" in
     0) ;;
@@ -26,14 +47,17 @@ case "${SHU_AGENT_REQUIRED:-1}" in
               -z "${XUANJI_ANTHROPIC_AUTH_TOKEN:-}" && -z "${ANTHROPIC_AUTH_TOKEN:-}" &&
               -z "${XUANJI_ANTHROPIC_API_KEY:-}" && -z "${ANTHROPIC_API_KEY:-}" &&
               -z "${XUANJI_OPENAI_API_KEY:-}" && -z "${OPENAI_API_KEY:-}" ]]; then
-            printf '!! FAIL: SHU_AGENT_REQUIRED=1 需要显式模型凭据环境变量或 XUANJI_GENESIS_CONFIG；禁止 provider fallback\n' >&2
+            printf '!! FAIL: SHU_AGENT_REQUIRED=1 需要显式模型凭据环境变量、XUANJI_GENESIS_CONFIG 或根目录 .env；禁止 provider fallback\n' >&2
             exit 1
         fi
         ;;
     *) printf '!! FAIL: SHU_AGENT_REQUIRED 必须为 0 或 1\n' >&2; exit 1 ;;
 esac
 mkdir -p "$ROOT/output/e2e"
-if [ "$THREE_ONLY" = "1" ]; then E2E_PREFIX=three; else E2E_PREFIX=dual; fi
+if [ "$THREE_ONLY" = "1" ]; then E2E_PREFIX=three
+elif [ "$PAGE_GEN_ONLY" = "1" ]; then E2E_PREFIX=pagegen
+elif [ "$WORKBENCH_GEN" = "1" ]; then E2E_PREFIX=wbgen
+else E2E_PREFIX=dual; fi
 ARTIFACTS="${SHU_ARTIFACTS:-$(mktemp -d "$ROOT/output/e2e/${E2E_PREFIX}.XXXXXX")}"
 mkdir -p "$ARTIFACTS"
 ARTIFACTS="$(cd "$ARTIFACTS" && pwd -P)"
@@ -130,6 +154,24 @@ DOCKER_IMAGE_ID="$(docker image inspect --format '{{.Id}}' xuanji-build)"
     printf '!! FAIL: 无法确定实际 Docker image ID\n' >&2; exit 1;
 }
 printf '%s\n' "$DOCKER_IMAGE_ID" > "$ARTIFACTS/docker-image-id.txt"
+# 容器→宿主的 db-read 端口可达性探测：部分宿主防火墙只放行固定端口，
+# host.docker.internal（host-gateway）到随机高位端口会被拦截，driver 的
+# urlopen 只能等超时。不可达时不传 SHU_DB_READ_URL，driver 回退为容器内
+# 直读——本脚本强制 Shu 使用 DELETE journal 模式，绑定挂载上的只读直读
+# 在该模式下与宿主写端共享同内核文件锁，不会观察到撕裂页（WAL 才会）。
+DB_READ_PROBE_LOG="$ARTIFACTS/db-read-probe.log"
+DB_READ_PROBE="$(docker run --pull=never --rm \
+    --add-host=host.docker.internal:host-gateway "$DOCKER_IMAGE_ID" \
+    bash -c "timeout 4 bash -c 'cat < /dev/tcp/host.docker.internal/$DB_READ_PORT' \
+    && echo REACHABLE" 2>"$DB_READ_PROBE_LOG" | tail -n 1 || true)"
+if [ "$DB_READ_PROBE" != "REACHABLE" ]; then
+    printf '>> 宿主 db-read 端口容器侧不可达（见 %s），回退容器内直读 DELETE 模式 DB\n' "$DB_READ_PROBE_LOG"
+    DB_READ_URL_ARG=()
+    DB_READ_TOKEN_ARG=()
+else
+    DB_READ_URL_ARG=("SHU_DB_READ_URL=http://host.docker.internal:$DB_READ_PORT")
+    DB_READ_TOKEN_ARG=("SHU_DB_READ_TOKEN=$DB_READ_TOKEN")
+fi
 CONTAINER_MANIFEST=""
 if [[ -n "${SHU_BASELINE_MANIFEST:-}" ]]; then
     # Copy explicitly selected reports into the existing bind mount (also
@@ -174,8 +216,10 @@ start_shu() {
     # WAL 的 -shm 共享内存索引在 Docker Desktop 绑定挂载上跨宿主/容器不
     # 一致——提交后容器侧可能长期读到上一次 checkpoint 的旧快照（实测：
     # 提交 B 后 12 秒仍只看到 A），导致 present 后立即校验持久化时误判。
+    # 制品 URL 必须用 guest 可达的 slirp 网关地址；默认 127.0.0.1 会让
+    # PageView 指向 guest 自己的 loopback，模型生成页永远加载不到。
     PYTHONPYCACHEPREFIX="$STATE_DIR/pycache" PYTHONDONTWRITEBYTECODE=1 SHU_HOST=0.0.0.0 SHU_PORT=8000 SHU_AGENT_URL=http://127.0.0.1:8001 \
-    SHU_DB_PATH="$SHU_DB" SHU_DB_JOURNAL_MODE=DELETE SHU_IDLE_SECONDS="$IDLE" SHU_MDNS=0 \
+    SHU_DB_PATH="$SHU_DB" SHU_DB_JOURNAL_MODE=DELETE SHU_ARTIFACT_BASE_URL=http://10.0.2.2:8000 SHU_IDLE_SECONDS="$IDLE" SHU_MDNS=0 \
         "$ROOT/shu/.venv/bin/xuanji-shu" > >(relay_log "$SHU_LOG") 2>&1 &
     SHU_PID=$!
 }
@@ -198,8 +242,8 @@ printf -v DRIVER_COMMAND '%q ' env \
     "SHU_DOCKER_IMAGE_ID=$DOCKER_IMAGE_ID" \
     "SHU_BASELINE_MANIFEST=$CONTAINER_MANIFEST" \
     "SHU_DB_PATH=/work/${SHU_DB#"$ROOT"/}" \
-    "SHU_DB_READ_URL=http://host.docker.internal:$DB_READ_PORT" \
-    "SHU_DB_READ_TOKEN=$DB_READ_TOKEN" \
+    ${DB_READ_URL_ARG[@]+"${DB_READ_URL_ARG[@]}"} \
+    ${DB_READ_TOKEN_ARG[@]+"${DB_READ_TOKEN_ARG[@]}"} \
     "SHU_ARTIFACTS=$CONTAINER_ARTIFACTS" \
     "SHU_HOST_TARGET=${SHU_HOST_TARGET:-host.docker.internal:8000}" \
     "SHU_IMAGES=${SHU_IMAGES:-/output/images}" \
@@ -208,6 +252,8 @@ printf -v DRIVER_COMMAND '%q ' env \
     "SHU_E2E_TIMEOUT=${SHU_E2E_TIMEOUT:-180}" \
     "SHU_AGENT_REQUIRED=${SHU_AGENT_REQUIRED:-1}" \
     "SHU_THREE_ONLY=$THREE_ONLY" \
+    "SHU_PAGE_GEN_ONLY=$PAGE_GEN_ONLY" \
+    "SHU_WORKBENCH_GEN=$WORKBENCH_GEN" \
     "SHU_QEMU_GL=${SHU_QEMU_GL:-1}" \
     "SHU_GL_DISPLAY=${SHU_GL_DISPLAY:-auto}" \
     "SHU_XVFB_SCREEN=${SHU_XVFB_SCREEN:-1280x800x24}" \
@@ -226,9 +272,23 @@ for instance in 1 2; do
 done
 # 加速/资源档位（可选）：Linux CI 用 SHU_QEMU_ACCEL=kvm；TCG 下可降 smp
 # 减少多 VM 争抢。仅在显式设置时透传，默认仍为验收基线 tcg/4/1024。
-for variable in SHU_QEMU_ACCEL SHU_QEMU_SMP SHU_QEMU_MEMORY_MIB; do
+for variable in SHU_QEMU_ACCEL SHU_QEMU_SMP SHU_QEMU_MEMORY_MIB \
+                SHU_WORKBENCH_REQUEST SHU_WORKBENCH_MODIFY_REQUEST \
+                SHU_WORKBENCH_SPEC_FILE; do
     if [ -n "${!variable+x}" ]; then
         printf -v argument '%q ' "$variable=${!variable}"
+        DRIVER_COMMAND+="$argument"
+    fi
+done
+# 兜底：宿主上其余所有 SHU_* 变量自动透传进容器。driver 约定只读 SHU_
+# 前缀配置（契约由 shu/tests/test_e2e_env_contract.py 锁定），多传无害；
+# 显式白名单先行（含 /work、/output 路径翻译的内部变量），此处跳过命令行
+# 中已出现的键，避免宿主原值覆盖翻译后的容器内路径。新增 driver 参数
+# 不再需要两处同步维护白名单——漏转发的静默回退默认值曾让模型照默认
+# 请求生成了错误场景（SHU_WORKBENCH_REQUEST 未透传，2026-12-07）。
+for key in $(env | sed -n 's/^\(SHU_[A-Za-z0-9_]*\)=.*/\1/p' | sort -u); do
+    if [[ "$DRIVER_COMMAND" != *" $key="* ]]; then
+        printf -v argument '%q ' "$key=${!key}"
         DRIVER_COMMAND+="$argument"
     fi
 done
@@ -269,7 +329,7 @@ if (( rc != 0 )); then
     exit "$rc"
 fi
 # 不再沿用单设备 display=off 终态断言；以驱动完整结构化报告为准。
-python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" "$THREE_ONLY" <<'PY'
+python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" "$THREE_ONLY" "$PAGE_GEN_ONLY" "$WORKBENCH_GEN" <<'PY'
 import hashlib
 import json
 import sys
@@ -297,6 +357,67 @@ if mode == "1":
         assert item["result"] == "passed" and item["consecutive_frames"] >= 3
     print(f"three-only PASS：全息样机 {three['screenshot']} -> {three['dragged_screenshot']}"
           f"（colorful={three['colorful_pixel_ratio']}）")
+    raise SystemExit(0)
+pagegen_mode = sys.argv[4] if len(sys.argv) > 4 else "0"
+if pagegen_mode == "1":
+    # 单 QEMU：真实模型（或离线 demo）页面生成 -> 制品 -> PageView -> 拖动。
+    assert len(report["devices"]) == 1
+    pg = report["page_gen"]
+    assert pg["src"].startswith(("http://", "https://"))
+    assert pg["generation_seconds"] > 0
+    assert pg["colorful_pixel_ratio"] > 0.002
+    for key in ("screenshot", "dragged_screenshot"):
+        assert (Path(sys.argv[1]).parent / pg[key]).is_file(), key
+    if report["agent_required"]:
+        evidence = pg["model_evidence"]
+        assert isinstance(evidence, dict) and evidence.get("artifact_published") is True
+        assert pg["engine_referenced"] is True
+    assert report["raster_checks"]
+    for item in report["raster_checks"]:
+        assert item["result"] == "passed" and item["consecutive_frames"] >= 3
+    print(f"pagegen PASS：{pg['model_label']} 生成页 {pg['screenshot']} -> "
+          f"{pg['dragged_screenshot']}（{pg['generation_seconds']:.1f}s，"
+          f"colorful={pg['colorful_pixel_ratio']}，engine_fetched={pg['engine_fetched']}）")
+    raise SystemExit(0)
+wbgen_mode = sys.argv[5] if len(sys.argv) > 5 else "0"
+if wbgen_mode == "1":
+    # 单 QEMU：模型生成工作台，再生成展开/异常标注版本（两轮各自上屏+拖动）。
+    assert len(report["devices"]) == 1
+    wb = report["workbench_gen"]
+    rounds = wb["rounds"]
+    assert len(rounds) == 2
+    for round_item in rounds:
+        assert round_item["src"].startswith(("http://", "https://"))
+        assert round_item["generation_seconds"] > 0
+        assert round_item["colorful_pixel_ratio"] > 0.002
+        for key in ("screenshot", "dragged_screenshot"):
+            assert (Path(sys.argv[1]).parent / round_item[key]).is_file(), key
+        # G2 生成页交互证据：受信场景模板的拾取/联动/爆炸 + 空闲静止。
+        interaction = round_item["interactions"]
+        assert interaction["required"] is True and interaction["verified"] is True
+        assert interaction["page_ready"] is True
+        assert interaction["pick"]["part_id"] == interaction["panel"]["part_id"]
+        assert interaction["explode"]["initial"] in (0, 1)
+        assert interaction["explode"]["final"] != interaction["explode"]["initial"]
+        assert interaction["idle_static"]["equivalent"] is True
+        bounds = interaction["page_view_bounds"]
+        assert bounds["width"] > 0 and bounds["height"] > 0
+        for key in ("panel", "explode"):
+            shot = interaction[key]["screenshot"]
+            assert (Path(sys.argv[1]).parent / shot).is_file(), shot
+        assert round_item["scene_template_referenced"] is True
+        if report["agent_required"]:
+            evidence = round_item["model_evidence"]
+            assert isinstance(evidence, dict) and evidence.get("artifact_published") is True
+            assert round_item["engine_referenced"] is True
+            assert round_item["page_kind"] == "scene"
+    assert rounds[0]["page_html_sha256"] != rounds[1]["page_html_sha256"]
+    assert report["raster_checks"]
+    for item in report["raster_checks"]:
+        assert item["result"] == "passed" and item["consecutive_frames"] >= 3
+    print(f"wbgen PASS：工作台生成 {rounds[0]['screenshot']}（{rounds[0]['generation_seconds']:.1f}s）"
+          f" -> 修改版 {rounds[1]['screenshot']}（{rounds[1]['generation_seconds']:.1f}s），"
+          f"两份新制品，colorful={rounds[0]['colorful_pixel_ratio']}/{rounds[1]['colorful_pixel_ratio']}")
     raise SystemExit(0)
 assert len(report["devices"]) == 2
 assert len({device["device_id"] for device in report["devices"]}) == 2

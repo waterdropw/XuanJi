@@ -13,6 +13,8 @@ from xuanji_shu.orchestrator import (
 )
 from xuanji_shu.store import Store
 
+from .helpers import panel_surface, surface_components
+
 HELLO = DeviceHello(device_id="panel-1", boot_id="b1", role="control", surfaces=["main"])
 
 
@@ -32,7 +34,7 @@ class StubAgentClient:
             session_id=request.session_id,
             run_id=request.run_id,
             message="来自模型",
-            ui_intent={"component": "Text", "props": {"text": "来自模型"}},
+            surface=panel_surface("来自模型"),
             action_request=self.action_request,
         )
 
@@ -76,8 +78,7 @@ async def test_handle_input_routes_decision_into_versioned_switch():
     assert switch["view_rev"] == 1
     assert switch["input_seq"] == 1
     assert switch["event_id"] == "e1"
-    assert switch["ui"]["component"] == "Text"
-    assert switch["ui"]["props"]["text"] == "来自模型"
+    assert surface_components(switch["ui"])["notice"]["text"] == "来自模型"
     assert switch["session_id"]
 
 
@@ -149,7 +150,7 @@ async def test_old_input_seq_never_overrides_newer_surface():
 
     # the surface still holds the newer view, untouched
     assert orch.snapshot("panel-1", "main")["view_rev"] == 1
-    assert orch.snapshot("panel-1", "main")["ui"]["props"]["text"] == "来自模型"
+    assert surface_components(orch.snapshot("panel-1", "main")["ui"])["notice"]["text"] == "来自模型"
 
 
 @pytest.mark.asyncio
@@ -179,12 +180,13 @@ async def test_agent_failure_returns_deterministic_error_ui():
         await orch.handle_input(event(seq=2, event_id="e2", text="二"), connection_id="c1")
     )[0]
     assert first["type"] == "surface.switch"
-    assert first["ui"]["component"] == "TextPanel"
-    assert first["ui"]["props"]["text"] == AGENT_ERROR_UI_TEXT
+    notice = surface_components(first["ui"])["notice"]
+    assert notice["type"] == "TextPanel"
+    assert notice["text"] == AGENT_ERROR_UI_TEXT
     # deterministic: the error UI never varies with the failing request
     assert first["ui"] == second["ui"]
     # the error text carries no transport detail from the exception
-    assert "503" not in first["ui"]["props"]["text"]
+    assert "503" not in notice["text"]
 
 
 @pytest.mark.asyncio
@@ -196,14 +198,18 @@ async def test_unrenderable_decision_degrades_to_error_ui():
                 session_id=request.session_id,
                 run_id=request.run_id,
                 message="bad",
-                ui_intent={"component": "WebView"},
+                surface={
+                    "surfaceId": "main",
+                    "catalogId": "xuanji/display@1",
+                    "components": [{"id": "x", "component": {"type": "WebView"}}],
+                },
             )
 
     orch = make_orchestrator(BadUiClient())
     orch.register(HELLO, "c1")
     messages = await orch.handle_input(event(), connection_id="c1")
     assert messages[0]["type"] == "surface.switch"
-    assert messages[0]["ui"]["props"]["text"] == AGENT_ERROR_UI_TEXT
+    assert surface_components(messages[0]["ui"])["notice"]["text"] == AGENT_ERROR_UI_TEXT
 
 
 @pytest.mark.asyncio
@@ -214,9 +220,10 @@ async def test_action_request_shows_notice_without_side_effects():
     messages = await orch.handle_input(event(), connection_id="c1")
     assert [m["type"] for m in messages] == ["surface.switch"]
     switch = messages[0]
-    assert switch["ui"]["props"]["text"] == UNSUPPORTED_ACTION_UI_TEXT
+    assert surface_components(switch["ui"])["notice"]["text"] == UNSUPPORTED_ACTION_UI_TEXT
     # the only persisted effect is the notice itself; nothing was executed
-    assert orch.snapshot("panel-1", "main")["ui"]["props"]["text"] == UNSUPPORTED_ACTION_UI_TEXT
+    snapshot = orch.snapshot("panel-1", "main")
+    assert surface_components(snapshot["ui"])["notice"]["text"] == UNSUPPORTED_ACTION_UI_TEXT
 
 
 # -- sessions and connection lifecycle ---------------------------------------
@@ -226,7 +233,7 @@ async def test_action_request_shows_notice_without_side_effects():
 async def test_provided_session_id_is_reused():
     orch = make_orchestrator(StubAgentClient())
     orch.register(HELLO, "c1")
-    orch.present("panel-1", "main", session_id="s-keep", ui={"component": "Text"})
+    orch.present("panel-1", "main", session_id="s-keep", ui=panel_surface("你好"))
     first = (await orch.handle_input(event(session_id="s-keep"), connection_id="c1"))[0]
     second = (
         await orch.handle_input(
@@ -356,7 +363,7 @@ async def test_zombie_connection_is_rejected_after_rebind():
     # zero surface writes: the view still holds the first input only
     snapshot = orch.snapshot("panel-1", "main")
     assert snapshot["view_rev"] == 1
-    assert snapshot["ui"]["props"]["text"] == "来自模型"
+    assert surface_components(snapshot["ui"])["notice"]["text"] == "来自模型"
 
     # the live connection keeps working and its input wins
     fresh = await orch.handle_input(

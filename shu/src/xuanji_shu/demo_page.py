@@ -17,11 +17,25 @@ DEMO_PAGE_ARTIFACT_ID = "demo-page"
 # 页面触发的输入关键词：壳的默认触控上报（"触控"）与七政按钮（日/月/…）
 # 都不会命中，避免把普通触摸当成页面请求。
 PAGE_COMMAND_KEYWORDS = ("3d", "三维", "页面", "demo", "演示", "立方体")
+# 工作台场景：命中时离线运行时发布受信场景模板 + 默认 spec（与模型
+# scene_spec 路径同一代码），让交互门槛无需真实模型即可回归。
+WORKBENCH_COMMAND_KEYWORDS = ("工作台", "爆炸视图", "联动面板")
+WORKBENCH_MODIFY_KEYWORDS = ("展开视图", "爆炸布局", "异常部件")
 
 
 def is_page_command(text: str) -> bool:
     lowered = text.strip().lower()
     return any(keyword in lowered for keyword in PAGE_COMMAND_KEYWORDS)
+
+
+def is_workbench_command(text: str) -> bool:
+    lowered = text.strip().lower()
+    return any(keyword in lowered for keyword in WORKBENCH_COMMAND_KEYWORDS)
+
+
+def is_workbench_modify_command(text: str) -> bool:
+    lowered = text.strip().lower()
+    return any(keyword in lowered for keyword in WORKBENCH_MODIFY_KEYWORDS)
 
 
 DEMO_PAGE_HTML = """<!DOCTYPE html>

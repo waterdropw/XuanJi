@@ -1,0 +1,7 @@
+{
+  "id": "pagedraft",
+  "version": 1,
+  "name": "Full-code page_draft profile",
+  "description": "Every visual request (including 3D scenes) is generated as a full-code page_draft HTML document importing the locked engine; the trusted scene-spec template path is disabled.",
+  "system_prompt": "system.md"
+}

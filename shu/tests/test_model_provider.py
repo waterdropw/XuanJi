@@ -34,15 +34,30 @@ def isolated_model_environment(monkeypatch):
         "XUANJI_ANTHROPIC_DISABLE_THINKING", "XUANJI_ANTHROPIC_MODEL",
         "XUANJI_ANTHROPIC_BASE_URL", "XUANJI_OPENAI_MODEL",
         "XUANJI_OPENAI_BASE_URL", "XUANJI_GENESIS_PROFILE",
+        "XUANJI_GEN_PROFILE",
     ):
         monkeypatch.delenv(name, raising=False)
+    # 测试默认不落盘 provenance；需要验证日志的用例显式传入路径。
+    monkeypatch.setenv("XUANJI_PROVENANCE_LOG", "")
+
+
+def _surface_payload() -> dict:
+    """A minimal, catalog-valid A2UI v1.0 surface for decision fixtures."""
+    return {
+        "surfaceId": "main",
+        "catalogId": "xuanji/display@1",
+        "components": [
+            {"id": "notice", "component": {"type": "TextPanel", "text": "ok"}},
+        ],
+        "dataModel": {},
+    }
 
 
 DECISION_INPUT = {
     "session_id": "s1",
     "run_id": "r1",
     "message": "ok",
-    "ui_intent": {"component": "TextPanel", "props": {"text": "ok"}},
+    "surface": _surface_payload(),
 }
 
 
@@ -123,7 +138,7 @@ async def test_anthropic_tool_use_becomes_decision():
     assert decision.action_request is None
     assert decision.run_id == "r1"
     assert decision.message == "ok"
-    assert decision.ui_intent["component"] == "TextPanel"
+    assert decision.surface["components"][0]["component"]["type"] == "TextPanel"
     await provider.aclose()
 
 
@@ -183,16 +198,15 @@ async def test_openai_uses_json_schema_response_format():
     assert schema["name"] == "agent_decision"
     # Compatibility: strict mode requires recursively closed schemas
     # (additionalProperties: false on every nested object), which the
-    # free-form ui_intent props tree the protocol mandates can never
+    # open-ended dataModel the A2UI surface payload carries can never
     # satisfy — a strict request risks a real endpoint 400ing. So the
     # request is strict=False (schema only guides the model) and the
-    # hard validation stays local: AgentDecision DTO + validate_ui_tree.
+    # hard validation stays local: AgentDecision DTO + validate_surface.
     assert schema["strict"] is False
     assert schema["schema"]["required"] == [
         "session_id",
         "run_id",
         "message",
-        "ui_intent",
     ]
     assert schema["schema"]["additionalProperties"] is False
     assert payload["model"] == "test"
@@ -225,7 +239,7 @@ def test_anthropic_rejects_dual_and_missing_credentials():
         AnthropicProvider(model="m")
 
 
-# --- Request body: thinking flag, ID envelope, pinned ui_intent schema ------
+# --- Request body: thinking flag, ID envelope, pinned surface schema -------
 
 
 @pytest.mark.asyncio
@@ -411,7 +425,7 @@ async def test_empty_intent_guidance_keeps_original_input_and_forbids_invented_a
                   next(message["content"] for message in payload["messages"] if message["role"] == "system"))
         assert "An absent or empty allowed_tools list grants no actions" in system
         assert "If text is empty or whitespace-only" in system
-        assert "do not invent a task, Button, props.action" in system
+        assert "do not invent a task, Button, action, presentation_request or action_request" in system
         envelope = json.loads(payload["messages"][-1]["content"])
         assert envelope["text"] == text
     finally:
@@ -419,25 +433,27 @@ async def test_empty_intent_guidance_keeps_original_input_and_forbids_invented_a
 
 
 @pytest.mark.asyncio
-async def test_anthropic_ui_intent_schema_pins_structure():
+async def test_anthropic_surface_schema_pins_structure():
     captured: list[httpx.Request] = []
     provider = AnthropicProvider(
         api_key="test", model="m", transport=anthropic_mock(captured)
     )
     await provider.decide(_full_request())
     payload = json.loads(captured[0].content)
-    # The system prompt names the three required ui_intent fields and
-    # the required field name is component, not a type alias.
+    # The system prompt names the four surface fields and the component
+    # discriminator is type, not a component alias.
     system = payload["system"]
-    for word in ("component", "props", "children"):
+    for word in ("surfaceId", "catalogId", "components", "dataModel"):
         assert word in system
     schema = payload["tools"][0]["input_schema"]
-    node = schema["$defs"]["ui_node"]
-    assert schema["properties"]["ui_intent"] == node
-    assert schema["properties"]["ui_intent"]["type"] == "object"
-    assert node["required"] == ["component", "props", "children"]
-    assert node["properties"]["component"]["enum"] == ["TextPanel", "Button"]
-    assert node["properties"]["children"]["items"] == {"$ref": "#/$defs/ui_node"}
+    surface = schema["properties"]["surface"]
+    assert surface["type"] == ["object", "null"]
+    assert surface["required"] == ["surfaceId", "catalogId", "components"]
+    entry = surface["properties"]["components"]["items"]
+    assert entry["required"] == ["id", "component"]
+    component = entry["properties"]["component"]
+    assert component["properties"]["type"]["enum"] == ["TextPanel", "Button"]
+    assert component["properties"]["action"]["enum"] == ["counter.increment"]
     await provider.aclose()
 
 
@@ -564,7 +580,14 @@ async def test_providers_reject_invalid_dto(provider_factory):
 async def test_providers_reject_disallowed_component(provider_factory):
     malicious = {
         **DECISION_INPUT,
-        "ui_intent": {"component": "RawHtml", "props": {"html": "<script>"}},
+        "surface": {
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [
+                {"id": "x", "component": {"type": "RawHtml", "html": "<script>"}},
+            ],
+            "dataModel": {},
+        },
     }
     provider = provider_factory(malicious)
     with pytest.raises(AgentUnavailable):
@@ -606,14 +629,20 @@ async def test_providers_reject_disallowed_component(provider_factory):
         ),
     ],
 )
-async def test_providers_reject_type_alias_for_component(provider_factory):
-    # Real smoke: Kimi emitted {"type": "TextPanel", ...}. The protocol
-    # field is component; a type alias is not accepted anywhere.
-    aliased = {
+async def test_providers_reject_component_entry_without_component(provider_factory):
+    # Real smoke: models emitted nested trees and malformed entries. Each
+    # A2UI components entry must carry exactly id and component; anything
+    # else is rejected before it can reach a device.
+    broken = {
         **DECISION_INPUT,
-        "ui_intent": {"type": "TextPanel", "props": {"text": "ok"}},
+        "surface": {
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [{"id": "x", "type": "TextPanel", "text": "ok"}],
+            "dataModel": {},
+        },
     }
-    provider = provider_factory(aliased)
+    provider = provider_factory(broken)
     with pytest.raises(AgentUnavailable):
         await provider.decide(make_request("test"))
     await provider.aclose()
@@ -770,6 +799,77 @@ _ALL_CREDENTIAL_VARS = (
     "ANTHROPIC_BASE_URL", "XUANJI_ANTHROPIC_BASE_URL",
     "ANTHROPIC_MODEL", "XUANJI_ANTHROPIC_MODEL",
 )
+
+
+def test_system_prompt_requires_locked_engine_and_local_interaction():
+    from xuanji_shu import model_provider as provider_module
+
+    prompt = provider_module._SYSTEM_PROMPT
+    # 锁定引擎的唯一外部引用
+    assert "page_engine" in prompt
+    # 本地交互：拖动/缩放；环境动画允许（端侧证据不依赖像素稳定）
+    assert "pointer drag" in prompt and "zoom" in prompt
+    # 场景模板：数据型 scene_spec 优先于 page_draft，且禁止代码/URL
+    for token in ("page_template", "scene_spec", "spec_schema", "data-only",
+                  "HTML", "JavaScript", "example_spec"):
+        assert token in prompt
+    # 示例是参考实例而非固定模板：同场景的不同装置/布局需要泛化。
+    assert "not a fixed template" in prompt
+    assert "adapt or replace" in prompt or "adapting or replacing" in prompt
+    # 修改类请求不得混入参考实例部件（多轮场景保真，2026-12-07 强化）
+    assert "never borrow the reference example's parts" in prompt
+    assert "Never put HTML" in prompt
+    # 决策 schema 暴露 scene_spec（详细约束走 envelope + 本地校验）
+    assert "scene_spec" in provider_module._DECISION_SCHEMA_PROPERTIES
+
+
+def test_system_prompt_is_a_versioned_profile_asset():
+    from xuanji_shu import model_provider as provider_module, profiles
+
+    text = profiles.load_system_prompt()
+    # 生产提示词字节来自数据资产，模块级别名与资产一致。
+    assert text == provider_module._SYSTEM_PROMPT
+    assert profiles.COMPONENTS_PLACEHOLDER in text
+    rendered = profiles.render_system_prompt(["TextPanel", "Button"])
+    assert rendered == text.replace("{components}", "TextPanel, Button")
+
+
+def test_render_system_prompt_does_not_interpret_extra_braces():
+    from xuanji_shu import profiles
+
+    # 字面替换而非 str.format：未来 few-shot 示例里的 JSON 花括号不会被解释。
+    template = "components: {components}; example: {not_a_field}"
+    assert profiles.render_system_prompt(
+        ["TextPanel"], template) == "components: TextPanel; example: {not_a_field}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider_factory",
+    [
+        lambda captured: AnthropicProvider(
+            api_key="test", model="m", transport=anthropic_mock(captured),
+            system_prompt="CUSTOM {components} PROMPT {braces}",
+        ),
+        lambda captured: OpenAICompatibleProvider(
+            api_key="test", model="m", transport=openai_mock(captured),
+            system_prompt="CUSTOM {components} PROMPT {braces}",
+        ),
+    ],
+)
+async def test_provider_system_prompt_override_reaches_payload(provider_factory):
+    captured: list[httpx.Request] = []
+    provider = provider_factory(captured)
+    await provider.decide(make_request("你好"))
+    payload = json.loads(captured[0].content)
+    if "system" in payload:
+        system = payload["system"]
+    else:
+        system = next(
+            m["content"] for m in payload["messages"] if m["role"] == "system"
+        )
+    assert system == "CUSTOM TextPanel, Column, Text, Button PROMPT {braces}"
+    await provider.aclose()
 
 
 def test_provider_from_env_returns_none_without_keys(monkeypatch):
@@ -957,7 +1057,7 @@ async def test_verified_model_evidence_correlates_built_ui_without_content_leak(
     evidence, = [json.loads(record.getMessage().split("model decision verified ", 1)[1])
                  for record in caplog.records if record.getMessage().startswith("model decision verified ")]
     expected = hashlib.sha256(json.dumps(
-        build_snapshot(decision.ui_intent, decision.message),
+        build_snapshot(decision.surface, decision.message),
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ).encode()).hexdigest()
     assert evidence["ui_sha256"] == expected
@@ -967,28 +1067,37 @@ async def test_verified_model_evidence_correlates_built_ui_without_content_leak(
     logs = "\n".join(record.getMessage() for record in caplog.records)
     assert "marker-secret" not in logs
     assert "private-user-text" not in logs
-    assert "ui_intent" not in logs
+    assert "ui_intent" not in logs  # the retired field must never return
+    assert "dataModel" not in logs
     await provider.aclose()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ui", [
-    {"component": "Column", "props": {"gap": 12}},
-    {"component": "TextPanel", "props": {"title": "bad", "text": "ok"}},
-    {"component": "Button", "props": {"label": "bad"}},
-    {"component": "Button", "props": {"action": "touch_on"}},
-    {"component": "Text", "props": {"action": "counter.increment"}},
-    {"component": "Text", "props": {"text": 42}},
-    {"component": "Text", "props": {"text": "x" * 8193}},
+@pytest.mark.parametrize("component", [
+    {"type": "WebView"},
+    {"type": "TextPanel", "title": "bad", "text": "ok"},
+    {"type": "Button", "label": "bad"},
+    {"type": "Button", "action": "touch_on"},
+    {"type": "Text", "action": "counter.increment"},
+    {"type": "Text", "text": 42},
+    {"type": "Text", "text": "x" * 8193},
 ])
-async def test_provider_rejects_ui_the_actual_device_cannot_render(ui):
-    payload = {**DECISION_INPUT, "ui_intent": ui}
+async def test_provider_rejects_ui_the_actual_device_cannot_render(component):
+    payload = {
+        **DECISION_INPUT,
+        "surface": {
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [{"id": "x", "component": component}],
+            "dataModel": {},
+        },
+    }
     transport = httpx.MockTransport(lambda _: httpx.Response(200, json={
         "content": [{"type": "tool_use", "name": "emit_decision", "input": payload}],
     }))
     provider = AnthropicProvider(api_key="test", transport=transport)
     try:
-        with pytest.raises(AgentUnavailable, match="not whitelisted"):
+        with pytest.raises(AgentUnavailable, match="not catalog-conformant"):
             await provider.decide(make_request("test"))
     finally:
         await provider.aclose()
@@ -1302,8 +1411,11 @@ async def test_output_budget_accepts_full_128k_without_changing_ui_limits(kind, 
         assert payload[key] == max_tokens
         assert provider.max_tokens == max_tokens
         if kind is AnthropicProvider:
-            node = payload["tools"][0]["input_schema"]["$defs"]["ui_node"]
-            assert node["properties"]["props"]["properties"]["text"]["maxLength"] == 8192
+            component = (payload["tools"][0]["input_schema"]
+                         ["properties"]["surface"]
+                         ["properties"]["components"]["items"]
+                         ["properties"]["component"])
+            assert component["properties"]["text"]["maxLength"] == 8192
     finally:
         await provider.aclose()
 
@@ -1341,5 +1453,76 @@ async def test_runtime_returns_anthropic_provider_decision():
     )
     decision = await runtime.decide(make_request("显示能耗"))
     assert decision.message == "ok"
-    assert decision.ui_intent["component"] == "TextPanel"
+    assert decision.surface["components"][0]["component"]["type"] == "TextPanel"
     assert decision.action_request is None
+
+
+# --- Phase 1: profile selection and provenance wiring -----------------------
+
+
+@pytest.mark.asyncio
+async def test_provider_from_env_selects_pinned_profile_and_provenance(
+    monkeypatch, tmp_path,
+):
+    from xuanji_shu import profiles
+
+    monkeypatch.setenv("XUANJI_ANTHROPIC_API_KEY", "marker")
+    monkeypatch.setenv("XUANJI_GEN_PROFILE", "default:1")
+    log_path = tmp_path / "provenance.jsonl"
+    monkeypatch.setenv("XUANJI_PROVENANCE_LOG", str(log_path))
+    provider = provider_from_env(transport=anthropic_mock())
+    try:
+        assert provider._profile.integrity == profiles.resolve_profile(None).integrity
+        assert provider._provenance.path == log_path
+    finally:
+        await provider.aclose()
+
+
+def test_provider_from_env_rejects_invalid_profile_ref(monkeypatch):
+    monkeypatch.setenv("XUANJI_ANTHROPIC_API_KEY", "marker")
+    monkeypatch.setenv("XUANJI_GEN_PROFILE", "default:not-a-version")
+    with pytest.raises(ValueError):
+        provider_from_env()
+
+
+@pytest.mark.asyncio
+async def test_provider_from_env_empty_provenance_disables_log(monkeypatch):
+    monkeypatch.setenv("XUANJI_ANTHROPIC_API_KEY", "marker")
+    monkeypatch.setenv("XUANJI_PROVENANCE_LOG", "")
+    provider = provider_from_env(transport=anthropic_mock())
+    try:
+        assert provider._provenance is None
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_provenance_skips_plain_text_decisions(tmp_path):
+    log = tmp_path / "provenance.jsonl"
+    provider = AnthropicProvider(
+        api_key="test", model="m", transport=anthropic_mock(),
+        provenance_log=log)
+    await provider.decide(make_request("你好"))
+    assert not log.exists()
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_provenance_records_provider_failure(tmp_path):
+    log = tmp_path / "provenance.jsonl"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(503, text="down"))
+    provider = AnthropicProvider(
+        api_key="test", model="m", transport=transport, provenance_log=log)
+    with pytest.raises(AgentUnavailable):
+        await provider.decide(make_request("你好"))
+    entries = [
+        json.loads(line)
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entries) == 1
+    assert entries[0]["outcome"] == "error"
+    assert entries[0]["degrade_reason"] == "provider_unavailable"
+    assert entries[0]["artifact"] is None
+    assert entries[0]["page_kind"] == "none"
+    await provider.aclose()

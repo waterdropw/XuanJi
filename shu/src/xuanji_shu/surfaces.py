@@ -17,7 +17,7 @@ from typing import Any
 
 from .contracts import SurfaceSwitch
 from .store import Store
-from .ui import validate_ui_tree
+from .ui import MAX_PROP_CHARS, validate_surface
 
 
 class SurfaceManager:
@@ -42,10 +42,11 @@ class SurfaceManager:
         """Atomically replace the surface with a fresh full snapshot.
 
         The whole message is validated (display literal, ``input_seq`` bound,
-        tree whitelist) *before* any database write, so a rejected switch
-        never increments ``view_rev`` or leaves partial state behind.
+        catalog-conformant surface) *before* any database write, so a
+        rejected switch never increments ``view_rev`` or leaves partial
+        state behind.
         """
-        snapshot = validate_ui_tree(ui)
+        snapshot = validate_surface(ui)
         candidate = SurfaceSwitch(
             surface_id=surface_id,
             session_id=session_id,
@@ -84,10 +85,14 @@ class SurfaceManager:
         """Apply incremental ops to the current snapshot and bump ``view_rev``.
 
         ``base_view_rev`` must match the current revision; otherwise the
-        device is out of date and must ``resync`` instead. Each op replaces
-        the node at ``path`` (a list of child indices; empty replaces the
-        root) with the validated ``ui`` subtree. All inputs (display, ops,
-        base revision) are validated before any database write.
+        device is out of date and must ``resync`` instead. Per the A2UI
+        adjudication the 2D update path is ``updateDataModel``: each op is
+        ``{"type": "updateDataModel", "values": {"<json-pointer>": value}}`
+        applied to the payload's ``dataModel`` (JSON Pointer, RFC 6901),
+        re-rendering ``$.dataModel.*`` bindings on the device. Pointers must
+        already exist — patches update, they never grow the model. All
+        inputs are validated before any database write; the resulting
+        payload is re-validated against the catalog as a whole.
         """
         current = self._store.get_surface_view(device_id, surface_id)
         if current is None:
@@ -242,29 +247,65 @@ def _expired(value: str | None, now: datetime | None) -> bool:
     return deadline <= now
 
 
+def _pointer_tokens(pointer: str) -> list[str]:
+    """RFC 6901 JSON Pointer tokens; rejects the document pointer ``""``."""
+    if pointer == "":
+        raise ValueError("updateDataModel pointer must address a value inside dataModel")
+    if not pointer.startswith("/"):
+        raise ValueError(f"patch pointer must be a JSON Pointer: {pointer!r}")
+    return [token.replace("~1", "/").replace("~0", "~")
+            for token in pointer[1:].split("/")]
+
+
+def _pointer_exists(document: Any, pointer: str) -> bool:
+    current = document
+    for token in _pointer_tokens(pointer):
+        if isinstance(current, dict) and token in current:
+            current = current[token]
+        elif isinstance(current, list):
+            try:
+                current = current[int(token)]
+            except (ValueError, IndexError):
+                return False
+        else:
+            return False
+    return True
+
+
+def _set_pointer(document: dict, pointer: str, value: Any) -> None:
+    tokens = _pointer_tokens(pointer)
+    current = document
+    for token in tokens[:-1]:
+        current = current[token]
+    current[tokens[-1]] = value
+
+
 def _apply_ops(ui: dict, ops: list[dict[str, Any]]) -> dict:
-    """Replace nodes of ``ui`` at the given child-index paths with new subtrees."""
-    tree = copy.deepcopy(ui)
+    """Apply ``updateDataModel`` ops to the payload's ``dataModel``."""
+    payload = copy.deepcopy(ui)
+    model = payload.get("dataModel")
+    if model is None:
+        model = {}
+    if not isinstance(model, dict):
+        raise ValueError("current snapshot has no dataModel object to patch")
     for op in ops:
-        if not isinstance(op, dict) or "ui" not in op or set(op) - {"path", "ui"}:
+        if (not isinstance(op, dict)
+                or op.get("type") != "updateDataModel"
+                or set(op) - {"type", "values"}
+                or not isinstance(op.get("values"), dict)):
             raise ValueError(f"unsupported patch op: {op!r}")
-        path = op.get("path", [])
-        if not isinstance(path, list) or not all(
-            isinstance(index, int) and not isinstance(index, bool) and index >= 0
-            for index in path
-        ):
-            raise ValueError(f"patch path must be a list of child indices: {path!r}")
-        replacement = validate_ui_tree(op["ui"])
-        try:
-            if not path:
-                tree = replacement
-            else:
-                parent = tree
-                for index in path[:-1]:
-                    parent = parent["children"][index]
-                parent["children"][path[-1]] = replacement
-        except (IndexError, KeyError, TypeError) as exc:
-            raise ValueError(
-                f"patch path {path!r} does not exist in the current snapshot"
-            ) from exc
-    return tree
+        for pointer, value in op["values"].items():
+            if not isinstance(value, (str, int, float, bool, dict, list)):
+                raise ValueError(f"patch value for {pointer!r} is not JSON")
+            if isinstance(value, str) and len(value) > MAX_PROP_CHARS:
+                raise ValueError(f"patch value for {pointer!r} exceeds the property limit")
+            if not _pointer_exists(model, pointer):
+                raise ValueError(
+                    f"patch pointer {pointer!r} does not exist in the current dataModel"
+                )
+    # all-or-nothing: every op validated before the first mutation
+    for op in ops:
+        for pointer, value in op["values"].items():
+            _set_pointer(model, pointer, value)
+    payload["dataModel"] = model
+    return validate_surface(payload)

@@ -7,8 +7,11 @@ AgentDecision；发布失败降级为纯文本决策而不是服务故障。
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import logging
+from pathlib import Path
 
 import httpx
 import pytest
@@ -24,6 +27,7 @@ from xuanji_shu.model_provider import (
     OpenAICompatibleProvider,
 )
 from xuanji_shu.web_runtime import threejs
+from xuanji_shu.web_runtime.threejs import scene_template
 
 PAGE_HTML = (
     "<!DOCTYPE html><html><head><style>body{margin:0}</style></head>"
@@ -49,7 +53,14 @@ def decision_payload(envelope: dict, **extra) -> dict:
         "session_id": envelope["session_id"],
         "run_id": envelope["run_id"],
         "message": "页面已生成",
-        "ui_intent": {"component": "TextPanel", "props": {"text": "页面已生成"}},
+        "surface": {
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [
+                {"id": "notice", "component": {"type": "TextPanel", "text": "页面已生成"}},
+            ],
+            "dataModel": {},
+        },
         **extra,
     }
 
@@ -372,6 +383,121 @@ async def test_runtime_passes_page_decision_through():
     await runtime.aclose()
 
 
+# -- 场景模板：数据型 scene_spec → 受信运行时页面 ----------------------------
+
+def scene_spec_mock(published: list | None = None,
+                    envelopes: list | None = None,
+                    scene=None, page_draft=None,
+                    fail_page_status: int | None = None) -> httpx.MockTransport:
+    publish = publish_handler(published)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/artifacts":
+            payload = json.loads(request.content)
+            if (fail_page_status is not None
+                    and payload["artifact_id"].startswith("page-")):
+                return httpx.Response(fail_page_status, text="down")
+            return publish(request)
+        envelope = user_envelope(request)
+        if envelopes is not None:
+            envelopes.append(envelope)
+        extra = {}
+        if scene is not None:
+            extra["scene_spec"] = scene
+        if page_draft is not None:
+            extra["page_draft"] = page_draft
+        return httpx.Response(200, json={"content": [{
+            "type": "tool_use", "id": "t1", "name": "emit_decision",
+            "input": decision_payload(envelope, **extra),
+        }]})
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_scene_spec_is_published_as_trusted_template_page(caplog):
+    published: list[httpx.Request] = []
+    envelopes: list[dict] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=scene_spec_mock(
+            published, envelopes, copy.deepcopy(scene_template.DEFAULT_SPEC)),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    with caplog.at_level(logging.INFO, logger="xuanji_shu.model_provider"):
+        decision = await provider.decide(
+            make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    # envelope 同时携带锁定引擎与受信模板 schema
+    assert envelopes[0]["page_engine"]["import"] == "../threejs-engine/v1"
+    template = envelopes[0]["page_template"]
+    assert template["name"] == "assembly-workbench"
+    assert set(template["spec_schema"]["required"]) == {
+        "title", "style", "parts", "panels"}
+    assert {part["id"] for part in template["example_spec"]["parts"]} >= {
+        "base", "cap", "core", "pylon-a", "ring-1", "pipe-1"}
+    # 页面制品由受信运行时 + spec 组成，引用相对引擎路径并带诊断标记
+    (page,) = artifact_requests(published, "page-")
+    assert page["artifact_id"] == "page-r1"
+    assert "xuanji-scene-template:assembly-workbench:1" in page["content"]
+    assert "await import('../threejs-engine/v1')" in page["content"]
+    assert "XUANJI_PAGE_READY" in page["content"]
+    assert "XUANJI_PICK:" in page["content"]
+    assert decision.artifact_request is not None
+    assert decision.artifact_request.artifact.artifact_id == "page-r1"
+    assert "page_draft" not in decision.model_dump()
+    assert '"page_kind": "scene"' in "".join(
+        record.getMessage() for record in caplog.records)
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_invalid_scene_spec_falls_back_to_page_draft(caplog):
+    published: list[httpx.Request] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=scene_spec_mock(
+            published, scene={"parts": []},
+            page_draft={"title": "回退", "html": PAGE_HTML}),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    with caplog.at_level(logging.INFO, logger="xuanji_shu.model_provider"):
+        decision = await provider.decide(
+            make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    (page,) = artifact_requests(published, "page-")
+    assert page["content"] == PAGE_HTML
+    assert decision.artifact_request is not None
+    assert '"page_kind": "html"' in "".join(
+        record.getMessage() for record in caplog.records)
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_scene_spec_publish_failure_degrades_to_text():
+    published: list[httpx.Request] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=scene_spec_mock(
+            published, scene=copy.deepcopy(scene_template.DEFAULT_SPEC),
+            fail_page_status=500),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    decision = await provider.decide(make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    assert decision.artifact_request is None
+    assert decision.message == "页面已生成"
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_scene_spec_without_publisher_stays_text():
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=scene_spec_mock(
+            [], scene=copy.deepcopy(scene_template.DEFAULT_SPEC)),
+    )
+    decision = await provider.decide(make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    assert decision.artifact_request is None
+    await provider.aclose()
+
+
 # -- 离线页面命令：无模型全链路验证素材 ---------------------------------------
 
 @pytest.mark.asyncio
@@ -422,6 +548,87 @@ async def test_offline_page_command_publish_failure_degrades(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_offline_workbench_command_publishes_scene_template(tmp_path):
+    """离线工作台发布受信模板 + 默认 spec；修改请求生成新版本。"""
+    store = ArtifactStore(tmp_path / "artifacts")
+    shu_app = create_shu_app(
+        artifact_store=store, artifact_base_url="http://testserver"
+    )
+    publisher = ArtifactPublisher(
+        "http://testserver", transport=httpx.ASGITransport(app=shu_app)
+    )
+    runtime = AgentRuntime(provider=None, publisher=publisher)
+    decision = await runtime.decide(make_request("生成一个三维分析工作台页面"))
+    assert decision.artifact_request is not None
+    ref = decision.artifact_request.artifact
+    assert ref.artifact_id == "page-r1"
+    resolved = store.resolve(ref.artifact_id, ref.version,
+                             expected_integrity=ref.integrity)
+    content = resolved["content"].decode("utf-8")
+    assert "xuanji-scene-template:assembly-workbench:1" in content
+    assert "../threejs-engine/v1" in content
+    assert "XUANJI_PICK:" in content and "XUANJI_CONTROL:explode:" in content
+    assert store.latest("threejs-engine") is not None
+    modified = await runtime.decide(
+        make_request("生成同一能量核心分析工作台的展开视图"))
+    ref2 = modified.artifact_request.artifact
+    assert ref2.artifact_id == ref.artifact_id
+    assert ref2.version == ref.version + 1
+    resolved2 = store.resolve(ref2.artifact_id, ref2.version,
+                              expected_integrity=ref2.integrity)
+    assert resolved2["content"] != resolved["content"]
+    assert "#ff5a4e" in resolved2["content"].decode("utf-8")
+    await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_offline_workbench_spec_file_publishes_custom_scene(tmp_path, monkeypatch):
+    """SHU_WORKBENCH_SPEC_FILE：同一模板加载机房运维诊断 fixture。"""
+    store = ArtifactStore(tmp_path / "artifacts")
+    shu_app = create_shu_app(
+        artifact_store=store, artifact_base_url="http://testserver")
+    publisher = ArtifactPublisher(
+        "http://testserver", transport=httpx.ASGITransport(app=shu_app))
+    spec_path = tmp_path / "industrial-ops.json"
+    spec_path.write_text(
+        json.dumps(scene_template.load_example("industrial-ops"),
+                   ensure_ascii=False),
+        encoding="utf-8")
+    monkeypatch.setenv("SHU_WORKBENCH_SPEC_FILE", str(spec_path))
+    runtime = AgentRuntime(provider=None, publisher=publisher)
+    decision = await runtime.decide(
+        make_request("生成一个机房运维诊断工作台页面"))
+    ref = decision.artifact_request.artifact
+    resolved = store.resolve(ref.artifact_id, ref.version,
+                             expected_integrity=ref.integrity)
+    content = resolved["content"].decode("utf-8")
+    assert "机房运维诊断工作台" in content
+    assert "rack-a1" in content and "crac-1" in content
+    assert "xuanji-scene-template:assembly-workbench:1" in content
+    modified = await runtime.decide(
+        make_request("生成同一机房运维诊断工作台的故障告警展开视图：异常部件红色标注"))
+    ref2 = modified.artifact_request.artifact
+    assert ref2.artifact_id == ref.artifact_id
+    assert ref2.version == ref.version + 1
+    resolved2 = store.resolve(ref2.artifact_id, ref2.version,
+                              expected_integrity=ref2.integrity)
+    content2 = resolved2["content"].decode("utf-8")
+    assert "展开视图" in content2
+    assert "#ff5a4e" in content2
+    assert resolved2["content"] != resolved["content"]
+    await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_offline_workbench_without_publisher_stays_text():
+    runtime = AgentRuntime(provider=None)
+    decision = await runtime.decide(make_request("生成一个三维分析工作台页面"))
+    assert decision.artifact_request is None
+    assert decision.message == "生成一个三维分析工作台页面"
+    await runtime.aclose()
+
+
+@pytest.mark.asyncio
 async def test_offline_non_page_text_keeps_plain_echo():
     runtime = AgentRuntime(provider=None)
     for text in ["你好", "触控", "日"]:
@@ -429,3 +636,157 @@ async def test_offline_non_page_text_keeps_plain_echo():
         assert decision.artifact_request is None
         assert decision.message == text
     await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_offline_provenance_records_scene_and_demo(tmp_path):
+    store = ArtifactStore(tmp_path / "artifacts")
+    shu_app = create_shu_app(
+        artifact_store=store, artifact_base_url="http://testserver")
+    publisher = ArtifactPublisher(
+        "http://testserver", transport=httpx.ASGITransport(app=shu_app))
+    log = tmp_path / "provenance.jsonl"
+    runtime = AgentRuntime(
+        provider=None, publisher=publisher, provenance_log=log)
+
+    await runtime.decide(make_request("生成一个三维分析工作台页面"))
+    entries = [
+        json.loads(line)
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    scene = entries[-1]
+    assert scene["event"] == "generation"
+    assert scene["generator"] == "offline"
+    assert scene["page_kind"] == "scene"
+    assert scene["outcome"] == "published"
+    assert scene["degrade_reason"] is None
+    assert scene["artifact"]["artifact_id"].startswith("page-")
+    assert scene["profile"] is None and scene["model"] is None
+    assert scene["contract"]["template"] == "assembly-workbench:1"
+    assert scene["contract"]["engine"]["name"] == "three.js"
+
+    await runtime.decide(make_request("演示一个立方体"))
+    demo = json.loads(
+        log.read_text(encoding="utf-8").splitlines()[-1])
+    assert demo["page_kind"] == "html"
+    assert demo["artifact"]["artifact_id"] == "demo-page"
+    assert demo["contract"] == {
+        "template": None, "template_schema_sha256": None, "engine": None,
+    }
+
+    # 纯文本回答不占用 provenance。
+    before = len(log.read_text(encoding="utf-8").splitlines())
+    await runtime.decide(make_request("你好"))
+    assert len(log.read_text(encoding="utf-8").splitlines()) == before
+    await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_offline_provenance_records_degradation(tmp_path):
+    log = tmp_path / "provenance.jsonl"
+    runtime = AgentRuntime(provider=None, provenance_log=log)
+    await runtime.decide(make_request("生成一个三维分析工作台页面"))
+    entry = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+    assert entry["generator"] == "offline"
+    assert entry["outcome"] == "text_only"
+    assert entry["page_kind"] == "none"
+    assert entry["artifact"] is None
+    assert entry["degrade_reason"] == "no_publisher"
+    assert entry["contract"]["template"] == "assembly-workbench:1"
+    await runtime.aclose()
+
+
+# -- Phase 1: generation provenance（内容无关的出处记录） --------------------
+
+
+@pytest.mark.asyncio
+async def test_provenance_records_published_page_without_content(tmp_path):
+    from xuanji_shu import profiles
+
+    log = tmp_path / "provenance.jsonl"
+    provider = AnthropicProvider(
+        api_key="test", model="panel-model",
+        transport=anthropic_page_mock(),
+        publish_base_url="http://shu.invalid",
+        provenance_log=log,
+    )
+    request = make_request(allowed_tools=[PAGE_RENDER_TOOL])
+    await provider.decide(request)
+    raw = log.read_text(encoding="utf-8")
+    entry = json.loads(raw.splitlines()[-1])
+    assert entry["event"] == "generation"
+    assert entry["outcome"] == "published"
+    assert entry["page_kind"] == "html"
+    assert entry["degrade_reason"] is None
+    assert entry["artifact"]["artifact_id"] == "page-r1"
+    assert entry["profile"] == {
+        "id": "default", "version": 1,
+        "integrity": profiles.resolve_profile(None).integrity,
+    }
+    assert entry["prompt_override"] is False
+    assert entry["model"] == {
+        "provider": "AnthropicProvider", "name": "panel-model",
+    }
+    assert entry["prompt_sha256"] == hashlib.sha256(
+        profiles.render_system_prompt(request.ui_catalog).encode("utf-8")
+    ).hexdigest()
+    assert entry["input_sha256"] == hashlib.sha256(
+        request.text.encode("utf-8")).hexdigest()
+    assert entry["contract"]["template"] == "assembly-workbench:1"
+    assert entry["contract"]["engine"]["name"] == "three.js"
+    assert entry["duration_ms"] >= 0
+    # 内容无关：用户文本与页面 HTML 都不落日志。
+    assert request.text not in raw
+    assert PAGE_HTML not in raw
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_provenance_marks_prompt_override(tmp_path):
+    log = tmp_path / "provenance.jsonl"
+    provider = AnthropicProvider(
+        api_key="test", model="m", transport=anthropic_page_mock(),
+        publish_base_url="http://shu.invalid", provenance_log=log,
+        system_prompt="CUSTOM {components}",
+    )
+    await provider.decide(make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    entry = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+    assert entry["prompt_override"] is True
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_provenance_records_graceful_degradation(tmp_path):
+    log = tmp_path / "provenance.jsonl"
+    provider = AnthropicProvider(
+        api_key="test", model="m", transport=anthropic_page_mock(),
+        publish_base_url="http://shu.invalid", provenance_log=log,
+    )
+    decision = await provider.decide(make_request(allowed_tools=[]))
+    assert decision.artifact_request is None
+    entry = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+    assert entry["outcome"] == "text_only"
+    assert entry["page_kind"] == "none"
+    assert entry["artifact"] is None
+    assert entry["degrade_reason"] == "not_granted"
+    assert entry["contract"] == {
+        "template": None, "template_schema_sha256": None, "engine": None,
+    }
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_provenance_records_scene_contract(tmp_path):
+    log = tmp_path / "provenance.jsonl"
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=scene_spec_mock(scene=copy.deepcopy(scene_template.DEFAULT_SPEC)),
+        publish_base_url="http://shu.invalid", provenance_log=log,
+    )
+    await provider.decide(make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    entry = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+    assert entry["page_kind"] == "scene"
+    assert entry["artifact"]["artifact_id"] == "page-r1"
+    assert entry["contract"]["template"] == "assembly-workbench:1"
+    assert entry["contract"]["template_schema_sha256"]
+    await provider.aclose()

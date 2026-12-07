@@ -6,7 +6,6 @@ from xuanji_shu.contracts import (
     InputEvent,
     SurfaceAck,
     SurfaceSwitch,
-    UiIntent,
 )
 
 
@@ -21,35 +20,40 @@ def test_device_hello_rejects_empty_device_id():
 def test_agent_decision_is_structured():
     decision = AgentDecision(
         session_id="s1", run_id="r1", message="ok",
-        ui_intent={"component": "TextPanel", "props": {"text": "ok"}},
+        surface={
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [
+                {"id": "notice", "component": {"type": "TextPanel", "text": "ok"}},
+            ],
+            "dataModel": {},
+        },
     )
-    assert decision.ui_intent["component"] == "TextPanel"
+    assert decision.surface["components"][0]["component"]["type"] == "TextPanel"
 
 
-def test_ui_intent_supports_recursive_children():
-    intent = UiIntent(
-        component="Column",
-        props={"gap": 8},
-        children=[UiIntent(component="Text", props={"text": "hello"})],
+def test_agent_decision_surface_defaults_to_text_only():
+    # A pure-text answer carries no surface at all; the orchestrator
+    # renders the deterministic message panel for it.
+    decision = AgentDecision(session_id="s1", run_id="r1", message="ok")
+    assert decision.surface is None
+
+
+def test_surface_supports_flat_adjacency_children():
+    decision = AgentDecision(
+        session_id="s1", run_id="r1", message="hello",
+        surface={
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [
+                {"id": "root", "component": {"type": "Column", "children": ["t"]}},
+                {"id": "t", "component": {"type": "Text", "text": "hello"}},
+            ],
+            "dataModel": {},
+        },
     )
-    assert intent.component == "Column"
-    assert intent.props == {"gap": 8}
-    assert intent.children[0].component == "Text"
-    assert intent.children[0].children == []
-
-
-def test_ui_intent_defaults_are_independent():
-    first = UiIntent(component="TextPanel")
-    second = UiIntent(component="Text")
-    first.props["tainted"] = True
-    first.children.append(UiIntent(component="Text"))
-    assert second.props == {}
-    assert second.children == []
-
-
-def test_ui_intent_rejects_empty_component():
-    with pytest.raises(ValueError):
-        UiIntent(component="")
+    assert decision.surface["components"][0]["component"]["children"] == ["t"]
+    assert decision.surface["components"][1]["component"]["text"] == "hello"
 
 
 def test_surface_switch_is_valid_and_optional_fields_default():
@@ -58,11 +62,19 @@ def test_surface_switch_is_valid_and_optional_fields_default():
         session_id="s1",
         view_rev=1,
         display="on",
-        ui={"component": "TextPanel", "props": {"text": "ok"}},
+        ui={
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [
+                {"id": "notice", "component": {"type": "TextPanel", "text": "ok"}},
+            ],
+            "dataModel": {},
+        },
     )
     assert message.surface_id == "main"
     assert message.view_rev == 1
     assert message.display == "on"
+    assert message.ui["catalogId"] == "xuanji/display@1"
     assert message.input_seq is None
     assert message.event_id is None
     assert message.priority is None

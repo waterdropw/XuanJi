@@ -14,6 +14,7 @@ half-applied switch.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from typing import Any, Protocol
 from collections.abc import Awaitable, Callable
@@ -21,10 +22,11 @@ from collections.abc import Awaitable, Callable
 from .agent_runtime import AgentUnavailable
 from .artifacts import ArtifactStore
 from .contracts import AgentDecision, AgentRequest, DeviceHello, InputEvent
+from .metrics import metrics
 from .registry import DeviceRegistry
 from .store import Store
 from .surfaces import SurfaceManager
-from .ui import build_snapshot
+from .ui import CATALOG_ID, build_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -206,9 +208,16 @@ class Orchestrator:
             # 是否真正生成页面由 agent 侧模型决定，枢只消费版本化制品引用
             allowed_tools=["page.render"],
         )
+        start = time.monotonic()
         try:
             decision = await self._agent_client.decide(request)
+            duration = time.monotonic() - start
+            metrics.observe("xuanji_agent_decision_duration_seconds", duration)
+            metrics.inc("xuanji_agent_decisions_total", status="success")
         except AgentUnavailable as exc:
+            duration = time.monotonic() - start
+            metrics.observe("xuanji_agent_decision_duration_seconds", duration)
+            metrics.inc("xuanji_agent_decisions_total", status="error")
             if not self._result_current(event, connection_id, initial_rev):
                 return [self._rejection(event, "superseded_result")]
             # Only the exception class name is logged: AgentUnavailable
@@ -231,11 +240,11 @@ class Orchestrator:
                 return [
                     self._artifact_switch(event, session_id, decision)
                 ]
-            ui = build_snapshot(decision.ui_intent, decision.message)
+            ui = build_snapshot(decision.surface, decision.message)
         except ValueError:
             logger.error(
                 "agent decision produced an unrenderable UI with %s",
-                type(decision.ui_intent).__name__,
+                type(decision.surface).__name__,
             )
             return [self._notice(event, session_id, AGENT_ERROR_UI_TEXT)]
         switch = self._surfaces.switch(
@@ -253,11 +262,12 @@ class Orchestrator:
     def _artifact_switch(
         self, event: InputEvent, session_id: str, decision: AgentDecision
     ) -> dict:
-        """Resolve a versioned artifact and switch to message + PageView.
+        """Resolve a versioned artifact and switch to the PageView page.
 
         制品完整性双重校验（存储重算 + 决策声明）；任一失败或未启用托管时
         返回固定提示页，不暴露内部细节。页面 URL 只携带引用语义，代码
-        内容不经 Agent 契约传输（商业方案 §10.2 展示层）。
+        内容不经 Agent 契约传输。生成页自身承载标题与内容，模型的一句话
+        摘要只保留在快照元数据里，不再叠加一条壳层 Text。
         """
         request = decision.artifact_request
         assert request is not None
@@ -281,14 +291,12 @@ class Orchestrator:
         )
         ui = build_snapshot(
             {
-                "component": "Column",
-                "props": {},
-                "children": [
-                    {"component": "Text", "props": {"text": decision.message},
-                     "children": []},
-                    {"component": "PageView", "props": {"src": src},
-                     "children": []},
+                "surfaceId": "main",
+                "catalogId": CATALOG_ID,
+                "components": [
+                    {"id": "page", "component": {"type": "PageView", "src": src}},
                 ],
+                "dataModel": {},
             },
             decision.message,
         )
@@ -333,17 +341,59 @@ class Orchestrator:
         self._push = push
         self._delivery_activity = on_activity
 
+    def _counter_surface(self, value: int) -> dict:
+        """The shared-counter A2UI surface: the value is dataModel-bound."""
+        return build_snapshot(
+            {
+                "surfaceId": "main",
+                "catalogId": CATALOG_ID,
+                "components": [
+                    {"id": "root", "component": {
+                        "type": "Column", "children": ["value", "inc"]}},
+                    {"id": "value", "component": {
+                        "type": "Text",
+                        "text": {"path": "$.dataModel.counter.value"}}},
+                    {"id": "inc", "component": {
+                        "type": "Button", "text": "+1",
+                        "action": "counter.increment"}},
+                ],
+                "dataModel": {"counter": {"value": value}},
+            },
+            message=str(value),
+        )
+
     def _counter_views(self, state: dict) -> list[tuple[str, str, dict]]:
-        ui = {
-            "component": "Column",
-            "children": [
-                {"component": "Text", "props": {"text": str(state["value"])}},
-                {"component": "Button", "props": {"text": "+1", "action": "counter.increment"}},
-            ],
-        }
-        return [(sub["device_id"], sub["surface_id"], self._surfaces.switch(
-            sub["device_id"], sub["surface_id"], sub["session_id"], ui=ui, display="on"
-        )) for sub in self._store.counter_subscribers(state["key"])]
+        """updateDataModel patches for every subscriber of this counter.
+
+        A subscriber whose current view is not the counter surface (stale
+        base revision or a foreign view) falls back to a full switch so a
+        failed patch can never leave a device stuck on stale data.
+        """
+        deliveries = []
+        for sub in self._store.counter_subscribers(state["key"]):
+            view = self._store.get_surface_view(sub["device_id"], sub["surface_id"])
+            patchable = (
+                view is not None and view["ui"] is not None
+                and isinstance(view["ui"].get("dataModel"), dict)
+                and isinstance(view["ui"].get("dataModel").get("counter"), dict)
+                and "value" in view["ui"]["dataModel"]["counter"]
+            )
+            try:
+                if not patchable:
+                    raise ValueError("view is not the counter surface")
+                message = self._surfaces.patch(
+                    sub["device_id"], sub["surface_id"], sub["session_id"],
+                    ops=[{"type": "updateDataModel",
+                          "values": {"/counter/value": state["value"]}}],
+                    base_view_rev=view["view_rev"], display="on",
+                )
+            except ValueError:
+                message = self._surfaces.switch(
+                    sub["device_id"], sub["surface_id"], sub["session_id"],
+                    ui=self._counter_surface(state["value"]), display="on",
+                )
+            deliveries.append((sub["device_id"], sub["surface_id"], message))
+        return deliveries
 
     async def _deliver(self, deliveries: list[tuple[str, str, dict]]) -> None:
         # Domain and snapshots are already committed. Refresh every target
@@ -366,7 +416,13 @@ class Orchestrator:
             elif session["status"] != "active":
                 raise ValueError("session is not active")
             self._store.subscribe_counter(key, device_id, surface_id, session_id)
-            deliveries = self._counter_views(state)
+            deliveries = [
+                (sub["device_id"], sub["surface_id"], self._surfaces.switch(
+                    sub["device_id"], sub["surface_id"], sub["session_id"],
+                    ui=self._counter_surface(state["value"]), display="on",
+                ))
+                for sub in self._store.counter_subscribers(state["key"])
+            ]
         await self._deliver(deliveries)
         return {**state, "device_id": device_id, "surface_id": surface_id, "session_id": session_id}
 
@@ -420,7 +476,17 @@ class Orchestrator:
 
     def _notice(self, event: InputEvent, session_id: str, text: str) -> dict:
         """Switch to a fixed deterministic notice UI (error / refusal)."""
-        ui = build_snapshot({"component": "TextPanel"}, text)
+        ui = build_snapshot(
+            {
+                "surfaceId": event.surface_id,
+                "catalogId": CATALOG_ID,
+                "components": [
+                    {"id": "notice", "component": {"type": "TextPanel"}},
+                ],
+                "dataModel": {},
+            },
+            text,
+        )
         return self._surfaces.switch(
             event.device_id, event.surface_id,
             session_id,

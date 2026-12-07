@@ -8,7 +8,7 @@ BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run agent-run test-offline model-contract-test e2e-shu e2e-dual g0-probe g0-probe-qemu
+.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run shu-dev agent-run agent-dev test-offline model-contract-test e2e-shu e2e-dual g0-probe g0-probe-qemu prompt-lab
 
 buildroot:
 	@[ -d $(BUILDROOT_DIR)/.git ] || git clone --depth 1 --branch $(BUILDROOT_VERSION) \
@@ -73,6 +73,11 @@ menuconfig: $(BUILDROOT_DIR)/.config
 linux-menuconfig: $(BUILDROOT_DIR)/.config
 	$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) linux-menuconfig
 
+# Prompt Lab: 单页面 Web 工具，用于 prompt 调试和页面生成验证
+# 生成页面后可一键发送到 QEMU 进行端侧验证
+prompt-lab:
+	uv run --project shu python scripts/prompt_lab.py --port 8080
+
 # Shu 垂直切片（宿主机 Python 服务，uv 管理，独立于 Buildroot 目标）
 shu-test:
 	uv run --locked --project shu pytest -q -m 'not real_model' shu/tests
@@ -88,8 +93,14 @@ model-contract-test:
 shu-run:
 	uv run --locked --project shu xuanji-shu
 
+shu-dev:
+	uv run --locked --project shu xuanji-shu-dev
+
 agent-run:
 	uv run --locked --project shu xuanji-agent
+
+agent-dev:
+	uv run --locked --project shu xuanji-agent-dev
 
 clean:
 	-$(MAKE) -C $(BUILDROOT_DIR) BR2_EXTERNAL=$(BR2_EXTERNAL) clean

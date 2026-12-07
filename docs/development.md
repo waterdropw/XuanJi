@@ -74,6 +74,9 @@ qemu-system-aarch64 \
 | `SHU_QEMU_SMP` | `4` | TCG 下两台各 2 vCPU 常比 4 更快（减少争抢） |
 | `SHU_QEMU_MEMORY_MIB` | `1024` | 每台内存 |
 | `SHU_THREE_ONLY` | `0` | `1`=单 QEMU，仅跑 Three.js 样机链路并出截图 |
+| `SHU_PAGE_GEN_ONLY` | `0` | `1`=单 QEMU，真实模型页面生成 → 制品 → PageView；离线 demo 需 `SHU_AGENT_REQUIRED=0` |
+| `SHU_WORKBENCH_GEN` | `0` | `1`=单 QEMU，场景模板工作台两轮（生成 → 展开/异常修改）+ 拾取/联动/爆炸验收；`SHU_AGENT_REQUIRED=0` 走确定性离线 spec |
+| `SHU_AGENT_REQUIRED` | `1` | `0`=离线确定性 agent（页面/工作台 fixture），不调用模型 |
 | `SHU_SOAK_SECONDS` | `15` | 稳定性 soak 时长，快速迭代可设 0 |
 
 栅格基线是版本化容差（`scripts/e2e-baseline.json`），不是 golden 图：除精确/稀疏/低幅 AA 外，GL/Xvfb 截图额外允许 **±1 LSB 合成器抖动**（≤8192 px、Δ=1）和 **字形 AA 差异**（≤1024 px、Δ≤64、总量≤8192）；更大面积或更高幅度的差异仍按内容变化拒绝。构建镜像需包含 `xvfb`、`matchbox-window-manager`、`xwd`/`netpbm` 与 QEMU GL 模块。
@@ -91,7 +94,144 @@ G0_PAGE_URL=http://10.0.2.2:8000/artifacts/<id>/v<version> \
 # 产物：screen.png、dragged.png（guest 侧需能访问该 URL）
 ```
 
+G2 工作台参考页（单 QEMU；`style=console|schematic`、`sel=<part>`、`explode=1`）：
+
+```bash
+G0_PAGE=workbench G0_WORKBENCH_QUERY='style=schematic&sel=pylon-a&explode=1' \
+  G0_XVFB_SCREEN=1280x800x24 make g0-probe-qemu
+# 产物：screen.png、workbench-exploded.png、workbench-selected.png、workbench-dragged.png
+# （查询串带 explode=1 时初始即爆炸，按钮方向为“收起”，产物改为 workbench-collapsed.png）
+```
+
+页面实现位于 `shu/src/xuanji_shu/web_runtime/threejs/scene_template.py`（受信运行时 + `scene_spec` 校验）与 `workbench.py`（内置默认 spec 的参考页）：中心装置、部件拾取/高亮、爆炸视图、空间标注、粒子，以及与选择联动的属性/曲线/时间线面板；两种视觉组织（全息控制台 / 蓝图示意）；页面自身完成拖动旋转与滚轮/双指缩放，空闲静止。自动化契约：键盘 `1-6` 选部件、`E` 切换爆炸、`R` 复位；g0 采集优先经 QMP `send-key`（virtio-keyboard）驱动，键盘不通时退回指针（点右下角按钮爆炸、点画布拾取）。
+
+G2 工作台闭环（受信场景模板 + 数据型 `scene_spec`，详见 [场景模板契约](scene-templates.md)）：
+
+```bash
+# 离线可复现（无需模型；默认 spec + 展开/异常变体）
+SHU_WORKBENCH_GEN=1 SHU_AGENT_REQUIRED=0 make e2e-shu
+# 真实模型（两轮：生成工作台 → 展开/异常修改版）
+SHU_WORKBENCH_GEN=1 make e2e-shu
+# 流程：请求 → scene_spec（离线为默认 spec）→ 受信模板 wrapper 制品 → PageView
+#       → 拾取/面板联动/爆炸切换（page_markers 诊断中继 + 像素证据）→ 拖动
+# 产物：两轮 page 制品（哈希不同）、selected/exploded/dragged 截图、
+#       qemu-1-wbgen-*/markers.txt（XUANJI_* 标记原文）
+```
+
+`page_template.example_spec` 提供参考实例（既有能量核心工作台），模型在
+同类请求下会贴近其结构；同一场景类别的不同装配体/布局则由模型改写 spec
+（部件数量、几何、位置、配色、面板、时间线），模板运行时保持场景无关。
+
+同一模板的跨场景回归（机房运维诊断，确定性 fixture）：
+
+```bash
+SHU_WORKBENCH_GEN=1 SHU_AGENT_REQUIRED=0 \
+  SHU_WORKBENCH_SPEC_FILE="$PWD/shu/src/xuanji_shu/web_runtime/threejs/examples/industrial-ops.json" \
+  SHU_WORKBENCH_REQUEST='生成一个机房运维诊断工作台页面…' make e2e-shu
+# fixture 含机柜/UPS/精密空调/桥架/冷却管路/异常告警；e2e 验证全屏渲染、
+# 部件投影点选、联动面板与爆炸切换。
+```
+
+G1 真实生成闭环（单 QEMU，默认需要真实模型；`SHU_AGENT_REQUIRED=0` 走离线 demo）：
+
+```bash
+SHU_PAGE_GEN_ONLY=1 make e2e-shu
+# 流程：Button 文本请求 → input.event → 模型 page_draft → POST /v1/artifacts
+#       → 枢切换为 PageView → guest 加载并渲染 → 拖动截图
+```
+
+注意 `SHU_ARTIFACT_BASE_URL` 必须是 guest 可达地址（e2e 默认 `http://10.0.2.2:8000`）；用 `127.0.0.1` 会让 PageView 指向 guest 自己的 loopback。
+
+### 生成工作台（Generation Lab，不跑 QEMU）
+
+完整工作台见 [Generation Lab](generation-lab.md)：Profile 浏览、prompt lint、
+沙箱预览、运行历史与 QEMU 任务；「Spec 编辑器」可对 default/示例/草稿做
+`scene_spec` 可视化编辑并直出页面。默认只绑定 loopback，所有 `/api/*` 请求
+需要页面内嵌的 Lab token；生成页在无 same-origin 的 sandbox iframe 中渲染。
+
+```bash
+# 推荐入口
+uv run --project shu python scripts/prompt_lab.py --port 8080
+# 或安装后的 console script
+uv run --project shu xuanji-lab --port 8080
+```
+
+`scripts/generate-page.py` 是更轻量的单次生成入口，同样走**生产同一条生成
+链路**（同一系统提示词、engine 制品注入、`ArtifactPublisher`、真实
+`/v1/artifacts` 路由），但枢制品服务与页面渲染都在宿主机本地：
+
+```bash
+# 真实模型生成页面，并在默认浏览器打开（宿主 GPU 渲染，秒级迭代）
+uv run --project shu python scripts/generate-page.py \
+    --request "生成一个三维能量核心分析工作台" --open
+
+# prompt A/B：用文件覆盖系统提示词，不改代码
+uv run --project shu python scripts/generate-page.py \
+    --request "..." --prompt-file /tmp/prompt-a.txt --open
+```
+
+输出 JSON 含模型延迟、制品引用/完整性、HTML 大小、是否引用锁定引擎与页面文件路径；页面 URL 形如 `http://127.0.0.1:8100/artifacts/page-.../v1`，页面里的 `../threejs-engine/v1` 由同一本地枢解析。适合在 agent 开发时快速调 prompt；WPE/PageView/触控链路仍由 `SHU_PAGE_GEN_ONLY` / `SHU_WORKBENCH_GEN` 验收。
+
+> 默认提示词与 manifest 随包发布在 `shu/src/xuanji_shu/profiles/default/v1/`（`profile.json` + `system.md`）；渲染使用字面占位符替换。Generation Lab 已接入只读 `ProfileRegistry`、运行历史与 provenance；`--prompt-file` 仍通过覆盖模块常量实现。模板/示例/约束外置与多版本仍待实现，生命周期边界见[枢参考架构 §3.4.2](shu-deployment-reference.md#342-生成配置生成契约与页面制品的生命周期)。
+
 注意：Docker Desktop 无 GPU 直通，virgl 的宿主 GL 是 llvmpipe——**协议与视觉正确性可信，性能数字仍不代表真机**。
+
+### 开发服务器（热重载 + 调试）
+
+```bash
+# 枢开发服务器（自动重载、DEBUG 日志）
+make shu-dev
+
+# Agent Worker 开发服务器
+make agent-dev
+
+# 或直接用 uv
+uv run --project shu xuanji-shu-dev
+uv run --project shu xuanji-agent-dev
+```
+
+开发模式特性：
+- **热重载**：监听 `shu/src` 文件变更自动重启
+- **DEBUG 日志**：`SHU_LOG_LEVEL=DEBUG` 默认开启
+- **运行时内省**：`curl http://127.0.0.1:8000/debug/state` 查看连接/设备/制品状态
+- **Metrics**：`curl http://127.0.0.1:8000/metrics` 获取 Prometheus 格式指标
+
+### VS Code 调试
+
+仓库已包含 `.vscode/launch.json`，支持以下调试配置：
+
+| 配置 | 说明 |
+|------|------|
+| **Shu: Dev Server (Reload)** | 启动枢开发服务器，支持断点和热重载 |
+| **Shu: Production Mode** | 生产模式启动，用于复现线上问题 |
+| **Agent: Dev Worker** | 启动 Agent Worker 开发服务器 |
+| **Agent: Attach (debugpy)** | 附加到已运行的 Agent 进程（需 `SHU_DEBUGPY=5678`） |
+| **pytest: Current File** | 调试当前打开的测试文件 |
+| **pytest: All Tests** | 运行全部测试（排除 real_model） |
+| **Generation Lab** | 生成工作台：profile/lint/沙箱预览/运行历史/QEMU |
+
+远程调试（Python 进程在 Docker/QEMU 中运行）：
+```bash
+# 目标进程启动时设置
+SHU_DEBUGPY=5678 SHU_DEBUGPY_WAIT=1 uv run --project shu xuanji-agent
+
+# VS Code 中选择 "Agent: Attach (debugpy)" 配置启动调试
+```
+
+### 环境变量速查
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `SHU_LOG_LEVEL` | `INFO` | 日志级别（DEBUG/INFO/WARNING/ERROR） |
+| `SHU_LOG_FILE` | - | 日志文件路径，设置后启用轮转（10MB × 5） |
+| `SHU_DEBUGPY` | - | debugpy 监听端口（如 `5678`） |
+| `SHU_DEBUGPY_WAIT` | - | 设为 `1` 时等待调试器附加后再启动 |
+| `SHU_DB_VACUUM_INTERVAL_S` | `3600` | SQLite WAL checkpoint + VACUUM 间隔 |
+| `SHU_ARTIFACT_MAX_BYTES` | `524288000` | 制品存储配额（500MB） |
+| `SHU_ARTIFACT_CLEANUP_INTERVAL_S` | `600` | 制品 LRU 清理间隔 |
+| `SHU_ARTIFACT_PROTECTED_IDS` | `threejs-engine` | 不参与配额驱逐的制品 id（逗号分隔）；被页面引用的锁定引擎必须保留 |
+| `XUANJI_GEN_PROFILE` | `default`（最新版） | 生成 profile 选择：`<id>` 或 `<id>:<version>`；缺失或非法时 worker 启动失败 |
+| `XUANJI_PROVENANCE_LOG` | `xuanji-provenance.jsonl` | 生成 provenance JSONL 路径（模型与离线运行时）；空字符串显式禁用 |
 
 ## 🧭 三层调试策略
 

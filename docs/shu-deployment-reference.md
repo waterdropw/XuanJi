@@ -106,7 +106,7 @@ LLM 或 Agent 不可用时，设备告警、普通状态更新、注册、心跳
 - **展示代码可接受，不意味着权限可信**：生成页面不获得模型密钥、设备凭证、数据库或管理接口访问能力，设备与业务动作不能绕过 Action Broker。原型只使用测试数据或已授权数据，不把演示交互宣称为真实执行。
 - **容器方案待验证**：iframe、独立页面或其他 WPE/Cog 宿主方式不在规划阶段强行选定；须验证控制通道保持、脚本故障恢复、资源回收及重新投递。iframe 不能直接当作进程隔离，也不能假设同线程超时一定能打断死循环。
 - **资源由枢管理**：生成页面和依赖版本在枢侧托管，端侧只保留当前展示所需的瞬态资源；不增加后台 Session/UI/业务缓存。切换、灭屏和重连的加载/回执语义单独设计，不能假设“URL 已下发”就等于成功上屏。
-- **不改写当前协议语义**：现有 `ui_intent`、白名单 Snapshot 与 `surface.patch` 继续用于基线；生成页面需要新增展示载荷或单独适配，不能把 HTML 当作已有组件树直接下发。具体字段和兼容机制待实现前确认。
+- **不改写当前协议语义**：A2UI surface、白名单 Snapshot 与 `surface.patch` 是现行 2D 链路；生成页面需要新增展示载荷或单独适配，不能把 HTML 当作 surface 组件树直接下发。具体字段和兼容机制待实现前确认。
 
 首个交付物是**模型驱动的科幻式三维分析工作台**：围绕一个模拟工程对象，展示旋转/缩放、部件拾取、结构展开、空间标注、实时曲线和面板联动，并通过文本要求修改分析重点或展示方式。至少验证两种明显不同的场景组织或视觉风格，不把平台绑定为固定工作台模板；后续沿同一运行路径扩展个人助理、科学/工程分析与多屏协作。不以复杂多 Agent、长期记忆、语音/手势或成熟声明式协议为前置条件。
 
@@ -128,6 +128,86 @@ LLM 或 Agent 不可用时，设备告警、普通状态更新、注册、心跳
 按 **G0 能力探测与视觉样机 → G1 真实模型生成页面交付 → G2 完整工作台与持续修改 → G3 连续运行和跨屏投递 → G4 复盘及产品化选择** 推进。视觉样机与托管设计可并行；手写样机仅用于能力探测，不能代替真实生成验收。首个开工批次是确认三维对象和数据、探测 WebGL、选择引擎并确认最小制品/展示/桥接契约，随后直接打通生成与上屏。
 
 体验成立后再决定可复用场景模块、生成页面、能力协商与降级的分工；对外或生产部署前完成相应代码发布、来源/权限隔离和资源治理。详细任务与性能目标以[阶段路线图“生成式 Web 展示上限验证”](roadmap.md#下一步产品重点生成式-web-展示上限验证)为准；本节是待实施计划，不代表当前 DTO、端侧或 WebGL 已完成验证。
+
+### 3.4.2 生成配置、生成契约与页面制品的生命周期
+
+生成侧资产（提示词、模板、示例、约束）与会话侧页面制品不是同一类对象：
+前者是**可演进的生成输入**，后者是**不可变的消费输出**。两者之间只有一条
+单向的出处记录边，不构成运行时依赖。三者分别定义：
+
+| | 生成配置 Profile | 生成契约（接缝） | 页面制品 Page Artifact |
+|---|---|---|---|
+| 归属 | 生成侧作者（提示词/模板） | 生成侧与枢共同冻结 | 枢托管层 |
+| 形态 | 版本化配置/代码资产（prompt、模板引用、示例、约束） | `scene_spec` schema、模板 `name:version`、引擎 revision、决策工具 schema | 内容寻址的不可变版本（`<artifact_id>/v<N>`） |
+| 变更 | 发新版本，旧 pin 保留 | 共同版本化，新版本需生成侧与枢同时支持 | 永不原地修改，只追加 |
+| 旧对象 | 旧 pin 仍可复现 | 旧组合继续可渲染 | 旧页面继续被设备消费 |
+| 保留 | 只读，不参与配额回收 | 兼容矩阵 | 配额 LRU，受引用的引擎版本除外 |
+
+**关联 ≠ 依赖。** 生成时记录 provenance（`profile` id/版本/内容哈希、模型与
+提示词哈希、目标模板与引擎），放在制品旁路日志或元数据中，仅用于追溯与
+复现；**页面渲染从不回查 Profile**。因此 Profile 变更只影响未来生成，不改变
+任何已发布制品；制品被回收也不影响 Profile。
+
+**独立迭代成立的前提**（三条反模式必须避免）：
+
+1. 不把 Profile 版本/哈希写进页面内容——否则每次 Profile 改动都产生新字节，
+   破坏内容寻址幂等与制品版本语义。
+2. 消费时不回查 Profile 或模板——制品必须自包含（引擎依赖除外，见下）。
+3. Profile 版本不可原地编辑，且不放在配额管理根目录——否则既破坏可复现性，
+   又可能被 `enforce_quota` 回收。
+
+**不能各自独立的部分**是生成契约：`scene_spec` schema、模板身份、引擎
+revision/import ABI 与决策工具 schema 需要共同版本化。一个 Profile 版本应声明
+它针对的契约组合（以 manifest 内容哈希固定），生成侧与枢在发布前做兼容性
+校验；旧 Profile pin 与旧模板版本必须继续可渲染。
+
+**唯一的制品间运行时耦合**：scene 页面以精确版本 URL 引用引擎制品
+（`../threejs-engine/v<N>`）。因此被页面引用的引擎版本不能被配额回收，否则旧
+页面白屏；引擎升级不删除旧版本，由页面引用锁定。自由页面（`page_draft`）完全
+自包含，不受此约束。`enforce_quota` 通过 `protected_ids` 实现该约束，
+`SHU_ARTIFACT_PROTECTED_IDS` 默认保护 `threejs-engine`；受保护字节仍计入配额，
+若其单独超限则停止驱逐并告警。
+
+角色分工：生成侧作者维护 Profile 与模板，但不越过本地白名单与契约校验；枢侧
+运维负责制品托管、配额与 provenance 审计；设备/终端用户只读消费制品，不感知
+Profile。
+
+**Phase 1 落地（2026-12-06，单版本）**：
+
+- `default:v1` 随包发布：`profiles/default/v1/profile.json` + `system.md`。
+  profile 完整性为规范化 manifest 与 prompt 字节的 sha256，作为可复现 pin
+  写入 provenance。
+- `ProfileRegistry` 只读、按 `(id, version)` 缓存、无文件监听；
+  `XUANJI_GEN_PROFILE=<id>[:<version>]` 在 worker 启动时解析，缺失或非法
+  直接失败。
+- 模型生成通道把每次生成尝试写入 `XUANJI_PROVENANCE_LOG`（默认
+  `xuanji-provenance.jsonl`，空字符串禁用）：profile pin、模板/引擎身份、
+  模型、prompt/input 哈希、制品引用、outcome/降级原因与耗时。记录不含用户
+  文本或页面内容；写入 best-effort，失败不影响决策。纯文本回答与未产出页面
+  的普通请求不入日志；模型调用失败记录 `outcome=error`。提示词被调优覆盖时
+  以 `prompt_override=true` 标记，避免把覆盖结果误归到 profile pin。离线运行时
+  （无模型）的确定性页面同样记录，标记 `generator=offline`、`profile=null`、
+  `model=null`。
+- 尚未实现：多版本并行、A/B 分流、热更新与 profile 级约束外置。
+
+**Phase 2 落地（2026-12-06，模板数据资产外置）**：
+
+- 场景模板身份、schema、参考 spec 与逻辑引擎声明外置为纯数据：
+  `web_runtime/threejs/template.json`、`scene_spec.schema.json`、
+  `default_spec.json`，随包发布并在导入时校验。
+- 模板运行时与手写 `validate_scene_spec()` 保留为受信代码，安全边界不变；
+  manifest 只声明逻辑引擎（id/artifact_id/revision/features），不写 import URL。
+- 外置仅是数据搬家：同一 spec 生成的页面制品字节与改造前一致。
+- 第二个场景（机房运维）随模板以 `examples/industrial-ops.json` 发布，经
+  `load_example("industrial-ops")` 供给离线/实验路径；不自动进入生成 envelope。
+
+**实时数据（待实现，G3）**：生成页面当前为一次性静态制品，实时采集数据进入
+页面的链路尚未实现。拟议的宿主中继、`page.subscribe` / `page.data` 契约、
+订阅生命周期与安全边界见[页面实时数据链路（草案）](page-data-feed.md)。
+
+**显示组合（草案）**：A2UI 2D、`Scene3D` 宿主组件与 `VideoWall`/overlay 显示级
+合成的分层、判断规则和 agent 组合生成边界见
+[显示组合架构（草案）](display-composition.md)。
 
 ## 4. Shu Core 模块职责
 
@@ -191,12 +271,12 @@ deadline / background_policy
 message               给用户的文本
 session_request       创建、恢复、切换或关闭 Session 的建议
 presentation_request  请求在某类设备/Surface 展示
-ui_intent             组件、数据和布局意图
+surface               A2UI v1.0 内联载荷（components + dataModel，可选）
 action_request        请求调用的业务动作及参数
 run_status            完成、等待确认、失败或需要继续
 ```
 
-`presentation_request` 和 `action_request` 都是请求，不是已执行命令。Shu Core 负责最终目标选择、权限检查；当前基线执行 UI 白名单映射和 Snapshot 构建。§3.4 的生成式 Web 路线将新增页面展示契约，不把上述组件树字段等同于任意 HTML/JavaScript，也不放开动作权限。
+`presentation_request` 和 `action_request` 都是请求，不是已执行命令。Shu Core 负责最终目标选择、权限检查；UI 授信锚点为预装 catalog 的 JSON Schema 校验（逐项裁决见[显示组合架构 §8](display-composition.md)）。§3.4 的生成式 Web 路线新增页面展示契约，不把 surface 组件树等同于任意 HTML/JavaScript，也不放开动作权限。
 
 ### AgentRuntime 接口语义
 

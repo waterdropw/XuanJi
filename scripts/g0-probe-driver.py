@@ -56,8 +56,18 @@ COLLECTOR = ROOT / "shu/src/xuanji_shu/web_runtime/g0webgl/collector.py"
 PAGE = os.environ.get("G0_PAGE", "probe")
 PAGE_URL = os.environ.get("G0_PAGE_URL", "").strip()
 THREE_PAGE = PAGE == "three"
-VISUAL_PAGE = THREE_PAGE or bool(PAGE_URL)
+WORKBENCH_PAGE = PAGE == "workbench"
+VISUAL_PAGE = THREE_PAGE or WORKBENCH_PAGE or bool(PAGE_URL)
 THREE_SETTLE = float(os.environ.get("G0_THREE_SETTLE", "25"))
+# G2 工作台采集参数（style=console|schematic、sel、explode）
+WORKBENCH_QUERY = os.environ.get(
+    "G0_WORKBENCH_QUERY", "style=console&sel=core")
+
+
+def workbench_starts_exploded() -> bool:
+    """查询串里的 explode=1：页面初始即爆炸，按钮点击的方向是“收起”。"""
+    from urllib.parse import parse_qs
+    return parse_qs(WORKBENCH_QUERY).get("explode", ["0"])[0] == "1"
 
 STATE = {"serial": None, "qmp": None, "server": None, "thread": None,
          "qemu": None, "qemu_log": None, "xvfb": None}
@@ -128,6 +138,32 @@ class Qmp:
 
     def screendump(self, path: Path) -> None:
         self.cmd("screendump", {"filename": str(path)})
+
+    def send_key(self, qcode: str) -> None:
+        """注入一次按键（工作台采集契约：数字选部件、E 爆炸）。"""
+        self.cmd("send-key", {"keys": [{"type": "qcode", "data": qcode}]})
+
+    def tap(self, x: float, y: float, width: int, height: int) -> None:
+        """一次 down/up 点击（abs 坐标归一化到 0..32767）。
+
+        移动、按下、抬起、回位分帧下发，避免合成器把 down/up 与紧随其后的
+        指针回位合到同一帧，改变 pointerup 的实际落点。
+        """
+        def move(px: float, py: float):
+            return [
+                {"type": "abs",
+                 "data": {"axis": "x", "value": int(px * 32767 / width)}},
+                {"type": "abs",
+                 "data": {"axis": "y", "value": int(py * 32767 / height)}}]
+        self.cmd("input-send-event", {"events": move(x, y)})
+        time.sleep(0.12)
+        self.cmd("input-send-event", {"events": [
+            {"type": "btn", "data": {"down": True, "button": "left"}}]})
+        time.sleep(0.12)
+        self.cmd("input-send-event", {"events": [
+            {"type": "btn", "data": {"down": False, "button": "left"}}]})
+        time.sleep(0.3)
+        self.cmd("input-send-event", {"events": move(0, 0)})
 
     def screen_size(self, path: Path) -> tuple[int, int]:
         """经 screendump PPM 头取 guest 实际分辨率（abs 坐标按它归一化）。"""
@@ -263,6 +299,16 @@ def load_threejs():
     return module
 
 
+def load_workbench():
+    """Standalone load of the G2 workbench template (no package deps)."""
+    spec = importlib.util.spec_from_file_location(
+        "g0_workbench",
+        ROOT / "shu/src/xuanji_shu/web_runtime/threejs/workbench.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def start_collector():
     spec = importlib.util.spec_from_file_location("g0_collector", COLLECTOR)
     module = importlib.util.module_from_spec(spec)
@@ -272,6 +318,9 @@ def start_collector():
     if THREE_PAGE:
         # 绑定后再生成（引擎 URL 需要实际端口）；guest 经 10.0.2.2 访问。
         server.RequestHandlerClass.three_html = load_threejs().sample_page_html(
+            f"http://10.0.2.2:{port}/three-engine.js").encode("utf-8")
+    if WORKBENCH_PAGE:
+        server.RequestHandlerClass.workbench_html = load_workbench().workbench_page_html(
             f"http://10.0.2.2:{port}/three-engine.js").encode("utf-8")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -520,8 +569,12 @@ def write_archive(report: dict, meta: dict) -> None:
         lines += ["> 宿主 GL 为软件渲染（llvmpipe/softpipe）：virgl 协议路径真实，",
                   "> 性能与驱动行为不代表真机 GPU（Mali）。", ""]
     else:
-        lines += ["> renderer 来自宿主 GPU；仍经容器/QEMU 虚拟化，",
-                  "> 性能数字不代表目标板卡（Mali）表现。", ""]
+        # WebKit 硬编码伪装：WPE 2.50 的 WebGLRenderingContextBase 对
+        # UNMASKED_RENDERER/VENDOR 恒定返回 "Apple GPU"/"Apple Inc."
+        # （伪装串与宿主 GPU 无关，macOS/Linux 宿主上显示相同）。
+        lines += ["> unmasked_renderer 是 WebKit 硬编码伪装串，不代表宿主 GPU；",
+                  "> 宿主 GPU 身份以 qemu.log 的 gl_version 与宿主侧 eglinfo 为准。",
+                  "> 仍经容器/QEMU 虚拟化，性能数字不代表目标板卡（Mali）表现。", ""]
     if summary.get("bench_raf_fallback"):
         lines += ["> 本次基准在 rAF 停摆后切换为定时器推进，帧率未与 vsync 对齐。", ""]
     (OUT / "summary.md").write_text("\n".join(lines), encoding="utf-8")
@@ -548,6 +601,8 @@ def main() -> int:
     port = start_collector()
     if THREE_PAGE:
         url = f"http://10.0.2.2:{port}/three.html?spin=0"
+    elif WORKBENCH_PAGE:
+        url = f"http://10.0.2.2:{port}/workbench.html?{WORKBENCH_QUERY}"
     elif PAGE_URL:
         if not PAGE_URL.startswith(("http://", "https://")):
             raise ValueError("G0_PAGE_URL must be an http(s) URL")
@@ -630,10 +685,64 @@ def main() -> int:
                     log(f"!! 截图失败：{type(exc).__name__}: {exc}")
             return False
 
-        dragged_name = "three-dragged.png" if THREE_PAGE else "dragged.png"
+        dragged_name = ("three-dragged.png" if THREE_PAGE else
+                        "workbench-dragged.png" if WORKBENCH_PAGE else "dragged.png")
         shots = []
         if capture("screen.png"):
             shots.append("screen.png")
+        if WORKBENCH_PAGE and qmp is not None:
+            # 工作台采集契约：键盘 1-6 选部件、E 爆炸（?sel= 预选、?explode=
+            # 初始爆炸）。virtio-keyboard 已由 run-qemu.sh 声明，但实测 Cog
+            # DRM/kiosk 下按键不达视图，故键盘只作探测，命中不了就退回指针：
+            # 点右下角按钮爆炸（页面用 pointerup 驱动，绕过失效的 click 合成）、
+            # 点画布拾取部件。
+            size = probe_resolution(qmp, serial) or (1280, 800)
+            w, h = size
+            last_frame = (OUT / "screen.png").read_bytes() if shots else b""
+
+            def taken(name):
+                """截图并与上一张认可画面比较；有变化才记账，避免无效帧。"""
+                nonlocal last_frame
+                if not capture(name):
+                    return False
+                path = OUT / name
+                if not path.is_file():
+                    path = path.with_suffix(".ppm")   # screendump 路径
+                frame = path.read_bytes()
+                if not frame or frame == last_frame:
+                    return False
+                last_frame = frame
+                shots.append(name)
+                return True
+
+            # 初始已爆炸时按钮方向相反，产物名随之改为“收起后”的画面。
+            toggled_name = ("workbench-collapsed.png" if workbench_starts_exploded()
+                            else "workbench-exploded.png")
+            qmp.send_key("e")
+            time.sleep(1.2)
+            if taken(toggled_name):
+                log(f">>> 爆炸切换命中（键盘 E → {toggled_name}）")
+            else:
+                for bx, by in ((w - 76, h - 107), (w - 66, h - 100),
+                               (w - 90, h - 100)):
+                    qmp.tap(bx, by, w, h)
+                    time.sleep(1)
+                    if taken(toggled_name):
+                        log(f">>> 爆炸切换命中（按钮点击 → {toggled_name}）")
+                        break
+
+            qmp.send_key("2")   # 基座：预选 core 时拾取结果必现高亮 + 面板联动
+            time.sleep(1.2)
+            if taken("workbench-selected.png"):
+                log(">>> 部件拾取命中（键盘 2：基座）")
+            else:
+                for fx, fy in ((0.5, 0.72), (0.5, 0.66), (0.45, 0.70),
+                               (0.55, 0.70)):
+                    qmp.tap(int(w * fx), int(h * fy), w, h)
+                    time.sleep(1)
+                    if taken("workbench-selected.png"):
+                        log(">>> 部件拾取命中（基座）")
+                        break
         size = probe_resolution(qmp, serial)
         if qmp is not None and INPUT and size:
             width, height = size
@@ -648,7 +757,9 @@ def main() -> int:
         render = re.search(r"cog-supervisor: 渲染模式=[^\r\n]*", serial_text)
         meta = {
             "schema": 1, "generated_at": started, "finished_at": utc_now(),
-            "page": "three" if THREE_PAGE else "url", "url": url, "qemu_gl": GL,
+            "page": ("three" if THREE_PAGE else
+                     "workbench" if WORKBENCH_PAGE else "url"),
+            "url": url, "qemu_gl": GL,
             "gl_display": GL_DISPLAY or "auto", "qemu_version": qemu_version(),
             "xvfb_display": xvfb_display,
             "screenshots": shots,

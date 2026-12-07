@@ -8,7 +8,9 @@
 #   G0_GL=0            软渲染对照（默认 1 = virgl）
 #   G0_TIMEOUT=240     等待端侧报告的秒数
 #   G0_INPUT=0         关闭 QMP 交互注入（默认 1：注入指针拖动，验收 input.observed）
-#   G0_PAGE=probe|three 页面选择：three = 只加载 three.js 实验样机并截图
+#   G0_PAGE=probe|three|workbench  页面选择：three = Three.js 实验样机；
+#                                  workbench = G2 三维分析工作台参考页
+#   G0_WORKBENCH_QUERY=style=console&sel=core&explode=0  工作台采集参数
 #   G0_PAGE_URL=http(s)://… 直接加载任意页面（如枢托管的模型生成制品）并截图/拖动
 #   G0_THREE_SETTLE=25 视觉模式等待渲染的秒数
 #   G0_OUTPUT=DIR      归档目录（默认 output/g0-probe/<UTC 时间戳>）
@@ -62,6 +64,7 @@ run_docker() {
         "G0_INPUT_INTERVAL=${G0_INPUT_INTERVAL:-1.5}"
         "G0_PAGE=${G0_PAGE:-probe}"
         "G0_PAGE_URL=${G0_PAGE_URL:-}"
+        "G0_WORKBENCH_QUERY=${G0_WORKBENCH_QUERY:-style=console&sel=core}"
         "G0_THREE_SETTLE=${G0_THREE_SETTLE:-25}"
         "G0_HOST_PLATFORM=$HOST_PLATFORM"
         "G0_HOST_UNAME=$HOST_UNAME"
@@ -109,6 +112,7 @@ run_native() {
         "G0_INPUT_INTERVAL=${G0_INPUT_INTERVAL:-1.5}"
         "G0_PAGE=${G0_PAGE:-probe}"
         "G0_PAGE_URL=${G0_PAGE_URL:-}"
+        "G0_WORKBENCH_QUERY=${G0_WORKBENCH_QUERY:-style=console&sel=core}"
         "G0_THREE_SETTLE=${G0_THREE_SETTLE:-25}"
         "G0_HOST_PLATFORM=$HOST_PLATFORM"
         "G0_HOST_UNAME=$HOST_UNAME"

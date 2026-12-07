@@ -3,7 +3,7 @@
 import pytest
 
 from xuanji_shu.agent_client import resolved_agent_timeout
-from xuanji_shu.cli import shu_settings
+from xuanji_shu.cli import offline_provenance_log, shu_settings
 
 
 @pytest.mark.parametrize("env, expected", [
@@ -34,6 +34,15 @@ def test_shu_settings_rejects_invalid_deadlines_safely(name, value):
 def test_explicit_worker_deadline_must_exceed_model(worker_timeout):
     with pytest.raises(ValueError, match="SHU_AGENT_TIMEOUT_S must exceed"):
         shu_settings({"XUANJI_MODEL_TIMEOUT_S": "60", "SHU_AGENT_TIMEOUT_S": worker_timeout})
+
+
+def test_offline_provenance_log_resolution():
+    from xuanji_shu.cli import DEFAULT_PROVENANCE_LOG
+
+    assert offline_provenance_log({}) == DEFAULT_PROVENANCE_LOG
+    assert offline_provenance_log({"XUANJI_PROVENANCE_LOG": "  "}) is None
+    assert offline_provenance_log(
+        {"XUANJI_PROVENANCE_LOG": " /tmp/prov.jsonl "}) == "/tmp/prov.jsonl"
 
 
 def test_shu_settings_uses_process_budget_when_mapping_omitted(monkeypatch):

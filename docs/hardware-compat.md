@@ -28,7 +28,7 @@
 | 18 | **Raspberry Pi 4B 4G（树莓派）** | BCM2711 / VideoCore Ⅵ / v3d | 4G | 市价 $110-130 ≈ ¥790-940（MSRP $55） | Adafruit 等实查 | ✅ **已验证支持**（`xuanji_rpi4_defconfig`，v3d 硬加速 + sdcard.img） |
 | 19 | Radxa ROCK 3B（瑞芯微） | RK3568 / Mali-G52 / panfrost | 4G | **$111.95 ≈ ¥800** | AmeriDroid 实查 | ✅ 工业 SKU，量产稳定性好 |
 | 20 | Orange Pi 5 Plus（瑞芯微） | RK3588 / Mali-G610 / panthor | 8G | ~¥899 | 参考 | ✅ 双 2.5G 网口版旗舰 |
-| 21 | Radxa ROCK 5B+（瑞芯微） | RK3588 / Mali-G610 / panthor | 8G | $129-160 ≈ ¥930-1150（MSRP $129） | 渠道参考 | ✅ 性价比之王（国际渠道） |
+| 21 | Radxa ROCK 5B+（瑞芯微） | RK3588 / Mali-G610 / panthor | 8G | $129-160 ≈ ¥930-1150（MSRP $129） | 渠道参考 | ✅ 性价比之王 |
 | 22 | Raspberry Pi 5 8G（树莓派） | BCM2712 / VideoCore Ⅶ / v3d | 8G | $130-184 ≈ ¥940-1330（MSRP $80） | Adafruit / AmeriDroid 实查 | ✅ WPE 生态标杆，2-3× Pi4 性能 |
 | 23 | **Raspberry Pi 5 4G（树莓派）** | BCM2712 / VideoCore Ⅶ / v3d | 4G | **$134.95 ≈ ¥970**（MSRP $60） | AmeriDroid 实查 | ✅ **性能甜点**：与 Pi4 同 v3d 驱动，defconfig 近乎平移 |
 | 24 | Radxa ROCK 4D 6G（瑞芯微） | RK3588S / Mali-G610 / panthor | 6G | **$138.95 ≈ ¥1000** | AmeriDroid 实查 | ✅ ROCK 5 系小内存档 |
@@ -49,17 +49,17 @@
 
 ## 最优 Top 5（综合成本/延迟/性能/体验）
 
-> 原则：树莓派系仅保留成本最低的 Pi 4B（Pi 5/8G/16G 受 DRAM 涨价溢价严重，暂不入榜）；国产占两席；其余席位给国际低成本/工业档，保持供应链多样性。
+> 原则：树莓派系仅保留成本最低的 Pi 4B（Pi 5/8G/16G 受 DRAM 涨价溢价严重，暂不入榜）。
 
-| 排名 | 板卡 | 阵营 | 定位 | 状态 |
-|---|---|---|---|---|
-| 1 | Raspberry Pi 4B（4G） | 国际 | 成本最低的树莓派（MSRP $55），已验证基准机型，零迁移成本 | ✅ 璇玑已支持（镜像产出，待真机验收） |
-| 2 | Orange Pi Zero 3（2G） | 国产（全志 H618） | 成本地板（~¥149），软渲染多点位部署；无 DSI，仅 HDMI+USB 触摸屏形态 | 📋 评估中（cog-supervisor 自适应 swrast 天然支持） |
-| 3 | Orange Pi 3B（RK3566） | 国产（瑞芯微） | ¥300 甜点档，G52 性能 3× G31，DSI 直驱可行 | 📋 评估中 |
-| 4 | Le Potato（S905X3） | 国际（Libre Computers） | $55-65 超低成本备用项，panfrost 成熟 | 📋 评估中 |
-| 5 | ODROID-N2+（4G） | 国际（Hardkernel） | 被动散热零噪音，工业 embedding 场景 | 📋 评估中 |
+| 排名 | 板卡 | 定位 | 状态 |
+|---|---|---|---|
+| 1 | Raspberry Pi 4B（4G） | 成本最低的树莓派（MSRP $55），已验证基准机型，零迁移成本 | ✅ 璇玑已支持（镜像产出，待真机验收） |
+| 2 | Orange Pi Zero 3（2G，全志 H618） | 成本地板（~¥149），软渲染多点位部署；无 DSI，仅 HDMI+USB 触摸屏形态 | 📋 评估中（cog-supervisor 自适应 swrast 天然支持） |
+| 3 | Orange Pi 3B（RK3566，瑞芯微） | ¥300 甜点档，G52 性能 3× G31，DSI 直驱可行 | 📋 评估中 |
+| 4 | Le Potato（S905X3，Libre Computers） | $55-65 超低成本备用项，panfrost 成熟 | 📋 评估中 |
+| 5 | ODROID-N2+（4G，Hardkernel） | 被动散热零噪音，工业 embedding 场景 | 📋 评估中 |
 
-> 备注：Orange Pi 5（RK3588S）性能与性价比仍最优，但按「国产两席」原则暂列榜外；需要 4K 硬解/多屏一态时优先顺位递补。
+> 备注：Orange Pi 5（RK3588S）性能与性价比仍最优，暂列榜外；需要 4K 硬解/多屏一态时优先顺位递补。
 
 ## 屏幕接入评估
 

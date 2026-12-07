@@ -1,0 +1,20 @@
+Gallium DRI loader modules (dril) are only built when GLX=dri or the X11/Xcb
+window-system platforms are enabled. DRM/GBM-only builds (cog --platform=drm,
+no X11) then end up with no /usr/lib/dri/*.so at all: EGL on the render node
+finds no driver and WPE WebGL (ANGLE) fails with "Error creating WebGL
+context". Build the dril megadriver whenever GBM is enabled too.
+
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -154,7 +154,10 @@
+   subdir('egl')
+ endif
+ if with_gallium
+-  if with_glx == 'dri' or with_platform_x11 or with_platform_xcb
++  # DRM/GBM-only devices (cog DRM direct output + WPE WebGL via ANGLE) also
++  # need the gallium dri modules in $libdir/dri; gating on x11/glx=dri alone
++  # leaves EGL without any driver on /dev/dri/renderD128.
++  if with_glx == 'dri' or with_platform_x11 or with_platform_xcb or with_gbm
+     subdir('gallium/targets/dril')
+   endif
+ endif

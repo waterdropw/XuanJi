@@ -1,0 +1,704 @@
+{
+  "title": "机房运维诊断工作台",
+  "style": "console",
+  "selected": "rack-a1",
+  "initiallyExploded": false,
+  "parts": [
+    {
+      "id": "floor",
+      "label": "机房地板",
+      "geometry": {
+        "type": "box",
+        "width": 12,
+        "height": 0.2,
+        "depth": 8
+      },
+      "position": [
+        0,
+        -0.1,
+        0
+      ],
+      "color": "#0e1620",
+      "fixed": true,
+      "labelOffset": 0.3
+    },
+    {
+      "id": "busbar",
+      "label": "配电母线",
+      "geometry": {
+        "type": "box",
+        "width": 9.5,
+        "height": 0.08,
+        "depth": 0.3
+      },
+      "position": [
+        0,
+        0.05,
+        0
+      ],
+      "color": "#b06a2f",
+      "fixed": true,
+      "labelOffset": 0.35
+    },
+    {
+      "id": "rack-a1",
+      "label": "机柜 A1",
+      "geometry": {
+        "type": "box",
+        "width": 0.9,
+        "height": 2.2,
+        "depth": 1.2
+      },
+      "position": [
+        -3,
+        1.1,
+        -2
+      ],
+      "color": "#26394b",
+      "labelOffset": 1.45
+    },
+    {
+      "id": "rack-a2",
+      "label": "机柜 A2",
+      "geometry": {
+        "type": "box",
+        "width": 0.9,
+        "height": 2.2,
+        "depth": 1.2
+      },
+      "position": [
+        -1,
+        1.1,
+        -2
+      ],
+      "color": "#ff5a4e",
+      "emissive": "#ff5a4e",
+      "emissiveIntensity": 1.2,
+      "labelOffset": 1.45
+    },
+    {
+      "id": "rack-a3",
+      "label": "机柜 A3",
+      "geometry": {
+        "type": "box",
+        "width": 0.9,
+        "height": 2.2,
+        "depth": 1.2
+      },
+      "position": [
+        1,
+        1.1,
+        -2
+      ],
+      "color": "#26394b",
+      "labelOffset": 1.45
+    },
+    {
+      "id": "rack-a4",
+      "label": "机柜 A4",
+      "geometry": {
+        "type": "box",
+        "width": 0.9,
+        "height": 2.2,
+        "depth": 1.2
+      },
+      "position": [
+        3,
+        1.1,
+        -2
+      ],
+      "color": "#26394b",
+      "labelOffset": 1.45
+    },
+    {
+      "id": "rack-b1",
+      "label": "机柜 B1",
+      "geometry": {
+        "type": "box",
+        "width": 0.9,
+        "height": 2.2,
+        "depth": 1.2
+      },
+      "position": [
+        -3,
+        1.1,
+        2
+      ],
+      "color": "#2b4055",
+      "labelOffset": 1.45
+    },
+    {
+      "id": "rack-b2",
+      "label": "机柜 B2",
+      "geometry": {
+        "type": "box",
+        "width": 0.9,
+        "height": 2.2,
+        "depth": 1.2
+      },
+      "position": [
+        -1,
+        1.1,
+        2
+      ],
+      "color": "#2b4055",
+      "labelOffset": 1.45
+    },
+    {
+      "id": "rack-b3",
+      "label": "机柜 B3",
+      "geometry": {
+        "type": "box",
+        "width": 0.9,
+        "height": 2.2,
+        "depth": 1.2
+      },
+      "position": [
+        1,
+        1.1,
+        2
+      ],
+      "color": "#2b4055",
+      "labelOffset": 1.45
+    },
+    {
+      "id": "rack-b4",
+      "label": "机柜 B4",
+      "geometry": {
+        "type": "box",
+        "width": 0.9,
+        "height": 2.2,
+        "depth": 1.2
+      },
+      "position": [
+        3,
+        1.1,
+        2
+      ],
+      "color": "#2b4055",
+      "labelOffset": 1.45
+    },
+    {
+      "id": "ups-1",
+      "label": "UPS-1",
+      "geometry": {
+        "type": "box",
+        "width": 1.2,
+        "height": 1.8,
+        "depth": 1.0
+      },
+      "position": [
+        -5.2,
+        0.9,
+        0
+      ],
+      "color": "#3a4f66",
+      "labelOffset": 1.15
+    },
+    {
+      "id": "ups-2",
+      "label": "UPS-2",
+      "geometry": {
+        "type": "box",
+        "width": 1.2,
+        "height": 1.8,
+        "depth": 1.0
+      },
+      "position": [
+        5.2,
+        0.9,
+        0
+      ],
+      "color": "#3a4f66",
+      "labelOffset": 1.15
+    },
+    {
+      "id": "crac-1",
+      "label": "精密空调-1",
+      "geometry": {
+        "type": "cylinder",
+        "radiusTop": 0.5,
+        "radiusBottom": 0.55,
+        "height": 2.0,
+        "radialSegments": 32
+      },
+      "position": [
+        0,
+        1.0,
+        3.8
+      ],
+      "color": "#2f7f9f",
+      "labelOffset": 1.35
+    },
+    {
+      "id": "crac-2",
+      "label": "精密空调-2",
+      "geometry": {
+        "type": "cylinder",
+        "radiusTop": 0.5,
+        "radiusBottom": 0.55,
+        "height": 2.0,
+        "radialSegments": 32
+      },
+      "position": [
+        0,
+        1.0,
+        -3.8
+      ],
+      "color": "#2f7f9f",
+      "labelOffset": 1.35
+    },
+    {
+      "id": "tray-a",
+      "label": "桥架 A",
+      "geometry": {
+        "type": "box",
+        "width": 9,
+        "height": 0.12,
+        "depth": 0.5
+      },
+      "position": [
+        0,
+        2.6,
+        -2
+      ],
+      "color": "#455a70",
+      "labelOffset": 0.45
+    },
+    {
+      "id": "tray-b",
+      "label": "桥架 B",
+      "geometry": {
+        "type": "box",
+        "width": 9,
+        "height": 0.12,
+        "depth": 0.5
+      },
+      "position": [
+        0,
+        2.6,
+        2
+      ],
+      "color": "#455a70",
+      "labelOffset": 0.45
+    },
+    {
+      "id": "pipe-1",
+      "label": "冷却主管路 A",
+      "geometry": {
+        "type": "tube",
+        "points": [
+          [
+            0.6,
+            2.2,
+            3.5
+          ],
+          [
+            0.8,
+            2.55,
+            2.2
+          ],
+          [
+            0.8,
+            2.55,
+            -1.2
+          ],
+          [
+            0.6,
+            2.2,
+            -2.0
+          ]
+        ],
+        "radius": 0.06,
+        "tubularSegments": 48,
+        "radialSegments": 10
+      },
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "color": "#8fd6ff",
+      "labelOffset": [
+        0.5,
+        0.5,
+        0.2
+      ]
+    },
+    {
+      "id": "pipe-2",
+      "label": "冷却主管路 B",
+      "geometry": {
+        "type": "tube",
+        "points": [
+          [
+            -0.6,
+            2.2,
+            -3.5
+          ],
+          [
+            -0.8,
+            2.55,
+            -2.2
+          ],
+          [
+            -0.8,
+            2.55,
+            1.2
+          ],
+          [
+            -0.6,
+            2.2,
+            2.0
+          ]
+        ],
+        "radius": 0.06,
+        "tubularSegments": 48,
+        "radialSegments": 10
+      },
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "color": "#8fd6ff",
+      "labelOffset": [
+        -0.5,
+        0.5,
+        -0.2
+      ]
+    }
+  ],
+  "panels": {
+    "parts": {
+      "rack-a1": {
+        "status": "运行正常",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 59,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 23.9,
+            "unit": "°C"
+          },
+          {
+            "label": "功耗",
+            "value": 4.4,
+            "unit": "kW"
+          },
+          {
+            "label": "告警等级",
+            "value": 0,
+            "unit": "级"
+          }
+        ],
+        "telemetrySeed": 101
+      },
+      "rack-a2": {
+        "status": "温度告警 · 风扇降速",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 78.0,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 41.2,
+            "unit": "°C"
+          },
+          {
+            "label": "功耗",
+            "value": 5.6,
+            "unit": "kW"
+          },
+          {
+            "label": "告警等级",
+            "value": 2,
+            "unit": "级"
+          }
+        ],
+        "telemetrySeed": 102
+      },
+      "rack-a3": {
+        "status": "运行正常",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 61,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 24.7,
+            "unit": "°C"
+          },
+          {
+            "label": "功耗",
+            "value": 4.800000000000001,
+            "unit": "kW"
+          },
+          {
+            "label": "告警等级",
+            "value": 0,
+            "unit": "级"
+          }
+        ],
+        "telemetrySeed": 103
+      },
+      "rack-a4": {
+        "status": "运行正常",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 62,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 25.1,
+            "unit": "°C"
+          },
+          {
+            "label": "功耗",
+            "value": 5.0,
+            "unit": "kW"
+          },
+          {
+            "label": "告警等级",
+            "value": 0,
+            "unit": "级"
+          }
+        ],
+        "telemetrySeed": 104
+      },
+      "rack-b1": {
+        "status": "运行正常",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 63,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 25.5,
+            "unit": "°C"
+          },
+          {
+            "label": "功耗",
+            "value": 5.2,
+            "unit": "kW"
+          },
+          {
+            "label": "告警等级",
+            "value": 0,
+            "unit": "级"
+          }
+        ],
+        "telemetrySeed": 105
+      },
+      "rack-b2": {
+        "status": "运行正常",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 64,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 25.9,
+            "unit": "°C"
+          },
+          {
+            "label": "功耗",
+            "value": 5.4,
+            "unit": "kW"
+          },
+          {
+            "label": "告警等级",
+            "value": 0,
+            "unit": "级"
+          }
+        ],
+        "telemetrySeed": 106
+      },
+      "rack-b3": {
+        "status": "运行正常",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 65,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 26.3,
+            "unit": "°C"
+          },
+          {
+            "label": "功耗",
+            "value": 5.6000000000000005,
+            "unit": "kW"
+          },
+          {
+            "label": "告警等级",
+            "value": 0,
+            "unit": "级"
+          }
+        ],
+        "telemetrySeed": 107
+      },
+      "rack-b4": {
+        "status": "运行正常",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 66,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 26.7,
+            "unit": "°C"
+          },
+          {
+            "label": "功耗",
+            "value": 5.800000000000001,
+            "unit": "kW"
+          },
+          {
+            "label": "告警等级",
+            "value": 0,
+            "unit": "级"
+          }
+        ],
+        "telemetrySeed": 108
+      },
+      "ups-1": {
+        "status": "双路输入正常",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 46.0,
+            "unit": "%"
+          },
+          {
+            "label": "电池",
+            "value": 98.0,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 27.5,
+            "unit": "°C"
+          }
+        ],
+        "telemetrySeed": 201
+      },
+      "ups-2": {
+        "status": "冗余待命",
+        "metrics": [
+          {
+            "label": "负载",
+            "value": 44.0,
+            "unit": "%"
+          },
+          {
+            "label": "电池",
+            "value": 97.0,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 28.1,
+            "unit": "°C"
+          }
+        ],
+        "telemetrySeed": 202
+      },
+      "crac-1": {
+        "status": "制冷运行 · 备用回路",
+        "metrics": [
+          {
+            "label": "制冷量",
+            "value": 42.0,
+            "unit": "kW"
+          },
+          {
+            "label": "送风温度",
+            "value": 20.5,
+            "unit": "°C"
+          },
+          {
+            "label": "湿度",
+            "value": 46.0,
+            "unit": "%"
+          }
+        ],
+        "telemetrySeed": 301
+      },
+      "crac-2": {
+        "status": "制冷运行",
+        "metrics": [
+          {
+            "label": "制冷量",
+            "value": 41.0,
+            "unit": "kW"
+          },
+          {
+            "label": "送风温度",
+            "value": 20.8,
+            "unit": "°C"
+          },
+          {
+            "label": "湿度",
+            "value": 47.0,
+            "unit": "%"
+          }
+        ],
+        "telemetrySeed": 302
+      }
+    },
+    "timeline": [
+      {
+        "tag": "T-03",
+        "text": "机柜 A2 温度超过 40°C 阈值"
+      },
+      {
+        "tag": "T-02",
+        "text": "精密空调-1 切换至备用回路"
+      },
+      {
+        "tag": "T-01",
+        "text": "冷却主管路 A 流量恢复"
+      },
+      {
+        "tag": "NOW",
+        "text": "机房运维诊断会话运行中"
+      }
+    ]
+  },
+  "explode": {
+    "factor": 1.25
+  },
+  "decorations": {
+    "grid": true,
+    "particles": {
+      "count": 300,
+      "color": "#59d8ff"
+    },
+    "groundRings": [
+      {
+        "radius": 6.0,
+        "tube": 0.03,
+        "color": "#4ef0ff",
+        "opacity": 0.08
+      }
+    ]
+  }
+}

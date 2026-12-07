@@ -201,6 +201,49 @@ class Store:
         with self._lock:
             return self._conn.execute("PRAGMA journal_mode").fetchone()[0]
 
+    def wal_checkpoint(self, mode: str = "TRUNCATE") -> dict:
+        """Run a WAL checkpoint and return statistics.
+
+        ``mode`` is one of ``PASSIVE``, ``FULL``, ``RESTART`` or ``TRUNCATE``.
+        Returns the checkpoint result row as a dict with keys ``busy``,
+        ``log`` and ``checkpointed``.
+        """
+        valid = {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}
+        mode = mode.upper()
+        if mode not in valid:
+            raise ValueError(f"invalid checkpoint mode: {mode!r}")
+        with self._lock:
+            row = self._conn.execute(
+                f"PRAGMA wal_checkpoint({mode})"
+            ).fetchone()
+            return {
+                "busy": row[0],
+                "log": row[1],
+                "checkpointed": row[2],
+            }
+
+    def vacuum(self) -> None:
+        """Rebuild the database file to reclaim unused space.
+
+        WAL mode allows VACUUM to run concurrently with readers, but it
+        still requires an exclusive lock at the end. Callers should run
+        this during low-activity periods.
+        """
+        with self._lock:
+            self._conn.execute("VACUUM")
+
+    def db_size_bytes(self) -> int:
+        """Return the current database file size in bytes.
+
+        For ``:memory:`` databases this returns 0.
+        """
+        if self._path == ":memory:":
+            return 0
+        try:
+            return Path(self._path).stat().st_size
+        except OSError:
+            return 0
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

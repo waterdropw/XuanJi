@@ -66,6 +66,7 @@ class _Handler(BaseHTTPRequestHandler):
     # 每实例注入：outdir 由 make_server 闭包写入；three 样机 HTML 可选
     outdir: Path
     three_html: bytes = b""
+    workbench_html: bytes = b""
 
     def log_message(self, fmt: str, *args: object) -> None:  # 静默访问日志
         pass
@@ -96,6 +97,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, body, "text/html; charset=utf-8")
         elif path in ("/three", "/three.html") and self.three_html:
             self._send(200, self.three_html, "text/html; charset=utf-8")
+        elif path in ("/workbench", "/workbench.html") and self.workbench_html:
+            self._send(200, self.workbench_html, "text/html; charset=utf-8")
         elif path == "/three-engine.js":
             self._send(200, _ENGINE_FILE.read_bytes(),
                        "text/javascript; charset=utf-8")
@@ -123,10 +126,12 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def make_server(host: str, port: int, outdir: Path,
-                three_html: bytes = b"") -> ThreadingHTTPServer:
+                three_html: bytes = b"",
+                workbench_html: bytes = b"") -> ThreadingHTTPServer:
     """构造收集器实例（测试与 CLI 共用）。"""
     handler = type("_BoundHandler", (_Handler,),
-                   {"outdir": outdir, "three_html": three_html})
+                   {"outdir": outdir, "three_html": three_html,
+                    "workbench_html": workbench_html})
     return ThreadingHTTPServer((host, port), handler)
 
 

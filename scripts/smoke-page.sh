@@ -45,6 +45,13 @@ for port in 8000 8001; do
 done
 uv sync --locked --project shu
 
+# 强制离线模式：冒烟验证的是无模型凭据下的页面命令全链路；宿主 shell
+# 可能残留 OPENAI/ANTHROPIC 凭据（未充值或端点不通时只会超时 503）。
+# 不清凭据则 provider_from_env 会配置真实模型而非离线 fallback。
+unset XUANJI_GENESIS_CONFIG XUANJI_ANTHROPIC_AUTH_TOKEN ANTHROPIC_AUTH_TOKEN \
+      XUANJI_ANTHROPIC_API_KEY ANTHROPIC_API_KEY \
+      XUANJI_OPENAI_API_KEY OPENAI_API_KEY
+
 PYTHONPYCACHEPREFIX="$STATE/pycache" PYTHONDONTWRITEBYTECODE=1 SHU_HOST=127.0.0.1 SHU_AGENT_PORT=8001 \
     "$ROOT/shu/.venv/bin/xuanji-agent" > "$STATE/agent.log" 2>&1 &
 AGENT_PID=$!

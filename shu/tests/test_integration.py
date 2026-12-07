@@ -15,6 +15,8 @@ from xuanji_shu.contracts import AgentDecision, AgentRequest
 from xuanji_shu.store import Store
 from xuanji_shu.surfaces import SurfaceManager
 
+from .helpers import panel_surface, surface_components
+
 PANEL_HELLO = {
     "type": "device.hello",
     "device_id": "panel-1",
@@ -36,7 +38,7 @@ def panel_input(seq=1, event_id="e1", device_id="panel-1", text="你好"):
 
 
 class FakeAgentClient:
-    """Offline AgentClient double: echoes the text into a TextPanel decision."""
+    """Offline AgentClient double: a pure-text echo decision (no surface)."""
 
     def __init__(self, base_url: str = "", *, error=None, timeout=None):
         self.base_url = base_url
@@ -53,7 +55,7 @@ class FakeAgentClient:
             session_id=request.session_id,
             run_id=request.run_id,
             message=request.text,
-            ui_intent={"component": "TextPanel", "props": {"text": request.text}},
+            surface=None,
         )
 
     async def aclose(self) -> None:
@@ -100,7 +102,7 @@ def test_panel_fixture_is_ready_for_input(panel):
     message = ws.receive_json()
     assert message["type"] == "surface.switch"
     assert message["input_seq"] == 1
-    assert message["ui"]["props"]["text"] == "你好"
+    assert surface_components(message["ui"])["notice"]["text"] == "你好"
 
 
 # -- reconnect: full snapshot, never patch history ----------------------------
@@ -194,8 +196,9 @@ def test_agent_failure_shows_error_ui_over_the_wire():
         ws.send_json(panel_input())
         message = ws.receive_json()
         assert message["type"] == "surface.switch"
-        assert message["ui"]["component"] == "TextPanel"
-        assert "服务暂时不可用" in message["ui"]["props"]["text"]
+        notice = surface_components(message["ui"])["notice"]
+        assert notice["type"] == "TextPanel"
+        assert "服务暂时不可用" in notice["text"]
         assert message["display"] == "on"
 
 
@@ -502,7 +505,7 @@ def test_blank_then_server_present_wakes_surface(panel):
     assert ws.receive_json()["view_rev"] == blank["view_rev"]
     response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-2", "session_id": "s2",
-        "ui": {"component": "TextPanel", "props": {"text": "告警"}}, "display": "on"
+        "ui": panel_surface("告警"), "display": "on"
     })
     pushed = ws.receive_json()
     assert response.status_code == 200
@@ -514,7 +517,7 @@ def test_expired_present_is_rejected(panel):
     client, _ = panel
     response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "old", "session_id": "s2", "expires_at": "2000-01-01T00:00:00Z",
-        "ui": {"component": "TextPanel"}, "display": "on"
+        "ui": panel_surface("限时"), "display": "on"
     })
     assert response.status_code == 410
     # zero delivery: an expired present writes no view and pushes nothing
@@ -525,7 +528,7 @@ def test_idle_policy_blanks_only_after_timeout(tmp_path):
     from xuanji_shu.power import IdlePowerPolicy
 
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"}, display="on")
+    manager.switch("panel-1", "main", "s1", ui=panel_surface("在线"), display="on")
     policy = IdlePowerPolicy(manager, idle_seconds=30)
     t0 = datetime.now(timezone.utc)
     policy.mark_activity("panel-1", "main", t0)
@@ -549,7 +552,7 @@ def test_blank_without_prior_view_creates_first_blank_version(tmp_path):
     again = manager.blank("panel-1", "main", wake_mask=["network"])
     assert again["view_rev"] == 1
     # the next real change still advances past the blank revision
-    wake = manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"}, display="on")
+    wake = manager.switch("panel-1", "main", "s1", ui=panel_surface("唤醒"), display="on")
     assert wake["view_rev"] == 2
 
 
@@ -563,7 +566,7 @@ def test_repeated_blank_is_idempotent_on_the_wire(panel):
     # no duplicate blank was interleaved on the wire: the next message is the wake
     response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-3", "session_id": "s3",
-        "ui": {"component": "TextPanel", "props": {"text": "唤醒"}}, "display": "on",
+        "ui": panel_surface("唤醒"), "display": "on",
     })
     pushed = ws.receive_json()
     assert response.status_code == 200
@@ -575,7 +578,7 @@ def test_idle_policy_does_not_reblank_and_respects_new_activity(tmp_path):
     from xuanji_shu.power import IdlePowerPolicy
 
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"}, display="on")
+    manager.switch("panel-1", "main", "s1", ui=panel_surface("在线"), display="on")
     policy = IdlePowerPolicy(manager, idle_seconds=30)
     t0 = datetime.now(timezone.utc)
     policy.mark_activity("panel-1", "main", t0)
@@ -585,7 +588,7 @@ def test_idle_policy_does_not_reblank_and_respects_new_activity(tmp_path):
     # already blank: staying idle far past the timeout blanks nothing again
     assert policy.expire_idle(t0 + timedelta(seconds=1000)) == []
     # a wake plus fresh activity postpones the next blank by the full timeout
-    manager.switch("panel-1", "main", "s2", ui={"component": "TextPanel"}, display="on")
+    manager.switch("panel-1", "main", "s2", ui=panel_surface("再次唤醒"), display="on")
     policy.mark_activity("panel-1", "main", t0 + timedelta(seconds=1000))
     assert policy.expire_idle(t0 + timedelta(seconds=1029)) == []
     assert [m["type"] for m in policy.expire_idle(t0 + timedelta(seconds=1031))] == [
@@ -631,7 +634,7 @@ def test_reconnect_after_expiry_replays_blank_not_stale_content(panel):
     future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-exp", "session_id": "s-exp",
-        "ui": {"component": "TextPanel", "props": {"text": "限时提醒"}},
+        "ui": panel_surface("限时提醒"),
         "expires_at": future,
     })
     assert response.status_code == 200
@@ -662,7 +665,11 @@ def test_present_rejects_unknown_component_without_delivery(panel):
     client, ws = panel
     response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "e", "session_id": "s",
-        "ui": {"component": "WebView"}, "display": "on",
+        "ui": {
+            "surfaceId": "main", "catalogId": "xuanji/display@1",
+            "components": [{"id": "x", "component": {"type": "WebView"}}],
+        },
+        "display": "on",
     })
     assert response.status_code == 422
     assert client.app.state.store.get_surface_view("panel-1", "main") is None
@@ -675,7 +682,7 @@ def test_present_without_a_connected_device_still_switches():
         ws.receive_json()
     response = client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-off", "session_id": "s-off",
-        "ui": {"component": "TextPanel", "props": {"text": "离线投递"}}, "display": "on",
+        "ui": panel_surface("离线投递"), "display": "on",
     })
     assert response.status_code == 200
     message = response.json()
@@ -683,7 +690,7 @@ def test_present_without_a_connected_device_still_switches():
     assert message["view_rev"] == 1
     # the snapshot waits in the store; a reconnecting device replays it
     snapshot = client.app.state.orchestrator.snapshot("panel-1", "main")
-    assert snapshot["ui"]["props"]["text"] == "离线投递"
+    assert surface_components(snapshot["ui"])["notice"]["text"] == "离线投递"
 
 
 # -- idle wiring inside the app --------------------------------------------------
@@ -700,7 +707,7 @@ def test_input_and_present_refresh_idle_activity(panel):
     assert after_input > registered
     client.post("/v1/devices/panel-1/surfaces/main/present", json={
         "event_id": "evt-4", "session_id": "s4",
-        "ui": {"component": "TextPanel", "props": {"text": "主动显示"}}, "display": "on",
+        "ui": panel_surface("主动显示"), "display": "on",
     })
     ws.receive_json()  # consume the pushed switch
     assert policy.last_activity("panel-1", "main") > after_input

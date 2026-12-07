@@ -16,14 +16,16 @@ from xuanji_shu.agent_client import AgentClient
 from xuanji_shu.agent_client import DEFAULT_TIMEOUT_SECONDS as client_default_timeout
 from xuanji_shu.agent_runtime import AgentRuntime, AgentUnavailable, fallback_decision
 from xuanji_shu.contracts import AgentDecision, AgentRequest
-from xuanji_shu.ui import validate_ui_tree
+from xuanji_shu.ui import build_snapshot
 
 
 @pytest.mark.asyncio
 async def test_rule_runtime_returns_valid_decision():
     runtime = AgentRuntime(provider=None)
     decision = await runtime.decide(make_request("你好"))
-    assert decision.ui_intent["component"] == "TextPanel"
+    # The offline fallback is a pure-text answer; the orchestrator renders
+    # the deterministic message panel from it.
+    assert decision.surface is None
     assert "你好" in decision.message
 
 
@@ -44,9 +46,10 @@ async def test_fallback_decision_is_deterministic_and_whitelisted():
     assert first.session_id == request.session_id
     assert first.run_id == request.run_id
     assert first.message == "你好"
-    # The offline decision must survive the same whitelist as any other.
-    validate_ui_tree(first.ui_intent)
-    assert first.ui_intent["props"]["text"] == "你好"
+    # The offline decision must survive the same catalog validation as any
+    # other; build_snapshot turns it into the deterministic TextPanel.
+    snapshot = build_snapshot(first.surface, first.message)
+    assert snapshot["components"][0]["component"] == {"type": "TextPanel", "text": "你好"}
 
 
 class StubProvider:
@@ -68,7 +71,14 @@ async def test_runtime_returns_provider_decision():
         session_id="s1",
         run_id="r1",
         message="来自模型",
-        ui_intent={"component": "Text", "props": {"text": "来自模型"}},
+        surface={
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [
+                {"id": "notice", "component": {"type": "Text", "text": "来自模型"}},
+            ],
+            "dataModel": {},
+        },
     )
     runtime = AgentRuntime(provider=StubProvider(decision=decision))
     assert await runtime.decide(make_request("显示能耗")) == decision
@@ -174,7 +184,14 @@ async def test_agent_client_rejects_foreign_decision():
         session_id="someone-else",
         run_id="someone-else",
         message="ok",
-        ui_intent={"component": "TextPanel"},
+        surface={
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [
+                {"id": "notice", "component": {"type": "TextPanel"}},
+            ],
+            "dataModel": {},
+        },
     )
     transport = httpx.MockTransport(
         lambda request: httpx.Response(200, json=foreign.model_dump())
@@ -236,8 +253,8 @@ def test_worker_decide_endpoint():
     decision = AgentDecision.model_validate(response.json())
     assert decision.session_id == request.session_id
     assert decision.run_id == request.run_id
-    assert decision.ui_intent["component"] == "TextPanel"
-    validate_ui_tree(decision.ui_intent)
+    snapshot = build_snapshot(decision.surface, decision.message)
+    assert snapshot["components"][0]["component"]["type"] == "TextPanel"
 
 
 @pytest.mark.asyncio
@@ -256,7 +273,7 @@ async def test_client_roundtrip_against_worker():
     worker = create_app()
     client = AgentClient("http://agent", transport=httpx.ASGITransport(app=worker))
     decision = await client.decide(make_request("你好"))
-    assert decision.ui_intent["component"] == "TextPanel"
+    assert decision.surface is None  # deterministic fallback
     assert "你好" in decision.message
 
 

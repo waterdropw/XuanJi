@@ -3,7 +3,7 @@
 ``AgentRuntime`` runs inside the isolated agent worker process. With no
 provider configured (``provider=None``) it answers every ``AgentRequest``
 locally and deterministically — the same request always yields the same
-``TextPanel`` decision, so the vertical slice is verifiable with no
+message-only decision, so the vertical slice is verifiable with no
 network, no API key and no model.
 
 When a provider *is* configured its decision is used as-is; if it fails,
@@ -12,16 +12,28 @@ it logs a safe diagnostic line and raises ``AgentUnavailable`` so the
 caller (the Shu orchestrator) can show an error UI. Only the offline
 configuration serves the deterministic fallback.
 
-离线模式额外支持一个确定性的页面命令（G1 页面上屏验证）：输入命中
-``demo_page.PAGE_COMMAND_KEYWORDS`` 时，运行时把内置 WebGL 演示页发布到
-枢侧制品托管并在决策中回引 ``artifact_request`` —— 全链路（输入 → 决策
-→ 制品 → PageView）无需任何模型凭据即可验证。发布失败降级为纯文本
-决策：页面生成失败不是服务故障。
+Offline decisions are message-only (``surface=None``): the shell renders
+deterministic message panels for pure-text answers, so no UI tree is
+fabricated here (A2UI adjudication, docs/display-composition.md §8).
+
+离线模式额外支持确定性的页面命令：输入命中
+``demo_page.WORKBENCH_COMMAND_KEYWORDS`` 时发布受信场景模板 + 默认
+scene spec 的三维工作台页（与模型 scene_spec 路径同一运行时），命中
+``demo_page.PAGE_COMMAND_KEYWORDS`` 时发布内置 WebGL 立方体演示页。
+两者都经枢侧制品托管并在决策中回引 ``artifact_request`` —— 全链路
+（输入 → 决策 → 制品 → PageView → 交互）无需模型凭据即可验证。
+发布失败降级为纯文本决策：页面生成失败不是服务故障。
 """
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import logging
+import os
+from pathlib import Path
+import time
 from typing import Protocol
 
 from .artifact_publisher import ArtifactPublishError, ArtifactPublisher
@@ -30,8 +42,12 @@ from .demo_page import (
     DEMO_PAGE_ARTIFACT_ID,
     DEMO_PAGE_HTML,
     is_page_command,
+    is_workbench_command,
+    is_workbench_modify_command,
 )
-from .ui import validate_ui_tree
+from .page_assets import page_artifact_id, publish_engine_ref
+from .provenance import ProvenanceLog, contract_record
+from .web_runtime.threejs import scene_template
 
 logger = logging.getLogger(__name__)
 
@@ -56,11 +72,19 @@ class AgentRuntime:
         self,
         provider: DecisionProvider | None = None,
         publisher: ArtifactPublisher | None = None,
+        provenance_log: str | Path | None = None,
     ) -> None:
         self._provider = provider
         # 制品发布通道（G1）：离线模式的页面命令用它把演示页发布到枢；
         # 配置了 provider 时模型草稿的发布由 provider 自己的通道负责
         self._publisher = publisher
+        # 离线生成同样记录出处（generator=offline、profile=null），
+        # 写入失败不影响决策。
+        self._provenance = (
+            ProvenanceLog(provenance_log)
+            if provenance_log is not None and str(provenance_log).strip()
+            else None
+        )
 
     async def aclose(self) -> None:
         """Release the provider's resources on the loop that used them.
@@ -79,7 +103,8 @@ class AgentRuntime:
 
     async def decide(self, request: AgentRequest) -> AgentDecision:
         if self._provider is None:
-            return await self._offline_decision(request)
+            started = time.monotonic()
+            return await self._offline_decision(request, started)
         try:
             return await self._provider.decide(request)
         except Exception as exc:
@@ -96,17 +121,121 @@ class AgentRuntime:
                 "agent provider failed; no decision is available"
             ) from exc
 
-    async def _offline_decision(self, request: AgentRequest) -> AgentDecision:
+    async def _offline_decision(
+        self, request: AgentRequest, started: float,
+    ) -> AgentDecision:
         """Deterministic offline answers; page commands publish an artifact."""
+        if is_workbench_command(request.text):
+            return await self._workbench_scene_decision(request, started)
         if is_page_command(request.text):
-            return await self._demo_page_decision(request)
+            return await self._demo_page_decision(request, started)
         return fallback_decision(request)
 
-    async def _demo_page_decision(self, request: AgentRequest) -> AgentDecision:
+    async def _workbench_scene_decision(
+        self, request: AgentRequest, started: float,
+    ) -> AgentDecision:
+        """发布受信场景模板 + spec 的工作台页（确定性，无模型）。
+
+        默认使用内置能量核心场景；``SHU_WORKBENCH_SPEC_FILE`` 可指向一个
+        数据型场景 fixture（如机房运维诊断），用于同模板的跨场景回归。
+        修改类请求使用 ``initiallyExploded + 异常部件`` 的确定性变体，
+        保证两轮页面哈希不同。
+        """
+        notice = fallback_decision(request)
+        template = {
+            "name": scene_template.TEMPLATE_NAME,
+            "version": scene_template.TEMPLATE_VERSION,
+            "spec_schema": scene_template.SPEC_SCHEMA,
+        }
+        if self._publisher is None:
+            logger.info("workbench scene dropped: no artifact publisher")
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="no_publisher", template=template)
+            return notice
+        engine = await publish_engine_ref(self._publisher)
+        if engine is None:
+            logger.error("workbench scene dropped: engine publish failed")
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="engine_unavailable", template=template)
+            return notice
+        spec_file = os.environ.get("SHU_WORKBENCH_SPEC_FILE", "").strip()
+        if spec_file:
+            try:
+                spec = json.loads(Path(spec_file).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                logger.error(
+                    "workbench spec fixture unreadable (%s); using default",
+                    type(exc).__name__,
+                )
+                spec = copy.deepcopy(scene_template.DEFAULT_SPEC)
+        else:
+            spec = copy.deepcopy(scene_template.DEFAULT_SPEC)
+        modified = is_workbench_modify_command(request.text)
+        if modified:
+            spec = copy.deepcopy(spec)
+            title = str(spec.get("title") or "工作台")
+            spec["title"] = title[:70] + " · 展开视图"
+            spec["initiallyExploded"] = True
+            parts = spec.get("parts") or []
+            anomaly = next((part for part in parts
+                            if isinstance(part, dict)
+                            and part.get("id") == "core"), None)
+            if anomaly is None:
+                anomaly = next((part for part in parts
+                                if isinstance(part, dict)
+                                and not part.get("fixed")), None)
+            if anomaly is not None:
+                anomaly["color"] = "#ff5a4e"
+                anomaly["emissive"] = "#ff5a4e"
+                anomaly.setdefault("emissiveIntensity", 1.2)
+        try:
+            html = scene_template.build_scene_page_html(engine["import"], spec)
+            ref = await self._publisher.publish(
+                page_artifact_id(request.run_id), html)
+        except ValueError as exc:
+            logger.error(
+                "workbench scene publish failed (%s); answering with text",
+                type(exc).__name__,
+            )
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="invalid_spec", template=template)
+            return notice
+        except ArtifactPublishError as exc:
+            logger.error(
+                "workbench scene publish failed (%s); answering with text",
+                type(exc).__name__,
+            )
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="publish_failed", template=template,
+                engine=engine)
+            return notice
+        decision = AgentDecision(
+            session_id=request.session_id,
+            run_id=request.run_id,
+            message=("三维工作台展开视图上屏成功（拾取/联动/爆炸）"
+                     if modified else "三维工作台上屏成功（拾取/联动/爆炸）"),
+            artifact_request=ArtifactRequest(artifact=ArtifactRef(**ref)),
+        )
+        self._record_provenance(
+            request, started, outcome="published", page_kind="scene",
+            degrade_reason=None, decision=decision, template=template,
+            engine=engine)
+        return decision
+
+    async def _demo_page_decision(
+        self, request: AgentRequest, started: float,
+    ) -> AgentDecision:
         """发布内置 WebGL 演示页并回引制品引用（确定性，无模型）。"""
         notice = fallback_decision(request)
         if self._publisher is None:
             logger.info("demo page dropped: no artifact publisher configured")
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="no_publisher")
             return notice
         try:
             ref = await self._publisher.publish(DEMO_PAGE_ARTIFACT_ID, DEMO_PAGE_HTML)
@@ -115,34 +244,68 @@ class AgentRuntime:
                 "demo page publish failed (%s); answering with text",
                 str(exc),
             )
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="publish_failed")
             return notice
-        return AgentDecision(
+        decision = AgentDecision(
             session_id=request.session_id,
             run_id=request.run_id,
             message="演示页面上屏成功（拖动旋转）",
-            ui_intent=validate_ui_tree(
-                {
-                    "component": "TextPanel",
-                    "props": {"text": "演示页面已生成"},
-                    "children": [],
-                }
-            ),
             artifact_request=ArtifactRequest(artifact=ArtifactRef(**ref)),
         )
+        self._record_provenance(
+            request, started, outcome="published", page_kind="html",
+            degrade_reason=None, decision=decision)
+        return decision
+
+    def _record_provenance(
+        self, request: AgentRequest, started: float, *,
+        outcome: str, page_kind: str, degrade_reason: str | None,
+        decision: AgentDecision | None = None,
+        template: dict | None = None,
+        engine: dict | None = None,
+    ) -> None:
+        """Best-effort, content-free provenance for an offline generation."""
+        if self._provenance is None:
+            return
+        try:
+            artifact = None
+            if decision is not None and decision.artifact_request is not None:
+                artifact = decision.artifact_request.artifact.model_dump()
+            self._provenance.record({
+                "event": "generation",
+                "generator": "offline",
+                "run_id": request.run_id,
+                "session_id": request.session_id,
+                "device_id": request.device_id,
+                "outcome": outcome,
+                "degrade_reason": degrade_reason,
+                "page_kind": page_kind,
+                "artifact": artifact,
+                "profile": None,
+                "contract": contract_record(template, engine),
+                "model": None,
+                "prompt_sha256": None,
+                "input_sha256": hashlib.sha256(
+                    request.text.encode("utf-8")).hexdigest(),
+                "prompt_override": False,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            })
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            logger.warning(
+                "provenance record dropped (%s)", type(exc).__name__)
 
 
 def fallback_decision(request: AgentRequest) -> AgentDecision:
-    """Deterministic offline decision: echo the text into a ``TextPanel``."""
-    ui_intent = validate_ui_tree(
-        {
-            "component": "TextPanel",
-            "props": {"text": request.text},
-            "children": [],
-        }
-    )
+    """Deterministic offline decision: a message-only answer.
+
+    The orchestrator turns ``surface=None`` into the deterministic message
+    panel surface, so the fallback carries no UI tree at all.
+    """
     return AgentDecision(
         session_id=request.session_id,
         run_id=request.run_id,
         message=request.text,
-        ui_intent=ui_intent,
+        surface=None,
     )

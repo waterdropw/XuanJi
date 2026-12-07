@@ -1,0 +1,476 @@
+{
+  "title": "璇玑 · 三维分析工作台",
+  "style": "console",
+  "selected": "core",
+  "initiallyExploded": false,
+  "parts": [
+    {
+      "id": "base",
+      "label": "基座 BASE",
+      "geometry": {
+        "type": "cylinder",
+        "radiusTop": 1.55,
+        "radiusBottom": 1.75,
+        "height": 0.24,
+        "radialSegments": 48
+      },
+      "position": [
+        0,
+        0.12,
+        0
+      ],
+      "color": "#2b3a4a",
+      "fixed": true,
+      "labelOffset": 0.5
+    },
+    {
+      "id": "cap",
+      "label": "顶盖 CAP",
+      "geometry": {
+        "type": "cone",
+        "radius": 0.75,
+        "height": 0.5,
+        "radialSegments": 32
+      },
+      "position": [
+        0,
+        2.72,
+        0
+      ],
+      "color": "#37485c",
+      "labelOffset": 0.48
+    },
+    {
+      "id": "pylon-a",
+      "label": "立柱 A",
+      "geometry": {
+        "type": "box",
+        "width": 0.2,
+        "height": 1.5,
+        "depth": 0.2
+      },
+      "position": [
+        0.0,
+        0.92,
+        1.12
+      ],
+      "color": "#455a70",
+      "labelOffset": 0.9
+    },
+    {
+      "id": "pylon-b",
+      "label": "立柱 B",
+      "geometry": {
+        "type": "box",
+        "width": 0.2,
+        "height": 1.5,
+        "depth": 0.2
+      },
+      "position": [
+        -0.9699,
+        0.92,
+        -0.56
+      ],
+      "color": "#455a70",
+      "labelOffset": 0.9
+    },
+    {
+      "id": "pylon-c",
+      "label": "立柱 C",
+      "geometry": {
+        "type": "box",
+        "width": 0.2,
+        "height": 1.5,
+        "depth": 0.2
+      },
+      "position": [
+        0.9699,
+        0.92,
+        -0.56
+      ],
+      "color": "#455a70",
+      "labelOffset": 0.9
+    },
+    {
+      "id": "core",
+      "label": "能量核心 CORE",
+      "geometry": {
+        "type": "icosahedron",
+        "radius": 0.36,
+        "detail": 2
+      },
+      "position": [
+        0,
+        1.55,
+        0
+      ],
+      "color": "#4ef0ff",
+      "emissive": "#4ef0ff",
+      "emissiveIntensity": 2.4,
+      "metalness": 0.7,
+      "roughness": 0.2,
+      "labelOffset": 0.75
+    },
+    {
+      "id": "ring-1",
+      "label": "光环 RING-1",
+      "geometry": {
+        "type": "torus",
+        "radius": 1.02,
+        "tube": 0.012,
+        "radialSegments": 8,
+        "tubularSegments": 160
+      },
+      "position": [
+        0,
+        1.55,
+        0
+      ],
+      "rotation": [
+        1.1508,
+        0.0,
+        0
+      ],
+      "color": "#4ef0ff",
+      "unlit": true,
+      "additive": true,
+      "opacity": 0.55,
+      "labelOffset": [
+        1.3,
+        0.55,
+        0.0
+      ]
+    },
+    {
+      "id": "ring-2",
+      "label": "光环 RING-2",
+      "geometry": {
+        "type": "torus",
+        "radius": 1.2,
+        "tube": 0.012,
+        "radialSegments": 8,
+        "tubularSegments": 160
+      },
+      "position": [
+        0,
+        1.55,
+        0
+      ],
+      "rotation": [
+        1.5708,
+        0.6,
+        0
+      ],
+      "color": "#ffb066",
+      "unlit": true,
+      "additive": true,
+      "opacity": 0.38,
+      "labelOffset": [
+        -0.6563,
+        0.55,
+        1.1222
+      ]
+    },
+    {
+      "id": "ring-3",
+      "label": "光环 RING-3",
+      "geometry": {
+        "type": "torus",
+        "radius": 1.4,
+        "tube": 0.012,
+        "radialSegments": 8,
+        "tubularSegments": 160
+      },
+      "position": [
+        0,
+        1.55,
+        0
+      ],
+      "rotation": [
+        1.9908,
+        1.2,
+        0
+      ],
+      "color": "#8f7bff",
+      "unlit": true,
+      "additive": true,
+      "opacity": 0.26,
+      "labelOffset": [
+        -0.6373,
+        0.55,
+        -1.133
+      ]
+    },
+    {
+      "id": "pipe-1",
+      "label": "冷却管路 PIPE-1",
+      "geometry": {
+        "type": "tube",
+        "points": [
+          [
+            0.9546,
+            0.3,
+            0.9546
+          ],
+          [
+            1.0607,
+            0.9,
+            1.0607
+          ],
+          [
+            0.4384,
+            1.35,
+            0.4384
+          ],
+          [
+            0.2121,
+            1.55,
+            0.2121
+          ]
+        ],
+        "radius": 0.035,
+        "segments": 40,
+        "radialSegments": 8
+      },
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "color": "#ffb066",
+      "labelOffset": 0.55
+    },
+    {
+      "id": "pipe-2",
+      "label": "冷却管路 PIPE-2",
+      "geometry": {
+        "type": "tube",
+        "points": [
+          [
+            -0.9546,
+            0.3,
+            0.9546
+          ],
+          [
+            -1.0607,
+            0.9,
+            1.0607
+          ],
+          [
+            -0.4384,
+            1.35,
+            0.4384
+          ],
+          [
+            -0.2121,
+            1.55,
+            0.2121
+          ]
+        ],
+        "radius": 0.035,
+        "segments": 40,
+        "radialSegments": 8
+      },
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "color": "#ffb066",
+      "labelOffset": 0.55
+    },
+    {
+      "id": "pipe-3",
+      "label": "冷却管路 PIPE-3",
+      "geometry": {
+        "type": "tube",
+        "points": [
+          [
+            -0.9546,
+            0.3,
+            -0.9546
+          ],
+          [
+            -1.0607,
+            0.9,
+            -1.0607
+          ],
+          [
+            -0.4384,
+            1.35,
+            -0.4384
+          ],
+          [
+            -0.2121,
+            1.55,
+            -0.2121
+          ]
+        ],
+        "radius": 0.035,
+        "segments": 40,
+        "radialSegments": 8
+      },
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "color": "#ffb066",
+      "labelOffset": 0.55
+    },
+    {
+      "id": "pipe-4",
+      "label": "冷却管路 PIPE-4",
+      "geometry": {
+        "type": "tube",
+        "points": [
+          [
+            0.9546,
+            0.3,
+            -0.9546
+          ],
+          [
+            1.0607,
+            0.9,
+            -1.0607
+          ],
+          [
+            0.4384,
+            1.35,
+            -0.4384
+          ],
+          [
+            0.2121,
+            1.55,
+            -0.2121
+          ]
+        ],
+        "radius": 0.035,
+        "segments": 40,
+        "radialSegments": 8
+      },
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "color": "#ffb066",
+      "labelOffset": 0.55
+    }
+  ],
+  "panels": {
+    "parts": {
+      "core": {
+        "status": "主反应腔运行中",
+        "metrics": [
+          {
+            "label": "输出能量",
+            "value": 96.4,
+            "unit": "%"
+          },
+          {
+            "label": "约束场强度",
+            "value": 82.1,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 41.2,
+            "unit": "°C"
+          }
+        ],
+        "telemetrySeed": 1
+      },
+      "base": {
+        "status": "承力结构稳定",
+        "metrics": [
+          {
+            "label": "载荷",
+            "value": 73.0,
+            "unit": "%"
+          },
+          {
+            "label": "形变",
+            "value": 0.4,
+            "unit": "mm"
+          },
+          {
+            "label": "温度",
+            "value": 28.5,
+            "unit": "°C"
+          }
+        ],
+        "telemetrySeed": 2
+      },
+      "cap": {
+        "status": "顶部约束闭合",
+        "metrics": [
+          {
+            "label": "密封性",
+            "value": 99.2,
+            "unit": "%"
+          },
+          {
+            "label": "压力",
+            "value": 61.5,
+            "unit": "%"
+          },
+          {
+            "label": "温度",
+            "value": 33.8,
+            "unit": "°C"
+          }
+        ],
+        "telemetrySeed": 3
+      }
+    },
+    "timeline": [
+      {
+        "tag": "T-00:12",
+        "text": "约束场校准完成"
+      },
+      {
+        "tag": "T-00:08",
+        "text": "冷却回路压力上升"
+      },
+      {
+        "tag": "T-00:03",
+        "text": "核心进入稳态"
+      },
+      {
+        "tag": "NOW",
+        "text": "分析会话运行中"
+      }
+    ]
+  },
+  "explode": {
+    "factor": 1.35
+  },
+  "decorations": {
+    "grid": true,
+    "shell": {
+      "radius": 0.72,
+      "color": "#4ef0ff",
+      "opacity": 0.2,
+      "y": 1.55
+    },
+    "groundRings": [
+      {
+        "radius": 2.2,
+        "tube": 0.02,
+        "color": "#4ef0ff",
+        "opacity": 0.22
+      },
+      {
+        "radius": 2.9,
+        "tube": 0.02,
+        "color": "#4ef0ff",
+        "opacity": 0.12
+      }
+    ],
+    "particles": {
+      "count": 420,
+      "color": "#ffb066"
+    }
+  }
+}

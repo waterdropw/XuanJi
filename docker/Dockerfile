@@ -18,7 +18,10 @@ ARG APT_MIRROR=""
 #   qemu-system-gui 提供 GTK GL 后端；无 GPU 的 Docker VM 用 Xvfb + Mesa
 #   llvmpipe 承载 gtk,gl=on（virgl 协议路径可跑，性能不代表真机）。
 # 兼容两种 apt 源文件格式：24.04（noble）用 deb822 的 ubuntu.sources，
-# 22.04（jammy）用传统 /etc/apt/sources.list。
+# 22.04（jammy）用传统 /etc/apt/sources.list。包名同样分版本处理：
+# qemu-system-modules-opengl 仅 noble+ 提供（jammy 的 OpenGL 支持内置在
+# qemu-system-gui），libvirglrenderer1 是 virtio-gpu-gl 的宿主侧依赖，
+# 两个版本都有。
 RUN set -e; \
     if [ -n "$APT_MIRROR" ]; then \
         for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do \
@@ -38,10 +41,13 @@ RUN set -e; \
         python3 perl texinfo \
         qemu-system-arm qemu-utils \
         ipxe-qemu \
-        qemu-system-gui qemu-system-modules-opengl \
+        qemu-system-gui \
+        libvirglrenderer1 \
         xvfb libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri \
         libgbm1 libgles2 x11-apps netpbm \
         matchbox-window-manager \
+    && (apt-get install -y --no-install-recommends qemu-system-modules-opengl \
+        || echo 'qemu-system-modules-opengl unavailable in this release; OpenGL support built into qemu-system-gui, skipped') \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /work

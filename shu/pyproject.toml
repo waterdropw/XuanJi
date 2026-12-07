@@ -13,7 +13,10 @@ dependencies = [
 
 [project.scripts]
 xuanji-shu = "xuanji_shu.cli:run_shu"
+xuanji-shu-dev = "xuanji_shu.cli:run_shu_dev"
 xuanji-agent = "xuanji_shu.cli:run_agent"
+xuanji-agent-dev = "xuanji_shu.cli:run_agent_dev"
+xuanji-lab = "xuanji_shu.lab:main"
 
 [dependency-groups]
 dev = [

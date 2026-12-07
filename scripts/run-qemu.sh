@@ -38,7 +38,10 @@ GPU_ARGS=(-device virtio-gpu-pci)
 #    直通 virtqueue——选后者，路径最短、无 USB 栈不确定性。
 #  * 已实测闭环：QMP 注入 → virtio-tablet → 内核中断计数精确对应 →
 #    evdev/libinput → Cog DRM（030 补丁解耦 cursor plane）→ 页面 tap 闭环。
-INPUT_ARGS=(-device virtio-tablet-pci)
+# 键盘：工作台键盘契约（1-6 选部件、E 爆炸）所需的 virtio 设备。
+# 注：实测 Cog DRM/kiosk 下按键不达视图，g0 采集以指针兜底；保留设备供
+# e2e/桌面调试与后续修复键盘焦点链路时使用。
+INPUT_ARGS=(-device virtio-tablet-pci -device virtio-keyboard-pci)
 DISPLAY_ARGS=()
 SERIAL_ARGS=()
 QEMU_BIN=(qemu-system-aarch64)

@@ -43,8 +43,40 @@ RESTART_CHECKS = int(os.environ.get("SHU_RESTART_CHECKS", "0"))
 AGENT_REQUIRED = os.environ.get("SHU_AGENT_REQUIRED", "1")
 # Slim visual verification: one QEMU, only the three.js engine/sample chain.
 THREE_ONLY = os.environ.get("SHU_THREE_ONLY", "0") == "1"
+# G1 acceptance: one QEMU, real-model page draft -> artifact -> PageView.
+PAGE_GEN_ONLY = os.environ.get("SHU_PAGE_GEN_ONLY", "0") == "1"
+# G2 acceptance: one QEMU, generate a workbench page and then modify it.
+WORKBENCH_GEN = os.environ.get("SHU_WORKBENCH_GEN", "0") == "1"
+PAGE_REQUEST = os.environ.get("SHU_PAGE_REQUEST", (
+    "生成一个三维能量核心展示页：深色实验室风格，发光核心与全息面板，"
+    "支持拖动旋转和滚轮缩放"))
+WORKBENCH_REQUEST = os.environ.get("SHU_WORKBENCH_REQUEST", (
+    "生成一个三维分析工作台页面：中央能量装置由基座、三根立柱、能量核心、"
+    "顶盖、三个环绕光环和四路冷却管路组成；点击部件时高亮，并在联动面板"
+    "显示该部件的属性、遥测曲线与事件时间线；支持拖动旋转、滚轮/双指缩放；"
+    "深色科幻风格，空闲时画面静止"))
+WORKBENCH_MODIFY_REQUEST = os.environ.get("SHU_WORKBENCH_MODIFY_REQUEST", (
+    "生成同一能量核心分析工作台的展开视图：部件按爆炸布局分离，异常部件"
+    "用醒目红色标注；保留部件点击高亮、联动面板（属性/曲线/时间线）、"
+    "拖动旋转与滚轮/双指缩放；空闲时画面静止"))
 GUEST_DIAGNOSTICS = os.environ.get(
     "SHU_GUEST_DIAGNOSTICS_PATH", "/run/xuanji/diagnostics.json")
+# 受信场景模板的标记经壳中继写入诊断文件（Cog/WPE 下 iframe console
+# 不落 /tmp/cog.log）。标记文本有小上限，避免诊断载荷膨胀。
+MARKER_LIMIT = 65536
+PICK_CANDIDATES = (
+    (0.5, 0.5), (0.5, 0.42), (0.42, 0.5), (0.58, 0.5),
+    (0.5, 0.58), (0.35, 0.45), (0.65, 0.45), (0.5, 0.35),
+)
+INTERACTION_MARKER_RE = re.compile(
+    r"XUANJI_(PAGE_READY"
+    r"|PICK:(?P<pick>[a-z0-9][a-z0-9-]{0,31})"
+    r"|PANEL:(?P<panel>[a-z0-9][a-z0-9-]{0,31})"
+    r"|PART:(?P<part>[a-z0-9][a-z0-9-]{0,31}):"
+    r"(?P<px>-?\d+),(?P<py>-?\d+)"
+    r"|EXPLODE:(?P<explode>[01])"
+    r"|CONTROL:explode:(?P<cx>-?\d+),(?P<cy>-?\d+),"
+    r"(?P<cw>-?\d+),(?P<ch>-?\d+))")
 ROOT = Path(__file__).resolve().parents[1]
 SPEC_PATH = ROOT / "scripts/e2e-baseline.json"
 
@@ -445,13 +477,22 @@ def validate_manifest(provenance, manifest_path):
 def font_codepoints(charset):
     """Parse the real fontconfig charset, not a family-name/load-success claim."""
     points = set()
-    for token in charset.split():
-        bounds = token.split("-")
-        require(1 <= len(bounds) <= 2 and all(re.fullmatch(r"[0-9a-fA-F]+", value)
-                                           for value in bounds), "invalid font charset")
-        start, end = int(bounds[0], 16), int(bounds[-1], 16)
-        require(0 <= start <= end <= 0x10ffff, "invalid font codepoint range")
-        points.update(range(start, end + 1))
+    for line in charset.splitlines():
+        stripped = line.strip()
+        # Kernel/console logs interleave with serial command output; a kmsg
+        # line can even glue onto the tail of a charset line
+        # ("...2fa1d[   10.857533] ReceiveQueue[306]: ..."). Cut everything
+        # from a kernel timestamp onwards, then skip what is left empty.
+        stripped = re.sub(r"\[\s*\d+\.\d+\].*$", "", stripped).strip()
+        if not stripped:
+            continue
+        for token in stripped.split():
+            bounds = token.split("-")
+            require(1 <= len(bounds) <= 2 and all(re.fullmatch(r"[0-9a-fA-F]+", value)
+                                               for value in bounds), "invalid font charset")
+            start, end = int(bounds[0], 16), int(bounds[-1], 16)
+            require(0 <= start <= end <= 0x10ffff, "invalid font codepoint range")
+            points.update(range(start, end + 1))
     return points
 
 
@@ -538,6 +579,148 @@ def colorful_ratio(shot):
     return colorful / (shot["width"] * shot["height"])
 
 
+A2UI_CATALOG_ID = "xuanji/display@1"
+
+
+def a2ui(components, data_model=None):
+    """An A2UI v1.0 inline surface payload (adjudication §8)."""
+    return {"surfaceId": "main", "catalogId": A2UI_CATALOG_ID,
+            "components": components, "dataModel": data_model or {}}
+
+
+def text_panel_surface(text):
+    return a2ui([{"id": "notice", "component": {"type": "TextPanel", "text": text}}])
+
+
+def counter_surface(value=0):
+    return a2ui([
+        {"id": "root", "component": {"type": "Column", "children": ["value", "inc"]}},
+        {"id": "value", "component": {"type": "Text",
+                                       "text": {"path": "$.dataModel.counter.value"}}},
+        {"id": "inc", "component": {"type": "Button", "text": "+1",
+                                    "action": "counter.increment"}}],
+        {"counter": {"value": value}})
+
+
+def dm_op(pointer, value):
+    return {"type": "updateDataModel", "values": {pointer: value}}
+
+
+def page_view_src(ui):
+    """The PageView src anywhere in a persisted A2UI surface, or None."""
+    if not isinstance(ui, dict):
+        return None
+    for entry in ui.get("components") or []:
+        component = entry.get("component") if isinstance(entry, dict) else None
+        if isinstance(component, dict) and component.get("type") == "PageView":
+            src = component.get("src")
+            return src if isinstance(src, str) and src else None
+    return None
+
+
+def fresh_model_page_evidence(offsets):
+    """A fresh 'model decision verified' line that published a page artifact."""
+    with (ARTIFACTS / "agent.log").open("rb") as stream:
+        stream.seek(offsets["agent.log"])
+        text = stream.read(65536).decode("utf-8", "replace")
+    for line in text.splitlines():
+        if "model decision verified " not in line:
+            continue
+        try:
+            item = json.loads(line.split("model decision verified ", 1)[1])
+        except ValueError:
+            continue
+        if isinstance(item, dict) and item.get("artifact_published") is True:
+            return item
+    return None
+
+
+def wait_for_log_text(path, needle, label, timeout=TIMEOUT):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if needle in text:
+            return True
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{label}: {needle!r} not in {path.name}")
+        time.sleep(1)
+
+
+def parse_interaction_markers(text):
+    """Parse the fixed XUANJI marker grammar out of console output."""
+    markers = []
+    for match in INTERACTION_MARKER_RE.finditer(text):
+        token = match.group(1)
+        if token == "PAGE_READY":
+            markers.append({"type": "ready"})
+        elif match.group("pick") is not None:
+            markers.append({"type": "pick", "part_id": match.group("pick")})
+        elif match.group("panel") is not None:
+            markers.append({"type": "panel", "part_id": match.group("panel")})
+        elif match.group("part") is not None:
+            markers.append({"type": "part", "part_id": match.group("part"),
+                            "x": int(match.group("px")),
+                            "y": int(match.group("py"))})
+        elif match.group("explode") is not None:
+            markers.append({"type": "explode",
+                            "value": int(match.group("explode"))})
+        else:
+            markers.append({
+                "type": "control",
+                "name": "explode",
+                "rect": {"x": int(match.group("cx")),
+                         "y": int(match.group("cy")),
+                         "width": int(match.group("cw")),
+                         "height": int(match.group("ch"))},
+            })
+    return markers
+
+
+def control_screen_point(rect, bounds):
+    """Map an iframe-viewport control rectangle to a screen tap point."""
+    for key in ("x", "y", "width", "height"):
+        value = bounds.get(key)
+        require(isinstance(value, (int, float)) and math.isfinite(value),
+                f"invalid page view bounds: {bounds!r}")
+    require(rect.get("width", 0) > 0 and rect.get("height", 0) > 0,
+            f"invalid control rectangle: {rect!r}")
+    require(bounds["width"] > 0 and bounds["height"] > 0,
+            f"invalid page view bounds: {bounds!r}")
+    return (int(round(bounds["x"] + rect["x"] + rect["width"] / 2)),
+            int(round(bounds["y"] + rect["y"] + rect["height"] / 2)))
+
+
+def drag_until_changed(device, expected, width, height, label, stable=True):
+    """Drag at several canvas candidates until the frame changes.
+
+    Generated pages decide their own overlay layout; a fixed 30% start can
+    land on a side panel and never reach the WebGL canvas. Try center-biased
+    starts, verify a changed frame after each, and only then take the stable
+    evidence shot. Full-code model pages (``stable=False``) keep the changed
+    frame itself as drag evidence: their pixels are not assumed to settle.
+    """
+    for fx, fy, dx in ((0.5, 0.5, 0.16), (0.5, 0.42, 0.16),
+                       (0.42, 0.5, 0.16), (0.58, 0.5, 0.16),
+                       (0.5, 0.58, 0.14), (0.35, 0.45, 0.2)):
+        x0, y0 = int(width * fx), int(height * fy)
+        x1 = max(1, min(width - 2, x0 + int(width * dx)))
+        device.qmp.drag(x0, y0, x1, y0, width, height)
+        time.sleep(0.6)
+        probe = device.qmp.shot(f"{label}-probe")
+        if not compare_crops(probe, expected)["equivalent"]:
+            if stable:
+                evidence = device.qmp.stable_shot(
+                    f"{label}-dragged", different=expected)
+            else:
+                evidence = probe
+            return evidence, [x0, y0], [x1, y0]
+    raise AssertionError(
+        f"{label}: drag did not change the generated page at any candidate point")
+
+
 def wait_for_colorful_frame(device, minimum, label="settle", timeout=TIMEOUT,
                             interval=2.0):
     """Wait until the compositor actually shows the scene, not the idle shell.
@@ -556,6 +739,167 @@ def wait_for_colorful_frame(device, minimum, label="settle", timeout=TIMEOUT,
             raise TimeoutError(
                 f"{label}: colorful surface never painted; last={last:.4f}")
         time.sleep(interval)
+
+
+def verify_page_interactions(device, cursor, page_shot, label, width, height):
+    """Runtime evidence for the trusted scene template's interaction contract.
+
+    The generated page is a scene template (trusted code + data-only spec) that
+    logs exact XUANJI_* markers to /tmp/cog.log. Only bytes after ``cursor`` are
+    read, so markers from a previous round cannot satisfy the current one.
+    Returns ``(evidence, current_stable_shot)``.
+    """
+    require(cursor is not None, f"{label}: missing console log cursor")
+
+    def raw():
+        return "\n".join(item["marker"]
+                         for item in device.page_markers_since(cursor))
+
+    def parsed():
+        return parse_interaction_markers(raw())
+
+    def archive():
+        try:
+            (ARTIFACTS / f"{device.name}-{label}-markers.txt").write_text(
+                raw()[-MARKER_LIMIT:], encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
+            pass
+
+    def base_state():
+        markers = parsed()
+        if not any(item["type"] == "ready" for item in markers):
+            return None
+        explodes = [item["value"] for item in markers
+                    if item["type"] == "explode"]
+        controls = [item for item in markers if item["type"] == "control"]
+        if not explodes or not controls:
+            return None
+        panels = [item for item in markers if item["type"] == "panel"]
+        return {"markers": markers, "initial": explodes[-1],
+                "control": controls[-1]["rect"],
+                "initial_selected": panels[-1]["part_id"] if panels else None}
+
+    def bounds_probe():
+        bounds = device.guest().get("page_view_bounds")
+        if (isinstance(bounds, dict) and bounds.get("width", 0) > 0
+                and bounds.get("height", 0) > 0):
+            return bounds
+        return None
+
+    def poll(name, probe, timeout):
+        """Serial-backed polling at 1 Hz (each probe is a serial round-trip)."""
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            try:
+                last = probe()
+            except (OSError, ValueError, RuntimeError) as exc:
+                last = str(exc)
+            else:
+                # 0 is a valid explode-state result; only None means "not yet".
+                if last is not None:
+                    return last
+            time.sleep(1.0)
+        raise TimeoutError(f"{label}: {name} timeout; last={last!r}")
+
+    try:
+        started = time.monotonic()
+        state = poll("page ready markers", base_state, timeout=20)
+        initial_explode = state["initial"]
+        initial_selected = state["initial_selected"]
+        bounds = poll("page view bounds", bounds_probe, timeout=20)
+
+        idle = device.qmp.stable_shot(f"{label}-idle", same=page_shot,
+                                      timeout=30)
+
+        # 优先按模板上报的部件投影坐标点选：初始爆炸/任意布局都能稳定命中。
+        part_targets = []
+        seen_parts = set()
+        for item in parsed():
+            if item["type"] != "part" or item["part_id"] in seen_parts:
+                continue
+            if item["part_id"] == initial_selected:
+                continue
+            if not (0 <= item["x"] < bounds["width"]
+                    and 0 <= item["y"] < bounds["height"]):
+                continue
+            seen_parts.add(item["part_id"])
+            part_targets.append((int(round(bounds["x"] + item["x"])),
+                                 int(round(bounds["y"] + item["y"])),
+                                 item["part_id"]))
+        if not part_targets:
+            part_targets = [
+                (int(bounds["x"] + bounds["width"] * fx),
+                 int(bounds["y"] + bounds["height"] * fy), None)
+                for fx, fy in PICK_CANDIDATES]
+        picked = None
+        tap = None
+        for x, y, _target_id in part_targets:
+            before = len([item for item in parsed() if item["type"] == "pick"])
+            device.qmp.tap(x, y, width, height)
+
+            def pick_probe():
+                markers = parsed()
+                picks = [(index, item) for index, item in enumerate(markers)
+                         if item["type"] == "pick"]
+                for index, item in picks[before:]:
+                    if item["part_id"] == initial_selected:
+                        continue
+                    for later in markers[index + 1:]:
+                        if (later["type"] == "panel"
+                                and later["part_id"] == item["part_id"]):
+                            return {"pick": item, "panel": later}
+                return None
+
+            try:
+                picked = poll("pick marker", pick_probe, timeout=4)
+            except TimeoutError:
+                continue
+            tap = [x, y]
+            break
+        require(picked is not None,
+                f"{label}: no pick of a new part at any part target")
+        part_id = picked["pick"]["part_id"]
+        selected = device.qmp.stable_shot(f"{label}-picked",
+                                          different=page_shot, timeout=30)
+
+        controls = [item for item in parsed() if item["type"] == "control"]
+        control_rect = controls[-1]["rect"] if controls else state["control"]
+        sx, sy = control_screen_point(control_rect, bounds)
+        require(0 <= sx < width and 0 <= sy < height,
+                f"{label}: explode control maps outside screen: {(sx, sy)}")
+        device.qmp.tap(sx, sy, width, height)
+
+        def explode_probe():
+            values = [item["value"] for item in parsed()
+                      if item["type"] == "explode"]
+            if values and values[-1] != initial_explode:
+                return values[-1]
+            return None
+
+        final_explode = poll("explode toggle", explode_probe, timeout=10)
+        exploded = device.qmp.stable_shot(f"{label}-exploded",
+                                          different=selected, timeout=30)
+        evidence = {
+            "required": True, "verified": True, "channel": "cog.log",
+            "cursor": cursor, "marker_count": len(parsed()),
+            "markers": parsed()[-40:],
+            "page_ready": True,
+            "idle_static": {"screenshot": idle["path"], "equivalent": True},
+            "pick": {"part_id": part_id, "tap": tap,
+                     "targets": [item[2] for item in part_targets]},
+            "panel": {"part_id": picked["panel"]["part_id"],
+                      "screenshot": selected["path"]},
+            "explode": {"initial": initial_explode, "final": final_explode,
+                        "control": control_rect, "tap": [sx, sy],
+                        "screenshot": exploded["path"]},
+            "page_view_bounds": bounds,
+            "seconds": round(time.monotonic() - started, 3),
+        }
+        return evidence, exploded
+    except (TimeoutError, AssertionError):
+        archive()
+        raise
 
 
 def ok(message):
@@ -910,7 +1254,8 @@ class Qmp:
                 "width": width, "height": height, "crop": crop,
                 "crop_bounds": [left, top, right, bottom], "path": path.name}
 
-    def stable_shot(self, label, blank=False, different=None, same=None):
+    def stable_shot(self, label, blank=False, different=None, same=None,
+                    timeout=TIMEOUT):
         previous, count, comparisons = None, 0, {}
 
         def probe():
@@ -943,7 +1288,8 @@ class Qmp:
                     "expected_screenshot": same["path"] if same is not None else None,
                     "rejected_screenshot": different["path"] if different is not None else None}
         try:
-            shot = wait_for(f"stable screenshot {self.name}/{label}", probe)
+            shot = wait_for(f"stable screenshot {self.name}/{label}", probe,
+                            timeout=timeout)
             source = ARTIFACTS / shot["path"]
             retained = source.with_name(f"{source.stem}-{shot['sha256'][:12]}.ppm")
             retained.write_bytes(source.read_bytes())
@@ -1028,6 +1374,7 @@ class Device:
         self.process = subprocess.Popen([
             "qemu-system-aarch64", *qemu_runtime_args(),
             *gpu_args, "-device", "virtio-tablet-pci",
+            "-device", "virtio-keyboard-pci",
             *display_args,
             "-serial", f"unix:{self.serial_path},server,nowait",
             "-qmp", f"unix:{self.qmp_path},server,nowait",
@@ -1188,7 +1535,8 @@ class Device:
                 state = json.loads(self.serial.run(
                     f"cat {GUEST_DIAGNOSTICS}", timeout=max(0.01, deadline - time.monotonic())))
                 require({"connected", "business_visible", "session_id", "view_rev", "display",
-                         "diag_seq", "page_id", "sent_at"} <= state.keys(),
+                         "diag_seq", "page_id", "sent_at",
+                         "page_markers", "marker_seq"} <= state.keys(),
                         f"incomplete guest diagnostics: {state}")
                 require(type(state["diag_seq"]) is int and state["diag_seq"] >= 0 and
                         isinstance(state["page_id"], str) and bool(state["page_id"]) and
@@ -1224,13 +1572,31 @@ class Device:
                                   session is None or item["session_id"] == session))
         return state, diagnostic
 
-    def present(self, text, session=None):
+    def page_markers_since(self, cursor):
+        """Diagnostics-relayed XUANJI_* markers newer than ``cursor``.
+
+        The generated page runs in a sandboxed iframe whose console does not
+        reach /tmp/cog.log; the shell relays whitelisted markers into
+        /run/xuanji/diagnostics.json with a monotonic sequence.
+        """
+        state = self.guest()
+        items = state.get("page_markers")
+        require(isinstance(items, list),
+                "guest diagnostics missing page_markers")
+        return [item for item in items
+                if isinstance(item, dict)
+                and isinstance(item.get("seq"), int)
+                and item["seq"] > cursor
+                and isinstance(item.get("marker"), str)]
+
+    def present(self, text, session=None, ui=None):
         session = session or f"s-{self.name}"
         return http("POST", self.prefix + "/surfaces/main/present", {
             "event_id": uuid.uuid4().hex, "session_id": session, "display": "on",
-            "ui": {"component": "TextPanel", "props": {"text": text}, "children": []}})
+            "ui": ui or text_panel_surface(text)})
 
-    def rendered(self, message, label, different=None, same=None, settle=None):
+    def rendered(self, message, label, different=None, same=None, settle=None,
+                 stable=True):
         identity = self.cog_identity()
         start = time.monotonic()
         state = view(self)
@@ -1246,7 +1612,11 @@ class Device:
         acknowledged = time.monotonic()
         if settle is not None:
             settle()
-        shot = self.qmp.stable_shot(label, different=different, same=same)
+        # Pages that declared continuous animation skip the stable-frame
+        # gate: one fresh frame plus the colorful/colorful-ratio checks
+        # carried by the caller is the render evidence.
+        shot = (self.qmp.stable_shot(label, different=different, same=same)
+                if stable else self.qmp.shot(label))
         REPORT["raster_checks"][-1]["expected_view"] = {
             "device_id": self.device_id, "session_id": message["session_id"],
             "view_rev": message["view_rev"], "display": state["display"], "ui": state["ui"]}
@@ -1313,6 +1683,8 @@ class Device:
             return
         probes = {
             "cog": "tail -c 65536 /tmp/cog.log",
+            "page-markers": f"grep -a 'XUANJI_' {GUEST_DIAGNOSTICS} 2>/dev/null "
+                            "| tail -c 8192; true",
             "native-url": "cat /tmp/xuanji-url; cat /run/xuanji/device_id; cat /run/xuanji/boot_id",
             "httpd": "pidof httpd; ps; wget -T 3 -S -O /dev/null http://127.0.0.1:8088/; "
                      "ls -l /tmp/xuanji-debug /tmp/xuanji-diagnostics; "
@@ -1546,16 +1918,18 @@ def independent_checks(device, peer):
     peer_view = view(peer)
     peer_shot = peer.rendered(peer_view, "peer-baseline")
     before_present = device.rendered(view(device), "present-before")
-    message = device.present(f"{device.name} PRESENT 1111111111111111")
+    message = device.present("", ui=counter_surface(
+        f"{device.name} PRESENT 1111111111111111"))
     present = device.rendered(message, "present", different=before_present)
     unchanged(peer, peer_view, peer_shot)
-    ui = {"component": "TextPanel", "props": {"text": f"{device.name} PATCH WWWWWWWWWWWWWWWW"},
-          "children": []}
-    patch_body = {"session_id": message["session_id"], "base_view_rev": message["view_rev"],
-                  "ops": [{"path": [], "ui": ui}], "display": "on"}
+    patch_value = f"{device.name} PATCH WWWWWWWWWWWWWWWW"
+    patch_body = {"session_id": message["session_id"],
+                  "base_view_rev": message["view_rev"],
+                  "ops": [dm_op("/counter/value", patch_value)], "display": "on"}
     patch = http("POST", device.prefix + "/surfaces/main/patch", patch_body)
-    require(patch["view_rev"] == message["view_rev"] + 1 and view(device)["ui"] == ui,
-            "patch did not persist replacement at next revision")
+    require(patch["view_rev"] == message["view_rev"] + 1
+            and view(device)["ui"]["dataModel"]["counter"]["value"] == patch_value,
+            "patch did not persist the updateDataModel value at next revision")
     patched = device.rendered(patch, "patch", different=present)
     # Stale patch must be rejected, with no mutation on either device.
     before = view(device)
@@ -1720,7 +2094,7 @@ def shared_checks(devices):
             "device_id": device.device_id, "surface_id": "main", "session_id": "s-shared"})
         subscribed = view(device)
         require(subscribed["session_id"] == "s-shared" and
-                subscribed["ui"]["children"][0]["props"]["text"] == "0",
+                subscribed["ui"]["dataModel"]["counter"]["value"] == 0,
                 "shared initial session/counter incorrect")
     # A render ACK describes DOM submission, not the current DRM framebuffer.
     # Exclude each old private view and require both fresh static crops to match.
@@ -1735,10 +2109,10 @@ def shared_checks(devices):
     require(REPORT["shared_initial"]["comparison"]["equivalent"], "shared zero panels differ")
     for device in devices:
         ui = view(device)["ui"]
-        require(ui["component"] == "Column" and
-                ui["children"][0]["component"] == "Text" and
-                ui["children"][1]["component"] == "Button" and
-                ui["children"][1]["props"]["action"] == "counter.increment",
+        by_id = {entry["id"]: entry["component"] for entry in ui["components"]}
+        require(by_id["value"]["type"] == "Text" and
+                by_id["inc"]["type"] == "Button" and
+                by_id["inc"]["action"] == "counter.increment",
                 "shared counter requires Column/Text/Button action contract")
     cogs = [device.cog_identity() for device in devices]
     revisions = [view(device)["view_rev"] for device in devices]
@@ -1768,7 +2142,7 @@ def shared_checks(devices):
                 continue
             require(persisted["view_rev"] == revisions[index] + 1, "per-device view revision must advance once")
             require(persisted["session_id"] == "s-shared" and
-                    persisted["ui"]["children"][0]["props"]["text"] == str(value),
+                    persisted["ui"]["dataModel"]["counter"]["value"] == value,
                     "shared latest snapshot/session incorrect")
             revisions[index] = persisted["view_rev"]
             if device in online:
@@ -1927,11 +2301,10 @@ def routing_checks(devices):
         screenshots = [device.rendered(state, f"route-{label}-before")
                        if device.device_id in candidates else None
                        for device, state in zip(devices, before)]
-        ui = {"component": "TextPanel", "props": {"text": f"RANDOM {label} WWWWWWWWWWW"},
-              "children": []}
         response = http("POST", "/v1/present", {
             "event_id": uuid.uuid4().hex, "session_id": f"s-route-{label}",
-            "surface_id": "main", "display": "on", "ui": ui})
+            "surface_id": "main", "display": "on",
+            "ui": text_panel_surface(f"RANDOM {label} WWWWWWWWWWW")})
         require({"device_id", "surface_id", "message"} <= response.keys(), "incomplete random present response")
         require(response["device_id"] in candidates and response["surface_id"] == "main",
                 f"random target not eligible: {response}")
@@ -1995,11 +2368,12 @@ def page_case(devices):
     message = http("POST", device.prefix + "/surfaces/main/present", {
         "event_id": uuid.uuid4().hex,
         "session_id": f"s-page-{device.name}", "display": "on",
-        "ui": {"component": "Column", "props": {}, "children": [
-            {"component": "Text", "props": {"text": "璇玑 G1 页面上屏"},
-             "children": []},
-            {"component": "PageView", "props": {"src": src}, "children": []}]}})
-    require(message["ui"]["children"][1]["component"] == "PageView",
+        "ui": a2ui([
+            {"id": "root", "component": {"type": "Column", "children": ["label", "page"]}},
+            {"id": "label", "component": {"type": "Text", "text": "璇玑 G1 页面上屏"}},
+            {"id": "page", "component": {"type": "PageView", "src": src}}])})
+    by_id = {entry["id"]: entry["component"] for entry in message["ui"]["components"]}
+    require(by_id["page"]["type"] == "PageView",
             "present did not persist PageView ui")
     shot = device.rendered(message, "page", different=before)
     require(device.guest()["business_visible"], "page case lost business frame")
@@ -2060,11 +2434,12 @@ def three_case(devices):
     message = http("POST", device.prefix + "/surfaces/main/present", {
         "event_id": uuid.uuid4().hex,
         "session_id": f"s-three-{device.name}", "display": "on",
-        "ui": {"component": "Column", "props": {}, "children": [
-            {"component": "Text", "props": {"text": "璇玑 G0 · Three.js 样机"},
-             "children": []},
-            {"component": "PageView", "props": {"src": src}, "children": []}]}})
-    require(message["ui"]["children"][1]["component"] == "PageView",
+        "ui": a2ui([
+            {"id": "root", "component": {"type": "Column", "children": ["label", "page"]}},
+            {"id": "label", "component": {"type": "Text", "text": "璇玑 G0 · Three.js 样机"}},
+            {"id": "page", "component": {"type": "PageView", "src": src}}])})
+    by_id = {entry["id"]: entry["component"] for entry in message["ui"]["components"]}
+    require(by_id["page"]["type"] == "PageView",
             "present did not persist three PageView ui")
     shot = device.rendered(
         message, "three", different=before,
@@ -2094,6 +2469,182 @@ def three_case(devices):
     ok(f"three.js r{threejs.ENGINE_REVISION} sample rendered via engine artifact; "
        f"drag rotated rig ({shot['path']} -> {dragged['path']}, "
        f"colorful={ratio:.3f})")
+
+
+def page_generation_round(device, request, label, interactions=False):
+    """One request -> page artifact -> PageView round.
+
+    Returns evidence including the published page's content hash so callers
+    can prove a follow-up request produced a *new* page. When ``interactions``
+    is set (G2 workbench), the page must be the trusted scene template and is
+    driven through pick/panel/explode with console-marker evidence.
+    """
+    message = http("POST", device.prefix + "/surfaces/main/present", {
+        "event_id": uuid.uuid4().hex,
+        "session_id": f"s-pagegen-{device.name}", "display": "on",
+        "ui": a2ui([
+            {"id": "go", "component": {"type": "Button", "text": request}}])})
+    require(message["ui"]["components"][0]["component"]["text"] == request,
+            f"{label}: request button not persisted")
+    before = device.qmp.shot(f"{label}-before")
+    button = device.rendered(message, f"{label}-button", different=before)
+    offsets = agent_log_offsets()
+    # Marker cursor is taken after the request Button replaced the old page
+    # (old PageView destroyed) and before the tap that triggers generation.
+    # Always taken: the page-declared animation evidence
+    # (XUANJI_PAGE_ANIMATED) also reads markers after this cursor.
+    cursor = device.guest().get("marker_seq", 0)
+    width, height = button["width"], button["height"]
+    started = time.monotonic()
+    device.qmp.tap(width // 2, height // 2, width, height)
+    state = wait_for(
+        f"{label}: page generation switched to PageView",
+        lambda: view(device),
+        lambda item: item["view_rev"] > message["view_rev"]
+        and page_view_src(item["ui"]) is not None)
+    generation_seconds = time.monotonic() - started
+    src = page_view_src(state["ui"])
+    require(isinstance(src, str) and src.startswith(("http://", "https://")),
+            f"{label}: generated PageView src invalid: {src!r}")
+    page_path = urllib.parse.urlsplit(src).path or "/"
+    wait_for_log_text(ARTIFACTS / "shu.log", f"GET {page_path} HTTP/",
+                      f"{label}: guest fetched generated page")
+    # 制品契约：真实模型页面必须引用锁定引擎（校验制品原文，而不是依赖
+    # 访问日志的时序——引擎 import 发生在页面解析之后，且可能命中 WebKit
+    # 缓存而不产生新的 GET）。
+    with urllib.request.urlopen(f"http://127.0.0.1:8000{page_path}",
+                                timeout=10) as response:
+        require(response.status == 200,
+                f"{label}: generated page artifact is not served")
+        page_html = response.read(2 << 20)
+    engine_referenced = (b"../threejs-engine/v" in page_html
+                         or b"/threejs-engine/v" in page_html)
+    if AGENT_REQUIRED == "1":
+        require(engine_referenced,
+                f"{label}: generated page does not import the locked engine")
+    engine_fetched = False
+    try:
+        wait_for_log_text(ARTIFACTS / "shu.log", "/artifacts/threejs-engine/v",
+                          f"{label}: guest fetched locked engine", timeout=10)
+        engine_fetched = True
+    except TimeoutError:
+        # 命中端侧 WebKit 缓存也视为已加载（版本化 URL、内容寻址）。
+        engine_fetched = False
+    # 证据分级：受信场景模板是确定性页面（空闲像素稳定），维持稳定帧
+    # 门槛；任意模型全代码页不假设像素稳定——colorful + 拖动变化帧证据。
+    # console 标记（XUANJI_PAGE_ANIMATED/PAGE_READY）仅归档诊断，不承载
+    # 证据语义。
+    scene_template_referenced = b"xuanji-scene-template:" in page_html
+    animated = not scene_template_referenced
+    # 归档本轮 console 标记，便于排查页面自报行为。
+    try:
+        (ARTIFACTS / f"{device.name}-{label}-markers.txt").write_text(
+            "\n".join(item["marker"]
+                      for item in device.page_markers_since(cursor))[
+                -MARKER_LIMIT:],
+            encoding="utf-8", errors="replace")
+    except (OSError, RuntimeError):
+        pass
+    shot = device.rendered(
+        state, label, different=button,
+        settle=lambda: wait_for_colorful_frame(device, 0.002, f"{label}-settle"),
+        stable=scene_template_referenced)
+    require(device.guest()["business_visible"],
+            f"{label}: page generation lost business frame")
+    ratio = colorful_ratio(shot)
+    require(ratio > 0.002,
+            f"{label}: generated page not visible in PageView (colorful={ratio:.4f})")
+    if interactions:
+        require(scene_template_referenced,
+                f"{label}: page is not a trusted scene-template artifact")
+        interaction_evidence, current = verify_page_interactions(
+            device, cursor, shot, label, width, height)
+    else:
+        interaction_evidence = {"required": False, "verified": False,
+                                "reason": "not_requested"}
+        current = shot
+    # Drag against the frame immediately before it: prior pick/explode changes
+    # must not masquerade as drag evidence.
+    dragged, drag_from, drag_to = drag_until_changed(
+        device, current, width, height, label, stable=not animated)
+    evidence = fresh_model_page_evidence(offsets)
+    if AGENT_REQUIRED == "1":
+        require(evidence is not None,
+                f"{label}: no fresh model decision with a published page artifact")
+    return {
+        "request": request, "src": src, "view_rev": state["view_rev"],
+        "page_html_sha256": hashlib.sha256(page_html).hexdigest(),
+        "artifact_fetched": True, "engine_referenced": engine_referenced,
+        "engine_fetched": engine_fetched,
+        "scene_template_referenced": scene_template_referenced,
+        "animated": animated,
+        "page_kind": (evidence or {}).get("page_kind"),
+        "generation_seconds": round(generation_seconds, 3),
+        "screenshot": shot["path"], "dragged_screenshot": dragged["path"],
+        "colorful_pixel_ratio": round(ratio, 4),
+        "drag": {"from": drag_from, "to": drag_to},
+        "interactions": interaction_evidence,
+        "selected_screenshot": (interaction_evidence.get("panel") or {}).get(
+            "screenshot"),
+        "exploded_screenshot": (interaction_evidence.get("explode") or {}).get(
+            "screenshot"),
+        "model_evidence": evidence,
+        "model_label": (evidence or {}).get("model") or "offline-demo",
+    }
+
+
+def page_generation_case(device):
+    """G1 真实生成闭环：文本请求 → 模型 page_draft → 制品 → PageView 上屏。
+
+    请求通过壳的普通 Button 文本上报（不带 action，壳发送按钮文本作为
+    input.event.text），走过真实 WPE 指针链路。模型的 page_draft 由 worker
+    发布为版本化制品，枢校验完整性后切换为 PageView，设备
+    经 slirp 网关加载。
+    """
+    print("=== page generation: request -> page_draft -> artifact -> PageView ===",
+          flush=True)
+    result = page_generation_round(device, PAGE_REQUEST, "pagegen")
+    REPORT["page_gen"] = result
+    ok(f"generated page rendered via artifact+PageView; drag changed frame "
+       f"({result['screenshot']} -> {result['dragged_screenshot']}, "
+       f"colorful={result['colorful_pixel_ratio']}, "
+       f"generation={result['generation_seconds']}s, "
+       f"model={result['model_label']})")
+
+
+def workbench_generation_case(device):
+    """G2 门槛：模型生成工作台，再对同一场景生成展开/异常标注版本。
+
+    两轮请求都走受信场景模板（数据型 scene_spec）+ 真实 WPE 指针与制品
+    链路；每轮验证拾取/面板联动/爆炸切换与拖动，第二轮必须产生**新的
+    页面制品**（原文哈希不同）。
+    """
+    print("=== G2 workbench generation + model modification ===", flush=True)
+    first = page_generation_round(device, WORKBENCH_REQUEST, "wbgen-1",
+                                  interactions=True)
+    second = page_generation_round(device, WORKBENCH_MODIFY_REQUEST, "wbgen-2",
+                                   interactions=True)
+    require(first["page_html_sha256"] != second["page_html_sha256"],
+            "modification request did not produce a new page artifact")
+    for name, round_item in (("wbgen-1", first), ("wbgen-2", second)):
+        evidence = round_item["interactions"]
+        require(evidence["verified"],
+                f"{name}: template interaction evidence missing")
+        if AGENT_REQUIRED == "1":
+            require(round_item["page_kind"] == "scene",
+                    f"{name}: model did not generate through the scene template")
+    REPORT["workbench_gen"] = {"rounds": [first, second],
+                               "modification_new_artifact": True}
+    first_interaction = first["interactions"]
+    second_interaction = second["interactions"]
+    ok(f"workbench generated then modified: two scene-template artifacts "
+       f"({first['generation_seconds']}s / {second['generation_seconds']}s), "
+       f"picked {first_interaction['pick']['part_id']}/"
+       f"{second_interaction['pick']['part_id']}, "
+       f"explode {first_interaction['explode']['initial']}->"
+       f"{first_interaction['explode']['final']} / "
+       f"{second_interaction['explode']['initial']}->"
+       f"{second_interaction['explode']['final']}, drag responsive")
 
 
 def soak(devices):
@@ -2163,12 +2714,13 @@ def main():
                 wait_for("Shu health", lambda: http("GET", "/health"),
                          lambda state: state.get("status") == "ok", timeout=30)
                 require(not rows("SELECT device_id FROM devices"), "e2e requires its own fresh host DB")
+                single = THREE_ONLY or PAGE_GEN_ONLY or WORKBENCH_GEN
                 devices = [Device(index, directory)
-                           for index in range(1 if THREE_ONLY else 2)]
+                           for index in range(1 if single else 2)]
                 require(AGENT_REQUIRED in {"0", "1"}, "SHU_AGENT_REQUIRED must be 0 or 1")
                 require(IDLE_SECONDS > 2 * TIMEOUT + 300 + SOAK_SECONDS,
                         "idle timeout too short for isolation/soak; increase SHU_IDLE_SECONDS")
-                if not THREE_ONLY:
+                if not single:
                     require(devices[0].vnc != devices[1].vnc, "duplicate VNC address")
                 paths = [path.resolve() for device in devices for path in (device.serial_path, device.qmp_path)]
                 require(len(set(paths)) == len(paths), "serial/QMP sockets must be distinct")
@@ -2180,6 +2732,12 @@ def main():
                     # One screen, one purpose: engine artifact -> sample page ->
                     # PageView -> drag interaction, with screenshots as evidence.
                     three_case(devices)
+                elif PAGE_GEN_ONLY:
+                    # G1 gate: real model request -> published page -> WPE.
+                    page_generation_case(devices[0])
+                elif WORKBENCH_GEN:
+                    # G2 gate: generate a workbench, then modify it.
+                    workbench_generation_case(devices[0])
                 else:
                     require(devices[0].device_id != devices[1].device_id,
                             "data images contain the same identity; fresh overlays must yield distinct devices")

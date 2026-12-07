@@ -67,18 +67,13 @@ class AgentDecision(BaseModel):
     run_id: str
     contract_ver: int = Field(default=1, ge=1)
     message: str
-    ui_intent: dict[str, Any]
+    # A2UI v1.0 内联 surface payload（docs/display-composition.md §8）：
+    # components 扁平邻接表 + dataModel，由 ui.validate_surface 按
+    # 预装 catalog 校验；纯文本回答可为 None（壳渲染确定性消息面板）。
+    surface: dict[str, Any] | None = None
     presentation_request: dict[str, Any] | None = None
     action_request: dict[str, Any] | None = None
     artifact_request: ArtifactRequest | None = None
-
-
-class UiIntent(BaseModel):
-    """Declarative UI description carried inside ``AgentDecision.ui_intent``."""
-
-    component: str = Field(min_length=1)
-    props: dict[str, Any] = {}
-    children: list["UiIntent"] = []
 
 
 class SurfaceSwitch(BaseModel):

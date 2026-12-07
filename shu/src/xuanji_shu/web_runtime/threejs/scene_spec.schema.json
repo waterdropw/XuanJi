@@ -1,0 +1,425 @@
+{
+  "type": "object",
+  "description": "Data-only 3D scene spec rendered by the trusted assembly-workbench template. It contains no HTML, JavaScript, URLs or code: parts are primitive geometry, panels are text/metrics, timeline events are text. The template owns picking, highlight, linked panels, the explosion toggle, camera drag/zoom and diagnostics.",
+  "properties": {
+    "title": {
+      "type": "string",
+      "maxLength": 80
+    },
+    "style": {
+      "type": "string",
+      "enum": [
+        "console",
+        "schematic"
+      ]
+    },
+    "selected": {
+      "type": "string"
+    },
+    "initiallyExploded": {
+      "type": "boolean"
+    },
+    "parts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "One selectable part of the assembly.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "geometry": {
+            "type": "object",
+            "description": "Primitive geometry. box: width/height/depth; cylinder: radiusTop/radiusBottom/height; cone: radius/height; sphere: radius; icosahedron: radius/detail; torus: radius/tube; tube: points (2-16 [x,y,z] world points)/radius.",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "box",
+                  "cylinder",
+                  "cone",
+                  "sphere",
+                  "icosahedron",
+                  "torus",
+                  "tube"
+                ]
+              },
+              "width": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 50
+              },
+              "height": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 50
+              },
+              "depth": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 50
+              },
+              "radius": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 50
+              },
+              "tube": {
+                "type": "number",
+                "minimum": 0.001,
+                "maximum": 2
+              },
+              "radiusTop": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 50
+              },
+              "radiusBottom": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 50
+              },
+              "radialSegments": {
+                "type": "integer",
+                "minimum": 3,
+                "maximum": 256
+              },
+              "widthSegments": {
+                "type": "integer",
+                "minimum": 3,
+                "maximum": 256
+              },
+              "heightSegments": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 256
+              },
+              "tubularSegments": {
+                "type": "integer",
+                "minimum": 3,
+                "maximum": 512
+              },
+              "detail": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4
+              },
+              "segments": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 512
+              },
+              "points": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number",
+                    "minimum": -50,
+                    "maximum": 50
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "minItems": 2,
+                "maxItems": 16
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          },
+          "position": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -100.0,
+              "maximum": 100.0
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "rotation": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -7,
+              "maximum": 7
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "color": {
+            "type": "string",
+            "pattern": "^#[0-9a-fA-F]{6}$"
+          },
+          "emissive": {
+            "type": "string",
+            "pattern": "^#[0-9a-fA-F]{6}$"
+          },
+          "emissiveIntensity": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10
+          },
+          "metalness": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "roughness": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "opacity": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "wireframe": {
+            "type": "boolean"
+          },
+          "unlit": {
+            "type": "boolean"
+          },
+          "additive": {
+            "type": "boolean"
+          },
+          "fixed": {
+            "type": "boolean"
+          },
+          "explode": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -20,
+              "maximum": 20
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "labelOffset": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 5
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": -10,
+                  "maximum": 10
+                },
+                "minItems": 3,
+                "maxItems": 3
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "geometry",
+          "position",
+          "color"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 48
+    },
+    "panels": {
+      "type": "object",
+      "properties": {
+        "parts": {
+          "type": "object",
+          "description": "Per-part status and metrics keyed by part id.",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "maxLength": 60
+              },
+              "metrics": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "type": "string",
+                      "maxLength": 20
+                    },
+                    "value": {
+                      "type": "number",
+                      "minimum": -1000000000.0,
+                      "maximum": 1000000000.0
+                    },
+                    "unit": {
+                      "type": "string",
+                      "maxLength": 10
+                    }
+                  },
+                  "required": [
+                    "label",
+                    "value",
+                    "unit"
+                  ],
+                  "additionalProperties": false
+                },
+                "maxItems": 6
+              },
+              "telemetrySeed": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000.0
+              }
+            },
+            "required": [
+              "status",
+              "metrics"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "timeline": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "properties": {
+              "tag": {
+                "type": "string",
+                "maxLength": 12
+              },
+              "text": {
+                "type": "string",
+                "maxLength": 60
+              }
+            },
+            "required": [
+              "tag",
+              "text"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "parts"
+      ],
+      "additionalProperties": false
+    },
+    "explode": {
+      "type": "object",
+      "properties": {
+        "factor": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        }
+      },
+      "additionalProperties": false
+    },
+    "decorations": {
+      "type": "object",
+      "properties": {
+        "grid": {
+          "type": "boolean"
+        },
+        "particles": {
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2000
+            },
+            "color": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "groundRings": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "properties": {
+              "radius": {
+                "type": "number",
+                "minimum": 0.1,
+                "maximum": 50
+              },
+              "tube": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "color": {
+                "type": "string",
+                "pattern": "^#[0-9a-fA-F]{6}$"
+              },
+              "opacity": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "required": [
+              "radius"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "shell": {
+          "type": "object",
+          "properties": {
+            "radius": {
+              "type": "number",
+              "minimum": 0.1,
+              "maximum": 20
+            },
+            "color": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$"
+            },
+            "opacity": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "y": {
+              "type": "number",
+              "minimum": -50,
+              "maximum": 100
+            }
+          },
+          "required": [
+            "radius"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "title",
+    "style",
+    "parts",
+    "panels"
+  ],
+  "additionalProperties": false
+}

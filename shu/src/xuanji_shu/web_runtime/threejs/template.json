@@ -1,0 +1,18 @@
+{
+  "name": "assembly-workbench",
+  "version": 1,
+  "schema": "scene_spec.schema.json",
+  "default_spec": "default_spec.json",
+  "examples": {
+    "industrial-ops": "examples/industrial-ops.json"
+  },
+  "engine": {
+    "id": "threejs",
+    "artifact_id": "threejs-engine",
+    "revision": "170",
+    "required_features": [
+      "webgl2",
+      "es-modules"
+    ]
+  }
+}

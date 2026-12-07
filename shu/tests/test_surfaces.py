@@ -1,4 +1,4 @@
-"""Tests for whitelisted UI snapshots and versioned surface display state."""
+"""Tests for A2UI v1.0 surface snapshots and versioned surface display state."""
 
 from datetime import datetime, timezone
 
@@ -6,7 +6,48 @@ import pytest
 
 from xuanji_shu.store import Store
 from xuanji_shu.surfaces import SurfaceManager
-from xuanji_shu.ui import build_snapshot
+from xuanji_shu.ui import CATALOG_ID, build_snapshot
+
+
+def notice_surface(text: str, *, surface_id: str = "main") -> dict:
+    """Minimal valid A2UI surface: one TextPanel notice component."""
+    return {
+        "surfaceId": surface_id,
+        "catalogId": CATALOG_ID,
+        "components": [
+            {"id": "notice", "component": {"type": "TextPanel", "text": text}},
+        ],
+        "dataModel": {},
+    }
+
+
+def empty_panel_surface(*, surface_id: str = "main") -> dict:
+    """Valid surface whose TextPanel carries no literal text."""
+    return {
+        "surfaceId": surface_id,
+        "catalogId": CATALOG_ID,
+        "components": [
+            {"id": "notice", "component": {"type": "TextPanel"}},
+        ],
+        "dataModel": {},
+    }
+
+
+def binding_surface(text: str, *, surface_id: str = "main") -> dict:
+    """Surface whose rendered text lives in a patchable dataModel."""
+    return {
+        "surfaceId": surface_id,
+        "catalogId": CATALOG_ID,
+        "components": [
+            {"id": "notice", "component": {
+                "type": "Text", "text": {"path": "$.dataModel.notice.text"}}},
+        ],
+        "dataModel": {"notice": {"text": text}},
+    }
+
+
+def update_op(pointer: str, value) -> dict:
+    return {"type": "updateDataModel", "values": {pointer: value}}
 
 
 def test_store_journal_mode_is_configurable_and_persists(tmp_path):
@@ -41,7 +82,7 @@ def test_resync_replays_before_expiry_and_blanks_after(tmp_path):
     surfaces.switch(
         "panel-1", "main",
         "s1",
-        ui={"component": "TextPanel", "props": {"text": "hello"}},
+        ui=notice_surface("hello"),
         expires_at="2099-01-01T00:00:00+00:00",
     )
 
@@ -62,12 +103,12 @@ def test_patch_preserves_expiry_for_reconnect_and_store_reopen(tmp_path, display
     expiry = "2099-01-01T00:00:00+00:00"
     first = manager.switch(
         "panel-1", "main", "s1",
-        ui={"component": "TextPanel", "props": {"text": "v1"}},
+        ui=binding_surface("v1"),
         expires_at=expiry,
     )
     patch = manager.patch(
         "panel-1", "main", "s1", base_view_rev=first["view_rev"], display=display,
-        ops=[{"path": [], "ui": {"component": "TextPanel", "props": {"text": "v2"}}}],
+        ops=[update_op("/notice/text", "v2")],
     )
     assert store.get_surface_view("panel-1", "main")["expires_at"] == expiry
     store.close()
@@ -80,7 +121,7 @@ def test_patch_preserves_expiry_for_reconnect_and_store_reopen(tmp_path, display
         )
         assert before["type"] == "surface.switch"
         assert before["view_rev"] == patch["view_rev"]
-        assert before["ui"]["props"]["text"] == "v2"
+        assert before["ui"]["dataModel"]["notice"]["text"] == "v2"
         assert before["expires_at"] == expiry
         assert before["display"] == (display or "on")
         after = manager.resync(
@@ -95,7 +136,7 @@ def test_patch_preserves_expiry_for_reconnect_and_store_reopen(tmp_path, display
 
 def test_resync_without_expiry_never_blanks(tmp_path):
     surfaces = SurfaceManager(Store(tmp_path / "shu.db"))
-    surfaces.switch("panel-1", "main", "s1", ui={"component": "TextPanel"})
+    surfaces.switch("panel-1", "main", "s1", ui=empty_panel_surface())
     far_future = datetime(2999, 1, 1, tzinfo=timezone.utc)
     message = surfaces.resync("panel-1", "main", now=far_future)
     assert message["type"] == "surface.switch"
@@ -106,7 +147,7 @@ def test_naive_expires_at_is_read_as_utc(tmp_path):
     surfaces.switch(
         "panel-1", "main",
         "s1",
-        ui={"component": "TextPanel"},
+        ui=empty_panel_surface(),
         expires_at="2099-01-01T00:00:00",  # naive → UTC
     )
     message = surfaces.resync("panel-1", "main", now=datetime(2099, 1, 1, 1, 0, tzinfo=timezone.utc))
@@ -118,7 +159,7 @@ def test_blank_clears_a_stored_expiry(tmp_path):
     surfaces.switch(
         "panel-1", "main",
         "s1",
-        ui={"component": "TextPanel"},
+        ui=empty_panel_surface(),
         expires_at="2099-01-01T00:00:00+00:00",
     )
     surfaces.blank("panel-1", "main", wake_mask=["network"])
@@ -163,9 +204,9 @@ def test_legacy_database_without_expires_at_column_is_migrated(tmp_path):
 
 def test_switch_blank_and_server_wake_are_ordered(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    first = manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"}, display="on")
+    first = manager.switch("panel-1", "main", "s1", ui=empty_panel_surface(), display="on")
     blank = manager.blank("panel-1", "main", wake_mask=["network"])
-    wake = manager.switch("panel-1", "main", "s2", ui={"component": "TextPanel"}, display="on")
+    wake = manager.switch("panel-1", "main", "s2", ui=empty_panel_surface(), display="on")
     assert (first["view_rev"], blank["view_rev"], wake["view_rev"]) == (1, 2, 3)
     assert wake["type"] == "surface.switch" and wake["display"] == "on"
     assert manager.ack("panel-1", "main", 2) is False
@@ -174,57 +215,75 @@ def test_switch_blank_and_server_wake_are_ordered(tmp_path):
 
 def test_resync_returns_full_current_snapshot(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"})
+    manager.switch("panel-1", "main", "s1", ui=empty_panel_surface())
     assert manager.resync("panel-1", "main")["type"] == "surface.switch"
 
 
-# -- whitelist UI builder ---------------------------------------------------
+# -- catalog surface builder -------------------------------------------------
+
+
+def unknown_component_surface(type_name: str) -> dict:
+    return {
+        "surfaceId": "main",
+        "catalogId": CATALOG_ID,
+        "components": [{"id": "x", "component": {"type": type_name}}],
+        "dataModel": {},
+    }
 
 
 def test_build_snapshot_rejects_unknown_component():
     with pytest.raises(ValueError):
-        build_snapshot({"component": "WebView"}, "hello")
+        build_snapshot(unknown_component_surface("WebView"), "hello")
     with pytest.raises(ValueError):
-        build_snapshot(
-            {"component": "Column", "children": [{"component": "Iframe"}]}, "hello"
-        )
+        build_snapshot(unknown_component_surface("Iframe"), "hello")
 
 
-def test_build_snapshot_renders_message_and_normalizes_tree():
-    snapshot = build_snapshot({"component": "TextPanel"}, "你好")
-    assert snapshot == {
-        "component": "TextPanel",
-        "props": {"text": "你好"},
-        "children": [],
-    }
+def test_build_snapshot_renders_message_and_normalizes_surface():
+    snapshot = build_snapshot(empty_panel_surface(), "你好")
+    assert snapshot["components"] == [
+        {"id": "notice", "component": {"type": "TextPanel", "text": "你好"}},
+    ]
 
     nested = build_snapshot(
         {
-            "component": "Column",
-            "props": {"gap": 8},
-            "children": [{"component": "Text", "props": {"text": "kept"}}],
+            "surfaceId": "main",
+            "catalogId": CATALOG_ID,
+            "components": [
+                {"id": "root", "component": {"type": "Column", "children": ["kept"]}},
+                {"id": "kept", "component": {"type": "Text", "text": "kept"}},
+            ],
+            "dataModel": {},
         },
         "fallback",
     )
-    assert nested["children"][0]["props"]["text"] == "kept"
-    assert "fallback" not in nested["children"][0]["props"]
+    by_id = {entry["id"]: entry["component"] for entry in nested["components"]}
+    assert by_id["kept"]["text"] == "kept"
+    assert "fallback" not in by_id["kept"]
 
 
-def test_build_snapshot_prepends_message_when_tree_has_no_text():
+def test_build_snapshot_prepends_message_when_surface_has_no_text():
     snapshot = build_snapshot(
-        {"component": "Column", "children": [{"component": "Button"}]}, "notice"
+        {
+            "surfaceId": "main",
+            "catalogId": CATALOG_ID,
+            "components": [
+                {"id": "root", "component": {"type": "Column", "children": ["go"]}},
+                {"id": "go", "component": {"type": "Button"}},
+            ],
+            "dataModel": {},
+        },
+        "notice",
     )
-    assert snapshot["children"][0] == {
-        "component": "Text",
-        "props": {"text": "notice"},
-        "children": [],
+    assert snapshot["components"][0] == {
+        "id": "notice",
+        "component": {"type": "Text", "text": "notice"},
     }
 
 
-def test_switch_rejects_non_whitelisted_ui_without_versioning(tmp_path):
+def test_switch_rejects_non_catalog_surface_without_versioning(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
     with pytest.raises(ValueError):
-        manager.switch("panel-1", "main", "s1", ui={"component": "WebView"})
+        manager.switch("panel-1", "main", "s1", ui=unknown_component_surface("WebView"))
     assert manager.resync("panel-1", "main") is None
     assert manager.ack("panel-1", "main", 1) is False
 
@@ -234,44 +293,45 @@ def test_switch_rejects_non_whitelisted_ui_without_versioning(tmp_path):
 
 def test_patch_applies_ops_and_increments_view_rev(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel", "props": {"text": "v1"}})
+    manager.switch("panel-1", "main", "s1", ui=binding_surface("v1"))
     patch = manager.patch(
         "panel-1", "main",
         "s1",
         base_view_rev=1,
-        ops=[{"path": [], "ui": {"component": "TextPanel", "props": {"text": "v2"}}}],
+        ops=[update_op("/notice/text", "v2")],
     )
     assert patch["type"] == "surface.patch"
     assert (patch["base_view_rev"], patch["view_rev"]) == (1, 2)
-    assert manager.resync("panel-1", "main")["ui"]["props"]["text"] == "v2"
+    resync = manager.resync("panel-1", "main")
+    assert resync["ui"]["dataModel"]["notice"]["text"] == "v2"
 
 
 def test_patch_rejects_stale_base_view_rev(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"})
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"})
+    manager.switch("panel-1", "main", "s1", ui=binding_surface("v1"))
+    manager.switch("panel-1", "main", "s1", ui=binding_surface("v1"))
     with pytest.raises(ValueError):
         manager.patch(
             "panel-1", "main",
             "s1",
             base_view_rev=1,
-            ops=[{"path": [], "ui": {"component": "Text"}}],
+            ops=[update_op("/notice/text", "v2")],
         )
 
 
 def test_resync_returns_full_snapshot_not_patch_history(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel", "props": {"text": "v1"}})
+    manager.switch("panel-1", "main", "s1", ui=binding_surface("v1"))
     manager.patch(
         "panel-1", "main",
         "s1",
         base_view_rev=1,
-        ops=[{"path": [], "ui": {"component": "TextPanel", "props": {"text": "v2"}}}],
+        ops=[update_op("/notice/text", "v2")],
     )
     resync = manager.resync("panel-1", "main")
     assert resync["type"] == "surface.switch"
     assert resync["view_rev"] == 2
-    assert resync["ui"]["props"]["text"] == "v2"
+    assert resync["ui"]["dataModel"]["notice"]["text"] == "v2"
     assert "ops" not in resync
 
 
@@ -280,7 +340,7 @@ def test_resync_returns_full_snapshot_not_patch_history(tmp_path):
 
 def test_blank_clears_ui_and_resync_reports_blank(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"})
+    manager.switch("panel-1", "main", "s1", ui=empty_panel_surface())
     blank = manager.blank("panel-1", "main", wake_mask=["network"], reason="idle")
     assert blank["type"] == "surface.blank"
     assert blank["display"] == "off"
@@ -295,7 +355,7 @@ def test_blank_clears_ui_and_resync_reports_blank(tmp_path):
 def test_surface_view_survives_store_reopen(tmp_path):
     db_path = tmp_path / "shu.db"
     manager = SurfaceManager(Store(db_path))
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"}, display="on")
+    manager.switch("panel-1", "main", "s1", ui=empty_panel_surface(), display="on")
 
     reopened = SurfaceManager(Store(db_path))
     resync = reopened.resync("panel-1", "main")
@@ -311,11 +371,11 @@ def test_surface_view_survives_store_reopen(tmp_path):
 def test_switch_rejects_invalid_display_without_side_effects(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
     with pytest.raises(ValueError):
-        manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"}, display="blink")
+        manager.switch("panel-1", "main", "s1", ui=empty_panel_surface(), display="blink")
     assert manager.resync("panel-1", "main") is None
     assert manager.ack("panel-1", "main", 1) is False
     # the surface was never written, so the next real switch starts at rev 1
-    assert manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel"})["view_rev"] == 1
+    assert manager.switch("panel-1", "main", "s1", ui=empty_panel_surface())["view_rev"] == 1
 
 
 def test_switch_rejects_invalid_input_seq_without_side_effects(tmp_path):
@@ -324,7 +384,7 @@ def test_switch_rejects_invalid_input_seq_without_side_effects(tmp_path):
         manager.switch(
             "panel-1", "main",
             "s1",
-            ui={"component": "TextPanel"},
+            ui=empty_panel_surface(),
             input_seq=0,
         )
     assert manager.resync("panel-1", "main") is None
@@ -333,36 +393,31 @@ def test_switch_rejects_invalid_input_seq_without_side_effects(tmp_path):
 
 def test_patch_rejects_invalid_display_without_side_effects(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
-    manager.switch("panel-1", "main", "s1", ui={"component": "TextPanel", "props": {"text": "v1"}})
+    manager.switch("panel-1", "main", "s1", ui=binding_surface("v1"))
     with pytest.raises(ValueError):
         manager.patch(
             "panel-1", "main",
             "s1",
             base_view_rev=1,
             display="blink",
-            ops=[
-                {
-                    "path": [],
-                    "ui": {"component": "TextPanel", "props": {"text": "v2"}},
-                }
-            ],
+            ops=[update_op("/notice/text", "v2")],
         )
     # neither the revision nor the snapshot changed
     resync = manager.resync("panel-1", "main")
     assert resync["view_rev"] == 1
-    assert resync["ui"]["props"]["text"] == "v1"
+    assert resync["ui"]["dataModel"]["notice"]["text"] == "v1"
     assert manager.ack("panel-1", "main", 1) is True
 
 
 def test_resync_after_display_off_switch_returns_full_snapshot(tmp_path):
     manager = SurfaceManager(Store(tmp_path / "shu.db"))
     off = manager.switch(
-        "panel-1", "main", "s1", ui={"component": "TextPanel", "props": {"text": "kept"}}, display="off"
+        "panel-1", "main", "s1", ui=notice_surface("kept"), display="off"
     )
     assert off["display"] == "off"
     resync = manager.resync("panel-1", "main")
     assert resync["type"] == "surface.switch"
     assert resync["display"] == "off"
     assert resync["view_rev"] == off["view_rev"]
-    assert resync["ui"]["props"]["text"] == "kept"
+    assert resync["ui"]["components"][0]["component"]["text"] == "kept"
     assert manager.ack("panel-1", "main", off["view_rev"]) is True

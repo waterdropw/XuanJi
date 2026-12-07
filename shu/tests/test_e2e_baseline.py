@@ -123,6 +123,20 @@ def test_rows_retries_transient_cross_container_database_errors(driver, monkeypa
     assert len(calls) == 3
 
 
+def test_page_view_src_extracts_nested_src(driver):
+    ui = {"surfaceId": "main", "catalogId": "xuanji/display@1", "components": [
+        {"id": "root", "component": {"type": "Column", "children": ["t1", "pv1"]}},
+        {"id": "t1", "component": {"type": "Text", "text": "summary"}},
+        {"id": "pv1", "component": {"type": "PageView",
+                                    "src": "http://10.0.2.2:8000/a/v1"}}]}
+    assert driver.page_view_src(ui) == "http://10.0.2.2:8000/a/v1"
+    assert driver.page_view_src({"surfaceId": "main", "catalogId": "xuanji/display@1",
+                                 "components": [
+                                     {"id": "t", "component":
+                                      {"type": "Text", "text": "x"}}]}) is None
+    assert driver.page_view_src(None) is None
+
+
 def test_rows_uses_host_reader_when_configured(driver, monkeypatch):
     """e2e 经宿主读端取 DB 真值（跨容器直读会撞提交窗口）。"""
     monkeypatch.setattr(driver, "DB_READ_URL", "http://host.docker.internal:9")
@@ -705,3 +719,62 @@ def test_provenance_and_launch_flags_share_runtime(driver, provenance, tmp_path,
     # Assert actual launch consumes the shared arguments; do not start QEMU.
     import inspect
     assert "*qemu_runtime_args()" in inspect.getsource(driver.Device.start)
+
+
+def test_interaction_markers_parse_from_console_output(driver):
+    text = (
+        "CONSOLE: XUANJI_PAGE_READY\n"
+        "CONSOLE: XUANJI_EXPLODE:0\n"
+        "CONSOLE: XUANJI_CONTROL:explode:10,20,30,40\n"
+        "CONSOLE: XUANJI_PICK:core\n"
+        "CONSOLE: XUANJI_PANEL:core\n"
+        "CONSOLE: XUANJI_PART:cap:320,180\n"
+    )
+    assert driver.parse_interaction_markers(text) == [
+        {"type": "ready"},
+        {"type": "explode", "value": 0},
+        {"type": "control", "name": "explode",
+         "rect": {"x": 10, "y": 20, "width": 30, "height": 40}},
+        {"type": "pick", "part_id": "core"},
+        {"type": "panel", "part_id": "core"},
+        {"type": "part", "part_id": "cap", "x": 320, "y": 180},
+    ]
+
+
+def test_malformed_interaction_markers_are_ignored(driver):
+    text = (
+        "XUANJI_EXPLODE:2\n"
+        "XUANJI_PICK:\n"
+        "XUANJI_PANEL:BAD_ID\n"
+        "XUANJI_PART:cap:1\n"
+        "XUANJI_CONTROL:explode:1,2\n"
+        "XUANJI_UNKNOWN\n"
+        "unrelated console output\n"
+    )
+    assert driver.parse_interaction_markers(text) == []
+
+
+def test_control_screen_point_maps_iframe_content_box(driver):
+    bounds = {"x": 304, "y": 200, "width": 672, "height": 448}
+    rect = {"x": 10, "y": 20, "width": 100, "height": 40}
+    assert driver.control_screen_point(rect, bounds) == (364, 240)
+
+
+@pytest.mark.parametrize("rect,bounds", [
+    ({"x": 0, "y": 0, "width": 0, "height": 10}, {"x": 0, "y": 0, "width": 100, "height": 100}),
+    ({"x": 0, "y": 0, "width": 10, "height": 10}, {"x": 0, "y": 0, "width": 0, "height": 100}),
+    ({"x": 0, "y": 0, "width": 10, "height": 10}, {"x": "0", "y": 0, "width": 10, "height": 10}),
+])
+def test_control_screen_point_rejects_invalid_rectangles(driver, rect, bounds):
+    with pytest.raises(AssertionError):
+        driver.control_screen_point(rect, bounds)
+
+
+def test_font_codepoints_ignores_interleaved_serial_console_noise(driver):
+    text = (
+        "[    7.792083] ReceiveQueue[291]: memfd_create() called without MFD_EXEC\n"
+        "20-7f a1-ff 4e00-9fff\n"
+    )
+    points = driver.font_codepoints(text)
+    assert 0x20 in points and 0x7F in points
+    assert 0x4E00 in points and 0x9FFF in points

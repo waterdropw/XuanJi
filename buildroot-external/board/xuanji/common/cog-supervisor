@@ -172,7 +172,22 @@ while :; do
 
     START=$(date +%s 9>&-)
     [ -f /run/cog.stop ] && break
-    cog --platform=drm "$URL" 9>&- &
+    # 决策点①:DRM 合成渲染器。矩阵(源码已核实):
+    #   WebKit 帧导出 DMABUF(AC 开,GL 可用态,WebGL/A2UI 均如此)
+    #     -> gles ✅ / modeset ❌(atomic commit EINVAL,整屏黑)
+    #   WebKit 帧导出 SHM(GL 失效兜底态)
+    #     -> gles ❌(收不到帧)/ modeset ✅(需与 WEBKIT_DISABLE_COMPOSITING_MODE=1 成对应急)
+    # 默认 gles;允许现场无重建覆盖:XUANJI_COG_RENDERER 环境变量或
+    # 内核 cmdline xuanji.cog.renderer=,选择落盘 /run/xuanji/cog-renderer.txt
+    # 供壳页诊断与 e2e 断言读取。
+    RENDERER=${XUANJI_COG_RENDERER:-gles}
+    case "$(cat /proc/cmdline 2>/dev/null)" in
+        *xuanji.cog.renderer=gles*) RENDERER=gles ;;
+        *xuanji.cog.renderer=modeset*) RENDERER=modeset ;;
+    esac
+    mkdir -p /run/xuanji
+    printf '%s\n' "$RENDERER" > /run/xuanji/cog-renderer.txt
+    cog --platform=drm --platform-params=renderer=$RENDERER "$URL" 9>&- &
     CHILD=$!
     wait "$CHILD"
     CHILD=""

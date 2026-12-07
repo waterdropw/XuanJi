@@ -138,6 +138,8 @@ Data Model 更新      → 现有 welcome / push 状态流
 
 A2UI 是当前与璇玑“声明式 UI 流式下发”设想最接近的公开协议参考，但生态仍在快速演进，采用前必须冻结并核验具体规范版本。
 
+> 2026-12-07 更新：A2UI v1.0 已冻结发布（迁至 a2ui-project 组织，Apache-2.0，含正式规范、JSON Schema、Evolution Guide 与多家厂商 renderer/背书），上述“生态快速演进”的保留条件解除。璇玑决策采用 v1.0 为 2D 组合语言，裁决原则为授信/边界/契约冲突优先以 A2UI 为准、无法覆盖再自研，逐项裁决见[显示组合架构 §8](display-composition.md)。
+
 #### AG-UI
 
 AG-UI 定义 Agent 运行、文本消息、工具调用、状态和活动等事件流，包含 `STATE_SNAPSHOT`、基于 JSON Patch 的 `STATE_DELTA` 等机制。

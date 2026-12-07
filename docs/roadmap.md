@@ -87,7 +87,7 @@
 - 在受控开发环境中，暂时把模型输出当作可接受的展示代码，允许完整 Web 页面表达；这是原型验证假设，不是“模型输出天然安全”或对生产环境开放任意代码的承诺。
 - 不以逐个新增 `Calendar`、`Chart` 等协议组件为主线，不要求模型只能拼接预装组件树。新页面和场景主要通过枢侧生成、托管与发布迭代；引擎升级、宿主能力与硬件适配仍可能需要镜像更新。
 - 实际兼容能力由 WPE/WebKit 版本、编译配置、媒体插件、字体和硬件性能决定；不能把“使用浏览器引擎”理解成支持所有 Chrome API、编解码器或任意前端依赖。
-- 当前声明式 UI 链路保留为基线和恢复路径；生成页面是新增展示路径，不直接把 HTML 塞进现有 `ui_intent`，也不取消已有校验。新载荷、资源加载及回执语义需要单独设计与验证。
+- 声明式 UI(A2UI surface)是基础展示路径;生成页面是新增展示路径,不把 HTML 当作 surface 组件树下发,也不绕过 surface 校验。页面载荷、资源加载及回执语义单独设计与验证。
 
 ### 保留的系统边界
 
@@ -119,19 +119,24 @@
 
 G0 的能力探测是短期必要验证，不做通用兼容平台。手写样机可以帮助确定引擎、视觉语言与硬件瓶颈，但不能代替 G1/G2 的真实模型生成证据。各阶段按产出门槛推进，暂不承诺未经实测的工期。
 
+> **2026-12-05 生产路径更新**：三维场景采用**受信场景模板 + 数据型 `scene_spec`**——模型生成部件/面板/时间线/爆炸布局等数据，模板代码负责渲染、拾取、联动、爆炸与诊断标记；设备不执行任意模型 HTML。任意页面生成保留为受控研发能力。模板通过注册表/配置接入，生成提示词、模板与评测资产作为独立数据资产维护，详见[场景模板与 scene_spec 契约](scene-templates.md)与[枢参考架构 §3.4](shu-deployment-reference.md#34-生成式-web-展示链路下一步规划)。模板运行时不绑定具体装置，示例仅作结构参考，同一场景类别的不同装置与布局可泛化生成。注：此决策更新了下方「不先建设通用场景 DSL」的边界——不做通用 DSL/编辑器，但允许按场景沉淀受信模板。
+
 **第一批具体工作**：确认一个三维对象与数据样本、探测当前 WPE 的 WebGL 路径、选定引擎版本、确定最小页面制品/展示上下文/交互桥接契约以及生成实现与枢的制品契约边界，然后直接打通模型生成与上屏。视觉样机与枢侧托管设计并行，不先建设通用场景 DSL、编辑器、多 Agent 或完整安全平台。
 
 ### 实施与验收
 
-- [x] G0 能力探测落地：探针页与收集器已就绪（`shu/src/xuanji_shu/web_runtime/g0webgl`，`make g0-probe`），新增端侧自动实测入口 `make g0-probe-qemu`（QEMU_GL=1 → virgl，自动采集报告与截图）。已在实际 WPE 上实测：WebGL2 上下文可用、着色器编译通过、renderer 为宿主 GPU（Apple GPU，经 virgl），180 帧基准 p95 约 17ms（约 53.6fps，rAF/vsync 驱动）；报告与 `screen.png` 归档到 `output/g0-probe/<时间戳>/`。交互证据已闭环：驱动经 QMP `input-send-event` 向 virtio-tablet 注入指针拖动（探针页 `?inputwait=` 推迟上报等待交互），报告 `input.observed=true`、指针事件 18 个，注入路径与分辨率记入 `summary.md`/`meta.json`。QEMU virgl 的主 plane 需内核接受 ARGB8888 首帧（`buildroot-external/patches/linux/6.6.58/0001-virtio-gpu-allow-argb8888-primary-plane.patch`）。真机（Mali）性能仍需硬件验收。引擎锁定已落地：Three.js r170（最后一个自包含单文件 module 构建）vendored 并做 sha256 完整性校验，作为独立版本化制品 `threejs-engine` 发布；生成通道在 envelope 的 `page_engine` 注入相对 import 说明符，页面制品跨源加载依赖枢制品路由的 CORS。可操作样机升级为实验室全息工作台（能量核心、全息 HUD 面板、粒子、扫描光带，均为程序化 Canvas 纹理），e2e 新增 `three` 步骤：引擎制品 → 样机页制品 → PageView 上屏 → QMP 注入拖动，验证跨源 module import 与指针驱动重绘。双机 e2e 已默认统一到 virgl（每设备独立 Xvfb + matchbox WM，GL 显示下截图经 xwd；软件渲染保留 `SHU_QEMU_GL=0` 作协议回归），栅格基线增加 ±1 LSB 合成器抖动与字形 AA 两档有界容差。G1 的真实模型生成页面证据仍待补。
-- [ ] 设计生成页面托管、资源依赖与版本关联，验证既有控制通道与页面容器能够并存。
-- [ ] 保持生成侧与枢核心的边界：页面制品契约独立于生成实现，提示词、场景模板与评测资产不进入枢核心代码路径；替换或新增生成实现不需要改动 Shu Core 与端侧。
-- [ ] 跑通真实模型生成、枢侧投递与 WPE 上屏，不以手写静态页面替代生成链路验收。
-- [ ] 完成三维分析工作台及两种明显不同的展示组织，验证 WebGL 三维拾取、视角控制、面板联动、中文字体、触控、响应式布局和动态视觉效果；不是只交付漂亮截图或播放视频。
+- [x] G0 能力探测落地：探针页与收集器已就绪（`shu/src/xuanji_shu/web_runtime/g0webgl`，`make g0-probe`），新增端侧自动实测入口 `make g0-probe-qemu`（QEMU_GL=1 → virgl，自动采集报告与截图）。已在实际 WPE 上实测：WebGL2 上下文可用、着色器编译通过、virgl 生效，180 帧基准 p95 约 17ms（约 53.6fps，rAF/vsync 驱动）；报告中的 unmasked_renderer（"Apple GPU"）是 WebKit 硬编码伪装串（WPE 2.50 恒定返回，与宿主 GPU 无关），宿主 GPU 身份以 qemu.log gl_version 与宿主侧 eglinfo 为准。报告与 `screen.png` 归档到 `output/g0-probe/<时间戳>/`。交互证据已闭环：驱动经 QMP `input-send-event` 向 virtio-tablet 注入指针拖动（探针页 `?inputwait=` 推迟上报等待交互），报告 `input.observed=true`、指针事件 18 个，注入路径与分辨率记入 `summary.md`/`meta.json`。QEMU virgl 的主 plane 需内核接受 ARGB8888 首帧（`buildroot-external/patches/linux/6.6.58/0001-virtio-gpu-allow-argb8888-primary-plane.patch`）。真机（Mali）性能仍需硬件验收。引擎锁定已落地：Three.js r170（最后一个自包含单文件 module 构建）vendored 并做 sha256 完整性校验，作为独立版本化制品 `threejs-engine` 发布；生成通道在 envelope 的 `page_engine` 注入相对 import 说明符，页面制品跨源加载依赖枢制品路由的 CORS。可操作样机升级为实验室全息工作台（能量核心、全息 HUD 面板、粒子、扫描光带，均为程序化 Canvas 纹理），e2e 新增 `three` 步骤：引擎制品 → 样机页制品 → PageView 上屏 → QMP 注入拖动，验证跨源 module import 与指针驱动重绘。双机 e2e 已默认统一到 virgl（每设备独立 Xvfb + matchbox WM，GL 显示下截图经 xwd；软件渲染保留 `SHU_QEMU_GL=0` 作协议回归），栅格基线增加 ±1 LSB 合成器抖动与字形 AA 两档有界容差。**2026-12-07 进展**：修复 virgl 下 WebGL 黑屏——Mesa 26.1.8 补 dril（with_gbm 时构建 /usr/lib/dri，EGL 此前无驱动可载），Cog DRM 渲染器定为 gles（GL 合成进 GBM surface 后翻页；modeset 在 WebKit DMABUF 导出下 atomic commit EINVAL 黑屏），G0 探针与 G2 e2e 实测 page flip 失败 = 0、rAF 正常 vsync 驱动。宿主侧 llvmpipe 软渲染即可满足链路与交互联调（探针 fps 53.4 / p95 18ms），不引入宿主 GPU 容器直通；性能上限验收归真机（Mali）。
+- [x] 设计生成页面托管、资源依赖与版本关联，验证既有控制通道与页面容器能够并存（版本化制品 + PageView 已在双机 e2e 中与共享计数/路由/blank 等控制链路并存）。
+- [ ] 保持生成侧与枢核心的边界：页面制品契约独立于生成实现，提示词、场景模板与评测资产不进入枢核心代码路径；替换或新增生成实现不需要改动 Shu Core 与端侧。Profile（生成配置）、生成契约与页面制品的三条生命周期及“关联≠依赖”的边界见[枢参考架构 §3.4.2](shu-deployment-reference.md#342-生成配置生成契约与页面制品的生命周期)。**2026-12-06 进展**：Phase 0 将系统提示词抽为随包版本化资产（生产字节不变），provider 支持提示词覆盖；Phase 1 已加入 `profile.json` manifest（内容哈希）、只读 `ProfileRegistry`、`XUANJI_GEN_PROFILE` 选择器与内容无关的 append-only provenance（JSONL，`XUANJI_PROVENANCE_LOG`）。Phase 2 已将场景模板身份、schema 与参考 spec 外置为 `template.json` + JSON 数据资产（运行时与校验仍是受信 Python 代码，页面制品字节不变）；机房运维场景已作为随包示例 `examples/industrial-ops.json` 发布，经 `load_example()` 供给离线/实验路径。剩余：profile 级约束外置与多版本/A-B/热更新（被引用引擎版本的配额保护已通过 `protected_ids` 落地；离线运行时 provenance 已接入，标记 `generator=offline`）。
+- [x] 跑通真实模型生成、枢侧投递与 WPE 上屏，不以手写静态页面替代生成链路验收：单 QEMU/virgl 实测 DeepSeek 生成 Three.js 页面（生成约 57s），`page_draft` → `POST /v1/artifacts` → 枢切换为 `PageView` → guest 加载锁定引擎并渲染，拖动改变画面；`SHU_PAGE_GEN_ONLY=1 make e2e-shu` 可复现（截图归档在 e2e 产物目录）。
+- [ ] 完成三维分析工作台及两种明显不同的展示组织，验证 WebGL 三维拾取、视角控制、面板联动、中文字体、触控、响应式布局和动态视觉效果；不是只交付漂亮截图或播放视频。**2026-12-05 进展**：生产路径改为受信场景模板 + 数据型 `scene_spec`（[契约](scene-templates.md)）；`SHU_WORKBENCH_GEN=1` 已在真实模型生成页与离线 fixture 上验证拾取、面板联动、爆炸切换、拖动与空闲静止，交互证据经 console 标记 + 像素双重校验。**2026-12-07 进展**：`SHU_WORKBENCH_GEN=1 make e2e-shu` 在 TCG 双 QEMU 全 PASS——真实模型生成与文本修改两份新制品上屏（像素 colorful 双证据），工作台生成/修改闭环与双协议检查全绿。两种风格的完整验收、响应式与硬件性能指标仍待补。
+- [ ] 多轮场景编辑（spec 增量演化）：枢把同 session 上一轮的 `scene_spec`（或制品引用）注入生成 envelope，模型基于上一轮部件清单做**增量修改**（改布局/标注/状态/增删部件），而非仅凭请求文本重新脑补整个场景。验收："把 A3 机柜标红""再加一排机柜"等细粒度对话式修改只变更指定维度，其余部件、命名与身份保持稳定；配合[页面实时数据链路](page-data-feed.md)后，修改轮还应保留数据绑定。**设计参照 A2UI 的「客户端持有状态 + 增量消息」架构**：其渲染层 Core 库跨消息维护 UI 树与 dataModel 内存表示，agent 下发 `updateDataModel` 等 patch 而非全量重生成，多轮连贯不依赖模型记住上一轮；2D A2UI surface 链路已按此落地（壳侧 renderer + updateDataModel patch），3D 场景可先走轻路线（上一轮 spec 回注 envelope），再演进到 scene patch 消息。**2026-12-07 现状**：决策无状态，修改轮只靠请求文本自述场景，参考实例词汇可能污染场景（已在 default profile 提示词中约束修改类请求只围绕请求点名的场景对象，机房运维修改轮实测已无参考实例残留；宿主侧直连模型可复验，无需跑 e2e）。
 - [ ] 在实际 WPE 与目标分辨率上记录截图、交互结果、模型生成时间、页面加载/首帧时间、帧时间 P95/P99、CPU/内存及可获取的 GPU 资源指标；记录场景规模、粒子数、纹理、后处理和渲染分辨率，保证结果可比较。
 - [ ] QEMU 用于链路与兼容性验证；硬件加速 WPE 环境用于效果上限与性能验收。QEMU/virgl 路径下的 WebGL2 能力与帧时间已实测（见 G0 报告）；目标板卡（Mali）的实际能力与性能仍需硬件验收，参考[硬件兼容说明](hardware-compat.md#webgl--webgpu-能力)；若软件渲染或目标板卡不足，明确 GPU/驱动瓶颈并评估更合适的硬件，不以削减展示路线或改用视频掩盖问题。
 - [ ] 首轮以选定硬件上的 1080p 为性能基线，目标为常规交互接近 60fps、重效果场景至少维持可交互的 30fps，本地触控/指针输入到视觉反馈 P95 不超过 100ms（不含模型生成与页面加载耗时，后两者单独记录）；这些是待验证目标，不是已达成承诺。根据实测建立画质与性能档位，不让低配测试环境决定最终视觉上限。
 - [ ] 覆盖快速 A/B 切换、迟到加载回调、断线重连、亮灭屏、资源加载失败和脚本故障；确认旧页面不回传当前动作，恢复不依赖旧页面业务缓存。
+- [ ] 页面实时数据链路（G3）：按[草案](page-data-feed.md)分 Slice A–D 落地——共享计数 feed 端到端 → 枢侧 ingest/订阅/限频 → `scene_spec` 声明式绑定 → 生命周期/背压/性能；验收为不重载页面更新面板、旧视图数据丢弃、切换/灭屏取消订阅且控制通道不受影响。
+- [ ] 显示组合架构:`Scene3D` 宿主组件 + `VideoWall`/overlay 显示级合成。**2026-12-07 决策:2D 组合格式采用 A2UI v1.0**——授信、边界、契约冲突优先以 A2UI 语义为准,A2UI 无法覆盖(设备数据 feed、Session/`view_rev` 编排)的才自研;自研嵌套树格式由 A2UI surface payload 替代。逐项裁决与 renderer 选型(面向 WPE 的最小自实现)见[显示组合架构 §8](display-composition.md)。**2026-12-07 进展**:A2UI v1.0 surface 端到端已落地——枢侧 catalog JSON Schema 校验与壳页最小 A2UI renderer(PageView 宿主 + updateDataModel)全链路打通,双机 e2e 覆盖;`Scene3D`/`VideoWall` 显示级合成未实施。
 - [ ] 观察重复生成、切换和销毁时的资源水位，覆盖 WebGL 上下文丢失与恢复，释放纹理、几何体、材质、渲染目标、动画循环和监听器；灭屏后停止绘制。页面故障可退出或恢复，常驻系统控制仍可用。若页面脚本可阻塞外层控制，需调整容器/宿主方案，不能仅依赖同线程超时。
 - [ ] 根据实测结果确定展示容器、资源预算与后续产品化边界，再决定哪些页面固化为可信模板、哪些保留模型生成，以及是否复用 Adaptive Cards/A2UI 等机制。
 

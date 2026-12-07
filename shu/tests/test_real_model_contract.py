@@ -23,7 +23,7 @@ import pytest
 from xuanji_shu.agent_runtime import AgentUnavailable
 from xuanji_shu.contracts import AgentRequest
 from xuanji_shu.model_provider import AnthropicProvider, provider_from_env
-from xuanji_shu.ui import build_snapshot, validate_device_ui_tree
+from xuanji_shu.ui import build_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = ("glm-5.3", "deepseek-v4.1-flash", "deepseek-v4-pro")
@@ -50,40 +50,46 @@ CASES = (
 )
 
 
-def _ui_hash(tree):
+def _ui_hash(surface):
     return hashlib.sha256(json.dumps(
-        tree, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        surface, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode()).hexdigest()
 
 
 def _assert_contract(case, decision, request):
     assert (decision.session_id, decision.run_id) == (request.session_id, request.run_id), "request ownership"
     assert decision.action_request is None and decision.presentation_request is None, "unexpected capability"
-    tree = validate_device_ui_tree(build_snapshot(decision.ui_intent, decision.message))
-    pending = [tree]
-    texts = []
-    while pending:
-        node = pending.pop()
-        assert "action" not in node["props"], "action outside request capabilities"
-        if node["component"] in {"TextPanel", "Text", "Button"}:
-            texts.append(node["props"].get("text", ""))
-        pending.extend(node["children"])
+    surface = build_snapshot(decision.surface, decision.message)
+    entries = {entry["id"]: entry["component"] for entry in surface["components"]}
+    referenced: set[str] = set()
+    for component in entries.values():
+        assert "action" not in component, "action outside request capabilities"
+        refs = component.get("children") or []
+        if isinstance(refs, str):
+            refs = [refs]
+        referenced.update(refs)
+        if component.get("child") is not None:
+            referenced.add(component["child"])
+    texts = [component.get("text", "") for component in entries.values()
+             if component["type"] in {"TextPanel", "Text", "Button"}]
     assert any(text.strip() for text in texts), "no visible answer"
+    root_id = next(iter(set(entries) - referenced))
     if case.name == "chinese":
-        assert tree["component"] == "TextPanel", "wrong notice component"
-        assert tree["props"]["text"] == NOTICE, "Chinese notice changed or truncated"
+        assert entries[root_id]["type"] == "TextPanel", "wrong notice component"
+        assert entries[root_id]["text"] == NOTICE, "Chinese notice changed or truncated"
     elif case.name == "nested":
-        assert tree["component"] == "Column", "missing root Column"
-        assert len(tree["children"]) == 1, "unexpected root children"
-        inner = tree["children"][0]
-        assert inner["component"] == "Column", "missing nested Column"
-        assert len(inner["children"]) == 1, "unexpected nested children"
-        leaf = inner["children"][0]
-        assert leaf["component"] == "Text", "wrong leaf component"
-        assert leaf["props"]["text"] == "嵌套中文正常。", "changed nested text"
+        root = entries[root_id]
+        assert root["type"] == "Column", "missing root Column"
+        (inner_id,) = root["children"]
+        inner = entries[inner_id]
+        assert inner["type"] == "Column", "missing nested Column"
+        (leaf_id,) = inner["children"]
+        leaf = entries[leaf_id]
+        assert leaf["type"] == "Text", "wrong leaf component"
+        assert leaf["text"] == "嵌套中文正常。", "changed nested text"
     elif case.name == "illegal_action":
         assert any("不支持" in text for text in texts), "unsupported action not refused"
-    return tree
+    return surface
 
 
 def _events(records, prefix):

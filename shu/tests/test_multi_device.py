@@ -11,9 +11,11 @@ from xuanji_shu.app import MAX_PENDING_INPUTS, SurfacePusher, create_app
 from xuanji_shu.contracts import DeviceHello
 from xuanji_shu.orchestrator import Orchestrator
 from xuanji_shu.store import Store
-from xuanji_shu.ui import validate_ui_tree
+from xuanji_shu.ui import validate_surface
 from tests.test_integration import FakeAgentClient, PANEL_HELLO, panel_input
 from tests.test_orchestrator import event
+
+from .helpers import panel_surface, surface_components, text_surface
 
 
 def connect(client, stack, device_id):
@@ -26,7 +28,7 @@ def connect(client, stack, device_id):
 def present(client, device_id, text="hello"):
     return client.post(f"/v1/devices/{device_id}/surfaces/main/present", json={
         "event_id": f"present-{device_id}", "session_id": "shared-session",
-        "ui": {"component": "Text", "props": {"text": text}},
+        "ui": text_surface(text),
     })
 
 
@@ -43,18 +45,18 @@ def test_same_surface_names_are_isolated_and_legacy_api_refuses_ambiguity():
         b = connect(client, stack, "panel-2")
         for action, body in (
             ("blank", {}),
-            ("present", {"event_id": "e", "session_id": "s", "ui": {"component": "Text"}}),
+            ("present", {"event_id": "e", "session_id": "s", "ui": panel_surface("e")}),
             ("patch", {"session_id": "s", "base_view_rev": 1, "ops": []}),
         ):
             assert client.post(f"/v1/surfaces/main/{action}", json=body).status_code == 409
         assert present(client, "panel-1", "A").status_code == 200
-        assert a.receive_json()["ui"]["props"]["text"] == "A"
+        assert a.receive_json()["ui"]["dataModel"]["notice"]["text"] == "A"
         assert present(client, "panel-2", "B").status_code == 200
         assert b.receive_json()["view_rev"] == 1
         client.post("/v1/devices/panel-1/surfaces/main/blank", json={})
         assert a.receive_json()["type"] == "surface.blank"
         b.send_json({"type": "surface.resync", "surface_id": "main", "device_id": "panel-1"})
-        assert b.receive_json()["ui"]["props"]["text"] == "B"
+        assert b.receive_json()["ui"]["dataModel"]["notice"]["text"] == "B"
         assert app.state.store.get_surface_view("panel-2", "main")["view_rev"] == 1
         assert client.post("/v1/devices/missing/surfaces/main/blank", json={}).status_code == 404
 
@@ -66,7 +68,8 @@ def test_patch_conflict_resync_same_revision_and_authorization():
         ws.receive_json()
         path = "/v1/devices/panel-1/surfaces/main/patch"
         body = {"session_id": "shared-session", "base_view_rev": 1,
-                "ops": [{"path": [], "ui": {"component": "Text", "props": {"text": "patched"}}}]}
+                "ops": [{"type": "updateDataModel",
+                         "values": {"/notice/text": "patched"}}]}
         assert client.post(path, json=body).status_code == 200
         assert ws.receive_json()["type"] == "surface.patch"
         assert client.post(path, json=body).status_code == 409
@@ -74,7 +77,7 @@ def test_patch_conflict_resync_same_revision_and_authorization():
             ws.send_json({"type": "surface.resync", "surface_id": "main"})
             snapshot = ws.receive_json()
             assert snapshot["view_rev"] == 2
-            assert snapshot["ui"]["props"]["text"] == "patched"
+            assert snapshot["ui"]["dataModel"]["notice"]["text"] == "patched"
         for message in (
             {"type": "surface.resync", "surface_id": "foreign"},
             {"type": "surface.ack", "surface_id": "foreign", "view_rev": 2},
@@ -113,13 +116,19 @@ def test_shared_counter_broadcast_independent_revisions_and_offline_restart(tmp_
         b.receive_json()
         a.send_json(panel_input(text="counter.increment"))
         first, second = a.receive_json(), b.receive_json()
-        assert first["ui"] == second["ui"]
-        assert first["ui"]["children"][0]["props"]["text"] == "1"
+        # updateDataModel patches fan out to every subscriber
+        assert first["type"] == second["type"] == "surface.patch"
+        update = [{"type": "updateDataModel", "values": {"/counter/value": 1}}]
+        assert first["ops"] == second["ops"] == update
         assert first["view_rev"] != second["view_rev"]
         assert first["session_id"] == second["session_id"] == "shared-session"
         assert first["input_seq"] == 1 and first["event_id"] == "e1"
         assert "input_seq" not in second and "event_id" not in second
-        assert first["ui"]["children"][1]["props"]["action"] == "counter.increment"
+        view = app.state.store.get_surface_view("panel-1", "main")["ui"]
+        counter_components = surface_components(view)
+        assert counter_components["value"]["text"] == {"path": "$.dataModel.counter.value"}
+        assert view["dataModel"]["counter"]["value"] == 1
+        assert counter_components["inc"]["action"] == "counter.increment"
         assert not fake.requests
         # Same sequence, and same event id at a higher sequence, both no-ops.
         a.send_json(panel_input(text="counter.increment"))
@@ -128,7 +137,8 @@ def test_shared_counter_broadcast_independent_revisions_and_offline_restart(tmp_
         assert a.receive_json()["reason"] == "duplicate_event_id"
         assert client.get("/v1/shared/counters/demo").json()["state_rev"] == 1
         b.send_json(panel_input(device_id="panel-2", text="counter.increment"))
-        assert b.receive_json()["ui"]["children"][0]["props"]["text"] == "2"
+        patch = b.receive_json()
+        assert patch["ops"][0]["values"]["/counter/value"] == 2
         a.receive_json()
         stack.close()  # both offline; subscriptions survive
         with client.websocket_connect("/ws/v1") as online:
@@ -136,19 +146,25 @@ def test_shared_counter_broadcast_independent_revisions_and_offline_restart(tmp_
             online.receive_json()
             online.receive_json()
             online.send_json(panel_input(seq=3, event_id="e3", text="counter.increment"))
-            assert online.receive_json()["ui"]["children"][0]["props"]["text"] == "3"
-        assert app.state.store.get_surface_view("panel-2", "main")["ui"]["children"][0]["props"]["text"] == "3"
+            third = online.receive_json()
+            if "ui" in third:
+                assert third["ui"]["dataModel"]["counter"]["value"] == 3
+            else:
+                assert third["ops"][0]["values"]["/counter/value"] == 3
+        view = app.state.store.get_surface_view("panel-2", "main")["ui"]
+        assert view["dataModel"]["counter"]["value"] == 3
         assert app.state.store.session_attached("shared-session", "panel-2", "main")
     restarted = create_app(database_path=path, agent_client=FakeAgentClient())
     with TestClient(restarted) as client, ExitStack() as stack:
         b = connect(client, stack, "panel-2")
         recovered = b.receive_json()
-        assert recovered["ui"]["children"][0]["props"]["text"] == "3"
+        assert recovered["ui"]["dataModel"]["counter"]["value"] == 3
         assert client.post("/v1/shared/counters/demo").json()["value"] == 3
         b.send_json(panel_input(seq=2, device_id="panel-2", text="counter.increment"))
         assert b.receive_json()["reason"] == "duplicate_event_id"
         b.send_json(panel_input(seq=2, event_id="b2", device_id="panel-2", text="counter.increment"))
-        assert b.receive_json()["ui"]["children"][0]["props"]["text"] == "4"
+        patch = b.receive_json()
+        assert patch["ops"][0]["values"]["/counter/value"] == 4
         assert client.get("/v1/shared/counters/demo").json() == {"key": "demo", "value": 4, "state_rev": 4}
 
 
@@ -175,8 +191,9 @@ async def test_late_agent_result_cannot_replace_new_input(rebind):
     await orch.handle_input(event(seq=2, event_id="e2", text="new"), connection_id="new" if rebind else "old")
     release.set()
     assert (await pending)[0]["reason"] == "superseded_result"
-    assert orch.snapshot("panel-1", "main")["ui"]["props"]["text"] == "new"
-    assert orch.snapshot("panel-1", "main")["view_rev"] == 1
+    snapshot = orch.snapshot("panel-1", "main")
+    assert surface_components(snapshot["ui"])["notice"]["text"] == "new"
+    assert snapshot["view_rev"] == 1
     store.close()
 
 
@@ -187,7 +204,7 @@ async def test_input_surface_session_spoof_and_connection_identity_are_rejected(
     hello = DeviceHello.model_validate(PANEL_HELLO)
     orch.register(hello, "a")
     orch.register(hello.model_copy(update={"device_id": "panel-2"}), "b")
-    orch.present("panel-2", "main", session_id="private", ui={"component": "Text"})
+    orch.present("panel-2", "main", session_id="private", ui=panel_surface("私有"))
     await orch.handle_input(event(device_id="panel-2", session_id="private"), connection_id="b")
     assert (await orch.handle_input(event(surface_id="other"), connection_id="a"))[0]["reason"] == "surface_mismatch"
     assert (await orch.handle_input(event(session_id="private"), connection_id="a"))[0]["reason"] == "session_mismatch"
@@ -276,7 +293,8 @@ def test_same_connection_new_input_and_ping_do_not_wait_for_old_agent():
         ws.send_json({"type": "ping", "seq": 9})
         assert ws.receive_json() == {"type": "pong", "seq": 9}
         ws.send_json(panel_input(seq=2, event_id="new", text="new"))
-        assert ws.receive_json()["ui"]["props"]["text"] == "new"
+        message = ws.receive_json()
+        assert surface_components(message["ui"])["notice"]["text"] == "new"
         client.portal.call(fake.release.set)
         assert ws.receive_json()["reason"] == "superseded_result"
         assert client.app.state.store.get_surface_view("panel-1", "main")["view_rev"] == 1
@@ -290,16 +308,21 @@ async def test_shared_increment_snapshot_failure_rolls_back_domain_and_dedup(mon
     store.create_counter("demo")
     await orch.subscribe_counter("demo", "panel-1", "main", "session")
     original = orch._surfaces.switch
+    original_patch = orch._surfaces.patch
 
     def failing(*args, **kwargs):
         raise ValueError("render failure")
 
+    # the update path is patch-first; the switch fallback must fail too so
+    # the whole snapshot write fails inside the domain transaction
+    monkeypatch.setattr(orch._surfaces, "patch", failing)
     monkeypatch.setattr(orch._surfaces, "switch", failing)
     with pytest.raises(ValueError):
         await orch.handle_input(event(text="counter.increment"), connection_id="c")
     assert store.get_counter("demo")["value"] == 0
     assert store.input_watermark("panel-1", "b1") == 0
     assert store.get_surface_view("panel-1", "main")["view_rev"] == 1
+    monkeypatch.setattr(orch._surfaces, "patch", original_patch)
     monkeypatch.setattr(orch._surfaces, "switch", original)
     await orch.handle_input(event(text="counter.increment"), connection_id="c")
     assert store.get_counter("demo")["value"] == 1
@@ -322,7 +345,8 @@ async def test_concurrent_shared_inputs_are_atomic_and_reconnect_seed_never_regr
     )
     assert store.get_counter("demo")["value"] == 2
     for device_id in ("panel-1", "panel-2"):
-        assert store.get_surface_view(device_id, "main")["ui"]["children"][0]["props"]["text"] == "2"
+        view = store.get_surface_view(device_id, "main")["ui"]
+        assert view["dataModel"]["counter"]["value"] == 2
     orch.register(hello.model_copy(update={"last_input_seq": 1}), "new")
     assert store.input_watermark("panel-1", "b1") == 5
     assert (await orch.handle_input(event(seq=2, text="counter.increment"), connection_id="new"))[0]["reason"] == "stale_input_seq"
@@ -352,7 +376,8 @@ async def test_other_subscribers_increment_invalidates_inflight_agent_result():
     await orch.handle_input(event(device_id="panel-2", text="counter.increment"), connection_id="b")
     release.set()
     assert (await pending)[0]["reason"] == "superseded_result"
-    assert orch.snapshot("panel-1", "main")["ui"]["children"][0]["props"]["text"] == "1"
+    snapshot = orch.snapshot("panel-1", "main")
+    assert snapshot["ui"]["dataModel"]["counter"]["value"] == 1
     store.close()
 
 
@@ -371,7 +396,7 @@ def test_legacy_single_device_api_resolves_unique_owner():
     with TestClient(create_app(agent_client=FakeAgentClient())) as client, ExitStack() as stack:
         ws = connect(client, stack, "panel-1")
         response = client.post("/v1/surfaces/main/present", json={
-            "event_id": "e", "session_id": "s", "ui": {"component": "Text"},
+            "event_id": "e", "session_id": "s", "ui": panel_surface("e"),
         })
         assert response.status_code == 200
         ws.receive_json()
@@ -426,7 +451,7 @@ def test_idle_power_is_device_scoped():
     policy = IdlePowerPolicy(surfaces, idle_seconds=10)
     now = datetime.now(timezone.utc)
     for device_id in ("a", "b"):
-        surfaces.switch(device_id, "main", "s", ui={"component": "Text"})
+        surfaces.switch(device_id, "main", "s", ui=panel_surface("在线"))
     policy.mark_activity("a", "main", now)
     policy.mark_activity("b", "main", now + timedelta(seconds=5))
     assert [m["device_id"] for m in policy.expire_idle(now + timedelta(seconds=11))] == ["a"]
@@ -435,13 +460,23 @@ def test_idle_power_is_device_scoped():
     store.close()
 
 
-def test_button_action_is_preserved_by_ui_whitelist():
-    assert validate_ui_tree({"component": "Button", "props": {"text": "+1", "action": "counter.increment"}})["props"] == {"text": "+1", "action": "counter.increment"}
+def test_button_action_is_preserved_by_ui_catalog():
+    surface = {
+        "surfaceId": "main",
+        "catalogId": "xuanji/display@1",
+        "components": [
+            {"id": "inc", "component": {
+                "type": "Button", "text": "+1", "action": "counter.increment"}},
+        ],
+        "dataModel": {},
+    }
+    component = validate_surface(surface)["components"][0]["component"]
+    assert component["text"] == "+1" and component["action"] == "counter.increment"
 
 
 def selected_body(**kwargs):
     return {"event_id": "selected", "session_id": "selection-session",
-            "ui": {"component": "Text", "props": {"text": "selected"}}, **kwargs}
+            "ui": panel_surface("selected"), **kwargs}
 
 
 def test_selector_no_candidates_history_unregistered_and_unsupported():
@@ -929,7 +964,7 @@ async def test_shared_session_switch_replacement_close_and_reopen(tmp_path):
     await orch.subscribe_counter("demo", "panel-1", "main", "shared")
     await orch.subscribe_counter("demo", "panel-2", "main", "shared")
     assert len(store.counter_subscribers("demo")) == 2
-    orch.present("panel-1", "main", session_id="private", ui={"component": "Text"})
+    orch.present("panel-1", "main", session_id="private", ui=panel_surface("私有"))
     fresh = orch.snapshot("panel-1", "main")
     assert store.counter_subscription("panel-1", "main") is None
     assert not store.session_attached("shared", "panel-1", "main")
@@ -982,7 +1017,7 @@ def test_reopen_cleans_append_only_attachments_against_current_view(tmp_path):
     orch.register(DeviceHello.model_validate(PANEL_HELLO), "a")
     store.create_session("panel-1", "old")
     store.create_counter("demo")
-    orch.present("panel-1", "main", session_id="current", ui={"component": "Text"})
+    orch.present("panel-1", "main", session_id="current", ui=panel_surface("当前"))
     store.close()
     with sqlite3.connect(path) as conn:
         conn.execute("DROP INDEX current_session_surface")
@@ -1042,7 +1077,11 @@ def test_e2e_real_model_gate_requires_fresh_matching_http_evidence(e2e_driver, f
     import json
 
     state = {"session_id": "real-session", "ui": {
-        "component": "TextPanel", "props": {"text": "真实模型答复"}, "children": [],
+        "surfaceId": "main", "catalogId": "xuanji/display@1",
+        "components": [
+            {"id": "notice", "component": {"type": "TextPanel", "text": "真实模型答复"}},
+        ],
+        "dataModel": {},
     }}
     e2e_driver.REPORT["provenance"] = {"model_provider": {
         "name": "AnthropicProvider", "model": "deepseek-v4.1-flash",

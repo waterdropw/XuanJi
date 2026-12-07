@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from xuanji_shu.app import create_app
 from xuanji_shu.artifacts import ArtifactStore
 from xuanji_shu.contracts import AgentDecision, AgentRequest, ArtifactRequest
-from xuanji_shu.ui import validate_device_ui_tree
+from xuanji_shu.ui import validate_surface
 
 PAGE_HTML = "<!DOCTYPE html><html><body><h1>璇玑 G1 页面</h1></body></html>"
 
@@ -87,7 +87,6 @@ def test_publish_rejects_invalid_id_oversized_content(tmp_path: Path):
 def test_decision_accepts_artifact_request_reference():
     decision = AgentDecision(
         session_id="s1", run_id="r1", message="看这个",
-        ui_intent={"component": "TextPanel"},
         artifact_request=ArtifactRequest.model_validate({
             "artifact": {"artifact_id": "demo-page", "version": 1,
                          "integrity": "a" * 64},
@@ -110,28 +109,51 @@ def test_artifact_ref_rejects_non_sha_integrity_and_bad_slugs():
         ArtifactRequest.model_validate(make(artifact_id="../evil"))
 
 
-def test_device_ui_tree_accepts_pageview_and_rejects_bad_src():
+def test_device_surface_accepts_pageview_and_rejects_bad_src():
     good = {
-        "component": "Column",
-        "children": [
-            {"component": "Text", "props": {"text": "页面"}, "children": []},
-            {"component": "PageView",
-             "props": {"src": "http://10.0.2.2:8000/artifacts/demo/v1"},
-             "children": []},
+        "surfaceId": "main",
+        "catalogId": "xuanji/display@1",
+        "components": [
+            {"id": "root", "component": {"type": "Column", "children": ["t", "p"]}},
+            {"id": "t", "component": {"type": "Text", "text": "页面"}},
+            {"id": "p", "component": {
+                "type": "PageView", "src": "http://10.0.2.2:8000/artifacts/demo/v1"}},
         ],
     }
-    assert validate_device_ui_tree(good)["children"][1]["props"]["src"].startswith("http://")
+    components = {entry["id"]: entry["component"]
+                  for entry in validate_surface(good)["components"]}
+    assert components["p"]["src"].startswith("http://")
+
+    def surface_with(component: dict) -> dict:
+        return {
+            "surfaceId": "main",
+            "catalogId": "xuanji/display@1",
+            "components": [{"id": "x", "component": component}],
+            "dataModel": {},
+        }
 
     for bad in [
-        {"component": "PageView", "props": {"src": "javascript:alert(1)"}, "children": []},
-        {"component": "PageView", "props": {"src": "data:text/html,<b>x</b>"}, "children": []},
-        {"component": "PageView", "props": {}, "children": []},
-        {"component": "PageView", "props": {"src": "https://x"},
-         "children": [{"component": "Text", "props": {"text": "in"}, "children": []}]},
-        {"component": "Text", "props": {"src": "https://evil"}, "children": []},
+        {"type": "PageView", "src": "javascript:alert(1)"},
+        {"type": "PageView", "src": "data:text/html,<b>x</b>"},
+        {"type": "PageView"},
+        {"type": "Text", "src": "https://evil"},
     ]:
         with pytest.raises(ValueError):
-            validate_device_ui_tree(bad)
+            validate_surface(surface_with(bad))
+
+
+def test_device_surface_rejects_childless_pageview_with_children():
+    bad = {
+        "surfaceId": "main",
+        "catalogId": "xuanji/display@1",
+        "components": [
+            {"id": "p", "component": {"type": "PageView", "src": "https://x",
+                                      "children": ["t"]}},
+            {"id": "t", "component": {"type": "Text", "text": "in"}},
+        ],
+    }
+    with pytest.raises(ValueError):
+        validate_surface(bad)
 
 
 # -- 端到端编排链路 ------------------------------------------------------------
@@ -166,7 +188,7 @@ class ArtifactAgent:
             artifact = self._artifact
         return AgentDecision(
             session_id=request.session_id, run_id=request.run_id,
-            message="生成完成", ui_intent={"component": "TextPanel"},
+            message="生成完成", surface=None,
             artifact_request={"artifact": artifact},
         )
 
@@ -196,11 +218,11 @@ def test_artifact_decision_switches_to_pageview_with_url(tmp_path: Path):
             reply = ws.receive_json()
     assert reply["type"] == "surface.switch"
     assert reply["display"] == "on"
-    column = reply["ui"]
-    assert column["component"] == "Column"
-    page_node = column["children"][1]
-    assert page_node["component"] == "PageView"
-    assert page_node["props"]["src"] == "http://testserver/artifacts/demo-page/v1"
+    # 生成页自身承载内容：不再叠加壳层文本摘要。
+    components = {entry["id"]: entry["component"] for entry in reply["ui"]["components"]}
+    page = components["page"]
+    assert page["type"] == "PageView"
+    assert page["src"] == "http://testserver/artifacts/demo-page/v1"
 
 
 def test_artifact_content_endpoint_serves_page_with_integrity_header(tmp_path: Path):
@@ -253,8 +275,9 @@ def test_unresolvable_artifact_degrades_to_notice_page(tmp_path: Path):
             ws.send_json(panel_input())
             reply = ws.receive_json()
     assert reply["type"] == "surface.switch"
-    assert reply["ui"]["component"] == "TextPanel"
-    assert "页面资源暂不可用" in reply["ui"]["props"]["text"]
+    notice = {entry["id"]: entry["component"] for entry in reply["ui"]["components"]}["notice"]
+    assert notice["type"] == "TextPanel"
+    assert "页面资源暂不可用" in notice["text"]
 
 
 def test_artifact_disabled_store_degrades_to_notice_page(tmp_path: Path):
@@ -266,8 +289,50 @@ def test_artifact_disabled_store_degrades_to_notice_page(tmp_path: Path):
             ws.receive_json()
             ws.send_json(panel_input())
             reply = ws.receive_json()
-    assert reply["ui"]["component"] == "TextPanel"
-    assert "页面资源暂不可用" in reply["ui"]["props"]["text"]
+    notice = {entry["id"]: entry["component"] for entry in reply["ui"]["components"]}["notice"]
+    assert notice["type"] == "TextPanel"
+    assert "页面资源暂不可用" in notice["text"]
+
+
+def test_enforce_quota_never_evicts_protected_artifacts(tmp_path: Path):
+    import time
+
+    store = ArtifactStore(tmp_path / "artifacts")
+    store.publish("threejs-engine", "e")
+    time.sleep(0.002)
+    store.publish("page-a", "a" * 100)
+    time.sleep(0.002)
+    store.publish("page-a", "b" * 100)
+
+    result = store.enforce_quota(150, protected_ids=["threejs-engine"])
+    # Protected engine survives; the oldest unprotected version is evicted.
+    assert store.resolve("threejs-engine", 1)["content"] == b"e"
+    assert store.resolve("page-a", 2)["content"] == b"b" * 100
+    with pytest.raises(ValueError):
+        store.resolve("page-a", 1)
+    assert result["versions"] == 1
+    assert result["protected_versions"] == 1
+    assert result["protected_bytes"] == 1
+
+
+def test_protected_artifacts_can_leave_the_store_over_quota(tmp_path: Path):
+    store = ArtifactStore(tmp_path / "artifacts")
+    store.publish("threejs-engine", "x" * 100)
+    store.publish("page-a", "y" * 100)
+
+    result = store.enforce_quota(50, protected_ids=("threejs-engine",))
+    # The engine alone exceeds the quota and is still retained.
+    assert store.latest("threejs-engine") is not None
+    assert store.total_size_bytes() >= 100
+    assert result["protected_bytes"] == 100
+
+
+def test_enforce_quota_without_protection_can_evict_the_engine(tmp_path: Path):
+    store = ArtifactStore(tmp_path / "artifacts")
+    store.publish("threejs-engine", "x" * 100)
+    result = store.enforce_quota(10)
+    assert store.latest("threejs-engine") is None
+    assert result["versions"] == 1
 
 
 def test_publish_endpoint_validates_payload(tmp_path: Path):
