@@ -1,6 +1,6 @@
 # 硬件选型与适配评估
 
-> 本表汇总璇玑OS 候选硬件的完整评估。璇玑软件栈的硬性前提：**主线 Linux 内核 + Buildroot、Mesa 开源 GPU 驱动（v3d / panfrost / panthor / lima）、WPE WebKit + Cog 运行于 DRM/KMS 直出**。依赖 GPU 私有驱动或无通用 GPU 的平台一律降级/排除。
+> 本表汇总璇玑OS 候选硬件的完整评估。璇玑软件栈的硬性前提：**主线 Linux 内核 + Buildroot、Mesa GPU 驱动（v3d / panfrost / panthor / lima）、WPE WebKit + Cog 运行于 DRM/KMS 直出**。依赖专有 GPU 驱动或无通用 GPU 的平台一律降级/排除。
 >
 > 价格调研时间：**2026-12-01**。标注「实查」的为 AmeriDroid / Adafruit / Milk-V 官网等渠道实时查询价；标注「参考」的为国内渠道（官方店/京东/淘宝）行情价，未实时核验。**2025 年底起的 DRAM 涨价周期使 SBC 全线溢价，USD→CNY 按 ≈7.2 折算**。
 
@@ -35,7 +35,7 @@
 | 25 | ODROID-N2+ 4G（Hardkernel） | S922X / Mali-G52 / panfrost | 4G | **$167.95 ≈ ¥1210** | AmeriDroid 实查 | ⚠️ 同 #16 |
 | 26 | ODROID-M1S Kit（Hardkernel） | RK3568 / Mali-G52 / panfrost | 4G | **$179.95 ≈ ¥1300**（含壳/电源/eMMC） | AmeriDroid 实查 | ✅ 开箱即用工业套件，裸板性价比不如 ROCK 3B |
 | 27 | Raspberry Pi 4B 8G（树莓派） | BCM2711 / VideoCore Ⅵ / v3d | 8G | **$190 ≈ ¥1370** | Adafruit 实查 | ✅ 同 #18，当前溢价严重 |
-| 28 | NVIDIA Jetson Orin Nano Super | Orin / Ampere / 私有+开源 KMS | 8G | **$249 ≈ ¥1790** | NVIDIA 官方 MSRP | ⚠️ 性能天花板但私有栈与 Buildroot/Mesa 策略相悖 |
+| 28 | NVIDIA Jetson Orin Nano Super | Orin / Ampere / 专有 KMS | 8G | **$249 ≈ ¥1790** | NVIDIA 官方 MSRP | ⚠️ 性能天花板但专有栈与 Buildroot/Mesa 策略相悖 |
 | 29 | SE5-16 算能 AI 盒子（BM1684X） | BM1684X / 无通用 GPU | 16G | ¥3,000+ | 参考 | ❌ TPU 盒子，无主线 DRM |
 | 30 | Milk-V Pioneer（算能） | SG2042 RISC-V 服务器 | 128G | ¥8,000+ | 参考 | ❌ 定位不符 |
 

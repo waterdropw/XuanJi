@@ -51,7 +51,7 @@
 - 不是通用桌面或浏览器发行版——单用途系统，砍掉一切与“展示 + 播放”无关的层
 - 不是 Agent 框架——不引入长期记忆、多 Agent 编排；生成实现可替换，枢只消费版本化制品
 - 不是视频流方案——三维与交互在端侧 WebGL 实时渲染，不用像素流模拟
-- 不追求无限硬件兼容——只支持主线内核 + Mesa 开源 GPU 驱动的板卡
+- 不追求无限硬件兼容——只支持主线内核 + Mesa GPU 驱动的板卡
 
 ### 与 Agent 的关系
 
@@ -166,7 +166,7 @@ make run        # 等价于 ./scripts/run-qemu.sh
 
 > 排名原则：树莓派仅保留成本最低的 Pi 4B（Pi 5 受内存涨价溢价暂不入榜）；Orange Pi 5（RK3588S）为性能/性价比最优的顺位递补项。
 
-> 选型硬性前提：主线内核 + Mesa 开源 GPU 驱动（v3d/panfrost/panthor/lima）。跨平台由 `cog-supervisor` 依 `renderD*` 驱动自适应软/硬渲染。屏幕接入：成品 HDMI+USB 触摸屏各板即插即用；嵌入式 DSI 贴合屏仅 Pi 系/RK3566 可行，Orange Pi Zero 3 无 DSI 接口（详见[硬件选型](docs/hardware-compat.md#屏幕接入评估)）。
+> 选型硬性前提：主线内核 + Mesa GPU 驱动（v3d/panfrost/panthor/lima）。跨平台由 `cog-supervisor` 依 `renderD*` 驱动自适应软/硬渲染。屏幕接入：成品 HDMI+USB 触摸屏各板即插即用；嵌入式 DSI 贴合屏仅 Pi 系/RK3566 可行，Orange Pi Zero 3 无 DSI 接口（详见[硬件选型](docs/hardware-compat.md#屏幕接入评估)）。
 
 ## 📚 文档
 

@@ -67,8 +67,13 @@ def create_app(runtime: AgentRuntime | None = None) -> FastAPI:
         request: Request, exc: AgentUnavailable
     ) -> JSONResponse:
         # A configured provider that fails is reported as an explicit
-        # service-unavailable answer, never disguised as a decision.
-        return JSONResponse(status_code=503, content={"detail": str(exc)})
+        # service-unavailable answer, never disguised as a decision. The
+        # structured ``agent_error`` code lets callers classify the
+        # degradation without parsing ``detail``.
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc), "agent_error": exc.code},
+        )
 
     @app.get("/health")
     async def health() -> dict:

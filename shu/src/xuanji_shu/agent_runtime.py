@@ -37,7 +37,14 @@ import time
 from typing import Protocol
 
 from .artifact_publisher import ArtifactPublishError, ArtifactPublisher
-from .contracts import AgentDecision, AgentRequest, ArtifactRef, ArtifactRequest
+from .contracts import (
+    AGENT_ERROR_CODES,
+    AgentDecision,
+    AgentRequest,
+    ArtifactRef,
+    ArtifactRequest,
+    DECISION_PRODUCTS,
+)
 from .demo_page import (
     DEMO_PAGE_ARTIFACT_ID,
     DEMO_PAGE_HTML,
@@ -53,7 +60,20 @@ logger = logging.getLogger(__name__)
 
 
 class AgentUnavailable(Exception):
-    """No usable agent decision could be obtained from the worker."""
+    """No usable agent decision could be obtained from the worker.
+
+    ``code`` is the structured degradation reason (timeout / model_quota /
+    unreachable / invalid_response / contract_mismatch /
+    / capability_unavailable). The Shu side uses it to classify the fallback
+    UI and metrics instead of guessing from the message text. Callers that
+    raise without a code get ``invalid_response`` as the safe default.
+    """
+
+    def __init__(self, message: str, *, code: str = "invalid_response") -> None:
+        super().__init__(message)
+        if code not in AGENT_ERROR_CODES:
+            raise ValueError(f"unknown agent error code: {code!r}")
+        self.code = code
 
 
 class DecisionProvider(Protocol):
@@ -104,9 +124,11 @@ class AgentRuntime:
     async def decide(self, request: AgentRequest) -> AgentDecision:
         if self._provider is None:
             started = time.monotonic()
-            return await self._offline_decision(request, started)
+            decision = await self._offline_decision(request, started)
+            validate_negotiation(decision, request)
+            return decision
         try:
-            return await self._provider.decide(request)
+            decision = await self._provider.decide(request)
         except Exception as exc:
             # Log only the provider class and exception class names:
             # provider exceptions and request bodies may embed API keys
@@ -117,9 +139,13 @@ class AgentRuntime:
                 type(self._provider).__name__,
                 type(exc).__name__,
             )
+            code = getattr(exc, "code", None)
             raise AgentUnavailable(
-                "agent provider failed; no decision is available"
+                "agent provider failed; no decision is available",
+                code=code if code in AGENT_ERROR_CODES else "unreachable",
             ) from exc
+        validate_negotiation(decision, request)
+        return decision
 
     async def _offline_decision(
         self, request: AgentRequest, started: float,
@@ -309,3 +335,55 @@ def fallback_decision(request: AgentRequest) -> AgentDecision:
         message=request.text,
         surface=None,
     )
+
+
+def products_of(decision: AgentDecision) -> set[str]:
+    """The decision products actually present in the decision payload."""
+    products = {"ui_intent"}  # 基线层：message 总在（纯文本也是产物）
+    for name in ("action_request", "artifact_request", "presentation_request"):
+        if getattr(decision, name) is not None:
+            products.add(name)
+    return products
+
+
+def validate_negotiation(decision: AgentDecision, request: AgentRequest) -> None:
+    """Capability negotiation check.
+
+    A decision may only use product types the Shu side declared on the
+    request; a declared ``decision_profile`` must itself stay inside the
+    negotiated set and cover the products actually present. Violations are
+    contract breaches — one explicit ``AgentUnavailable`` with the
+    ``capability_unavailable`` / ``contract_mismatch`` code, never a
+    partially-consumed decision.
+    """
+    if decision.contract_ver != request.contract_ver:
+        raise AgentUnavailable(
+            f"decision contract_ver {decision.contract_ver} != requested "
+            f"{request.contract_ver}",
+            code="contract_mismatch",
+        )
+    capabilities = set(request.agent_capabilities)
+    present = products_of(decision)
+    undeclared = present - capabilities
+    if undeclared:
+        raise AgentUnavailable(
+            "decision uses products outside the negotiated capabilities: "
+            + ", ".join(sorted(undeclared)),
+            code="capability_unavailable",
+        )
+    if decision.decision_profile is not None:
+        profile = set(decision.decision_profile)
+        overreach = profile - capabilities
+        if overreach:
+            raise AgentUnavailable(
+                "decision_profile declares products outside the negotiated "
+                "capabilities: " + ", ".join(sorted(overreach)),
+                code="capability_unavailable",
+            )
+        unaccounted = present - profile
+        if unaccounted:
+            raise AgentUnavailable(
+                "decision_profile does not cover products present in the "
+                "decision: " + ", ".join(sorted(unaccounted)),
+                code="invalid_response",
+            )

@@ -3,11 +3,41 @@
 All later tasks pass data through these Pydantic models only. Field shapes
 follow ``docs/session-surface-protocol.md``; the v0.1 messages in
 ``docs/ui-protocol.md`` are unchanged.
+
+Agent contract evolution: ``contract_ver`` + capability negotiation +
+``decision_profile`` bound the decision products a consumer may read — the
+products an agent implementation may emit are limited to the capabilities
+the Shu side declared on the request, so consumers never receive product
+types they do not understand.
 """
 
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+# 决策产物类型。枢只消费它声明过能力的产物；能力协商是产物集合的
+# 唯一扩展机制，不引入第二套消息形态。
+DECISION_PRODUCTS = {
+    "ui_intent": "surface",          # 基线层：白名单组件树（含纯文本）
+    "action_request": "action_request",
+    "artifact_request": "artifact_request",
+    "presentation_request": "presentation_request",
+}
+
+# 基线能力集：message + ui_intent。presentation_request 未被枢消费，
+# 能力集里不宣告；扩展能力通过协商逐项加入，不改协议形态。
+DEFAULT_AGENT_CAPABILITIES = ["ui_intent", "action_request", "artifact_request"]
+
+# 结构化降级错误码：枢按 code 分类展示降级 UI 与指标，不再从异常
+# 文本猜测原因。
+AGENT_ERROR_CODES = {
+    "timeout": "agent worker or model gateway timed out",
+    "model_quota": "model provider quota/auth failure (HTTP 429/403)",
+    "unreachable": "agent worker or model provider unreachable",
+    "invalid_response": "response was not a valid, conformant decision",
+    "contract_mismatch": "decision contract version or identity mismatch",
+    "capability_unavailable": "decision uses products the Shu side did not negotiate",
+}
 
 
 class DeviceHello(BaseModel):
@@ -57,7 +87,10 @@ class AgentRequest(BaseModel):
     device_id: str
     text: str
     contract_ver: int = Field(default=1, ge=1)
-    agent_capabilities: list[str] = []
+    # 未显式声明时默认基线能力集（向后兼容：既有调用方不传字段即
+    # 获得基线档）；显式传空列表表示该调用方不消费任何决策产物。
+    agent_capabilities: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_AGENT_CAPABILITIES))
     allowed_tools: list[str] = []
     ui_catalog: list[str] = ["TextPanel", "Column", "Text", "Button"]
     # 多轮场景编辑轻路线：同一 session 上一轮已上屏的 scene_spec 基线
@@ -71,6 +104,9 @@ class AgentDecision(BaseModel):
     session_id: str
     run_id: str
     contract_ver: int = Field(default=1, ge=1)
+    # 本次决策使用的产物集合（能力协商的回应侧）：None 表示未声明，
+    # 枢按实际产物字段推导后仍受 agent_capabilities 约束。
+    decision_profile: list[str] | None = None
     message: str
     # A2UI v1.0 内联 surface payload（docs/display-composition.md §8）：
     # components 扁平邻接表 + dataModel，由 ui.validate_surface 按

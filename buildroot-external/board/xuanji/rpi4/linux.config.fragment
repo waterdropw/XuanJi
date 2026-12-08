@@ -22,3 +22,29 @@ CONFIG_DEVTMPFS_MOUNT=y
 # 只有 I2S SoC 接口）——多媒体（M2+）与系统提示音的底座
 CONFIG_SND_BCM2835=y
 
+# HDMI IPS 触摸屏：显示走 vc4 HDMI（上面 DRM_VC4），触摸信号经屏体
+# 自带的 USB 控制器（成品 HDMI+USB 触摸屏普遍如此）上报。主线
+# arm64 defconfig 没有 HID 核心链路（只有孤立的 HID_MULTITOUCH=m，
+# 依赖缺失形同虚设），成品屏最主流的 USB HID multitouch（eGalax/
+# Goodix/FT5 等控制器）全部由 HID 层驱动，此处显式补齐并内置（=y）：
+CONFIG_HID_SUPPORT=y
+CONFIG_HID=y
+CONFIG_USB_HID=y
+CONFIG_HID_GENERIC=y
+CONFIG_HID_MULTITOUCH=y
+# VL805 PCIe xHCI（BCM2711 板载 USB3 主控）：xhci-pci 无 prompt、
+# default y，但被 USB_XHCI_PCI_RENESAS 依赖钳制（RENESAS=m 时上限
+# 也是 m）——故 RENESAS 一并 =y，才能保证 xhci-pci 内置、USB2/3 口
+# 无模块加载即可枚举触摸控制器
+CONFIG_USB_XHCI_PCI_RENESAS=y
+
+# I2C 触摸芯片（部分屏体把触摸直连 GPIO I2C 而非 USB）：主流控制器
+# 内置化，配合 I2C_BCM2835（defconfig 为 =m，改为 =y 消除加载顺序
+# 依赖；I2C_CHARDEV 供用户态 i2cdetect 诊断）
+CONFIG_I2C=y
+CONFIG_I2C_CHARDEV=y
+CONFIG_I2C_BCM2835=y
+CONFIG_TOUCHSCREEN_GOODIX=y
+CONFIG_TOUCHSCREEN_EDT_FT5X06=y
+CONFIG_TOUCHSCREEN_ATMEL_MXT=y
+

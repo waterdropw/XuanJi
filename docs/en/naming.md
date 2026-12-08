@@ -19,7 +19,7 @@ Disambiguation: this is **not Dimensity (天玑) — it is the pivot of the Big 
 The deliverable is not just device firmware, but the complete capability set of "device-side runtime + edge hub + cloud services + fleet management", supporting multiple product form factors. The device-side system is the platform's sharpest differentiator — "not an App solution, but a minimal operating system purpose-built for Web rendering".
 
 ```
-XuanJi Platform                    ← external positioning, commercial narrative
+XuanJi Platform                    ← external positioning, product narrative
 ├── XuanJi OS                      ← device-side minimal system (Buildroot + WPE + Cog)
 ├── XuanJi Shu                     ← edge hub (home/store/campus gateway)
 └── XuanJi Chen                    ← cloud services (management, delivery, AI, OTA)

@@ -1,0 +1,146 @@
+# 璇玑OS 镜像发布 CI
+#
+# 触发：推送 xuanji-v* tag（或手动 workflow_dispatch）。构建树莓派 4B 与
+# QEMU 两份镜像，压缩校验后附到 GitHub Release。
+#
+# 大文件分发约定（不进 git 仓库）：
+#   * GitHub Release asset 是独立存储，单文件上限 2GB，免费不限总量
+#   * sdcard.img 经 xz -9 压缩（ext4 全零空洞压缩率高，600MB → ~150MB）
+#   * SHA256SUMS 随发，用户侧 sha256sum -c 校验后 dd 烧录
+#   * kernel.config 与 provenance 信息（commit/Buildroot 版本/内核版本）
+#     一并上传，保证镜像可复现溯源
+#
+# 注意：GitHub 托管 runner 为 4 核 16GB，WebKit 链接峰值 3-4GB/任务，
+# JOBS=3~4 是安全值；全量首编约 2.5-3 小时，timeout 放宽到 300 分钟。
+
+name: release-image
+
+on:
+  push:
+    tags: ["xuanji-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-rpi4:
+    name: rpi4 sdcard.img
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      # Buildroot 下载缓存（bind mount 上的 buildroot/dl，跨次构建复用，
+      # WPE/Mesa/内核等大包占首编时间的大头）
+      - name: Cache Buildroot downloads
+        uses: actions/cache@v4
+        with:
+          path: buildroot/dl
+          key: br2-dl-v1
+          restore-keys: br2-dl-
+
+      - name: Build rpi4 image
+        run: |
+          JOBS=4 OUTPUT_VOLUME=xuanji-output-rpi4 ./scripts/docker-build.sh '
+            make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external \
+                 BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=4 \
+                 xuanji_rpi4_defconfig &&
+            make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external \
+                 BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=4 -j4 all &&
+            mkdir -p /work/release &&
+            cp /output/images/sdcard.img /work/release/ &&
+            cp /output/build/linux-*/.config /work/release/kernel.config'
+
+      - name: Compress and checksum
+        run: |
+          cd release
+          xz -9 -T0 sdcard.img
+          sha256sum sdcard.img.xz kernel.config > SHA256SUMS
+
+      - name: Collect provenance
+        run: |
+          BUILDROOT_VER=$(grep -oP 'BUILDROOT_VERSION\s*:?=\s*\K[0-9.]+' Makefile | head -1)
+          KERNEL_VER=$(grep -oP 'CUSTOM_VERSION_VALUE="\K[0-9.]+' \
+            buildroot-external/configs/xuanji_rpi4_defconfig)
+          {
+            echo "### 构建信息（Raspberry Pi 4B）"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 源码提交 | \`$GITHUB_SHA\` |"
+            echo "| Buildroot | $BUILDROOT_VER |"
+            echo "| 内核 | $KERNEL_VER |"
+            echo "| 镜像 | \`sdcard.img.xz\`（FAT32 boot + ext4 只读 rootfs） |"
+            echo ""
+            echo "烧录：\`xzcat sdcard.img.xz | sudo dd of=/dev/sdX bs=4M status=progress\`"
+            echo "校验：\`sha256sum -c SHA256SUMS\`"
+          } > release-notes-rpi4.md
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            release/sdcard.img.xz
+            release/SHA256SUMS
+            release/kernel.config
+          body_path: release-notes-rpi4.md
+
+  build-qemu:
+    name: QEMU aarch64 image
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Buildroot downloads
+        uses: actions/cache@v4
+        with:
+          path: buildroot/dl
+          key: br2-dl-v1
+          restore-keys: br2-dl-
+
+      - name: Build QEMU image
+        run: |
+          JOBS=4 OUTPUT_VOLUME=xuanji-output ./scripts/docker-build.sh '
+            make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external \
+                 BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=4 \
+                 xuanji_qemu_aarch64_defconfig &&
+            make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external \
+                 BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=4 -j4 all &&
+            mkdir -p /work/release &&
+            cp /output/images/Image /output/images/rootfs.ext2 /work/release/'
+
+      - name: Compress and checksum
+        run: |
+          cd release
+          tar -cf - Image rootfs.ext2 | xz -9 -T0 > xuanji-qemu-image.tar.xz
+          sha256sum xuanji-qemu-image.tar.xz > SHA256SUMS
+
+      - name: Collect provenance
+        run: |
+          BUILDROOT_VER=$(grep -oP 'BUILDROOT_VERSION\s*:?=\s*\K[0-9.]+' Makefile | head -1)
+          KERNEL_VER=$(grep -oP 'CUSTOM_VERSION_VALUE="\K[0-9.]+' \
+            buildroot-external/configs/xuanji_qemu_aarch64_defconfig)
+          {
+            echo "### 构建信息（QEMU aarch64 virt）"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 源码提交 | \`$GITHUB_SHA\` |"
+            echo "| Buildroot | $BUILDROOT_VER |"
+            echo "| 内核 | $KERNEL_VER |"
+            echo ""
+            echo "运行：解包后 \`./scripts/run-qemu.sh <镜像目录>\`（QEMU 6.2+，TCG 即可引导）"
+            echo "校验：\`sha256sum -c SHA256SUMS\`"
+          } > release-notes-qemu.md
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            release/xuanji-qemu-image.tar.xz
+            release/SHA256SUMS
+          body_path: release-notes-qemu.md

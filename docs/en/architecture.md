@@ -113,7 +113,7 @@ An immutable image eliminates "the system breaking", not "a process crashing":
 
 ### License Compliance
 
-Buildroot's output ships with `legal-info` (per-package license lists and source archives); before commercial release you must run `make legal-info` and keep the records: WPE (BSD/LGPL), glibc (LGPL), fonts (their own licenses), libav (GPL — note the impact of GPL copyleft on how the image is distributed). Image signing and secure boot (U-Boot verifying the kernel) are listed as M3+ evaluation items and do not block earlier milestones.
+Buildroot's output ships with `legal-info` (per-package license lists and source archives); when preparing a release image, run `make legal-info` and keep the records: WPE (BSD/LGPL), glibc (LGPL), fonts (their own licenses), libav (GPL — note the impact of GPL copyleft on how the image is distributed). Image signing and secure boot (U-Boot verifying the kernel) are listed as M3+ evaluation items and do not block earlier milestones.
 
 ---
 

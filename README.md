@@ -51,7 +51,7 @@ Real captures from the **full QEMU pipeline** (rendered on-device by WPE WebKit)
 - Not a general-purpose desktop or browser distribution — a single-purpose system; every layer unrelated to "presentation + playback" is cut
 - Not an Agent framework — no long-term memory or multi-agent orchestration; generation implementations are replaceable and the hub consumes versioned artifacts only
 - Not a video-streaming approach — 3D and interaction render locally via WebGL, not simulated with pixel streams
-- Not unlimited hardware compatibility — only boards with a mainline kernel and Mesa open-source GPU drivers
+- Not unlimited hardware compatibility — only boards with a mainline kernel and Mesa GPU drivers
 
 ### Relationship with agents
 
@@ -166,7 +166,7 @@ On a Cortex-A-class SoC (e.g. RK3568):
 
 > Ranking principles: keep only the cheapest Pi 4B among Raspberry Pis (the Pi 5 is excluded for now due to the memory-price premium); Orange Pi 5 (RK3588S) is the first alternate as the best performance/performance-per-yuan option.
 
-> Hard prerequisites for selection: mainline kernel + Mesa open-source GPU drivers (v3d/panfrost/panthor/lima). Cross-platform soft/hard rendering adaptation is handled by `cog-supervisor` based on the `renderD*` driver. Screen hookup: off-the-shelf HDMI + USB touchscreens are plug-and-play on all boards; embedded DSI laminated panels are only feasible on the Pi series / RK3566 — the Orange Pi Zero 3 has no DSI interface (see [Hardware Selection](docs/en/hardware-compat.md#screen-access-assessment)).
+> Hard prerequisites for selection: mainline kernel + Mesa GPU drivers (v3d/panfrost/panthor/lima). Cross-platform soft/hard rendering adaptation is handled by `cog-supervisor` based on the `renderD*` driver. Screen hookup: off-the-shelf HDMI + USB touchscreens are plug-and-play on all boards; embedded DSI laminated panels are only feasible on the Pi series / RK3566 — the Orange Pi Zero 3 has no DSI interface (see [Hardware Selection](docs/en/hardware-compat.md#screen-access-assessment)).
 
 ## 📚 Documentation
 

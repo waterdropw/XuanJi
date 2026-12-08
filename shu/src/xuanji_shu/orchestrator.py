@@ -21,7 +21,13 @@ from collections.abc import Awaitable, Callable
 
 from .agent_runtime import AgentUnavailable
 from .artifacts import ArtifactStore
-from .contracts import AgentDecision, AgentRequest, DeviceHello, InputEvent
+from .contracts import (
+    DEFAULT_AGENT_CAPABILITIES,
+    AgentDecision,
+    AgentRequest,
+    DeviceHello,
+    InputEvent,
+)
 from .metrics import metrics
 from .registry import DeviceRegistry
 from .store import Store
@@ -207,6 +213,9 @@ class Orchestrator:
             # G1：向 agent 声明页面生成能力，模型可返回 artifact_request；
             # 是否真正生成页面由 agent 侧模型决定，枢只消费版本化制品引用
             allowed_tools=["page.render"],
+            # 能力协商：枢宣告可消费的决策产物集合；决策超出该集合时被
+            # agent 侧拒为 capability_unavailable
+            agent_capabilities=DEFAULT_AGENT_CAPABILITIES,
         )
         start = time.monotonic()
         try:
@@ -218,13 +227,16 @@ class Orchestrator:
             duration = time.monotonic() - start
             metrics.observe("xuanji_agent_decision_duration_seconds", duration)
             metrics.inc("xuanji_agent_decisions_total", status="error")
+            # 结构化错误码：按 code 分类记录，降级 UI 与运维告警不再从
+            # 异常文本猜原因。
+            metrics.inc("xuanji_agent_error_total", reason=exc.code)
             if not self._result_current(event, connection_id, initial_rev):
                 return [self._rejection(event, "superseded_result")]
             # Only the exception class name is logged: AgentUnavailable
             # messages may embed URLs or request fragments.
             logger.error(
-                "agent decision failed with %s; showing the error UI",
-                type(exc).__name__,
+                "agent decision failed with %s (code=%s); showing the error UI",
+                type(exc).__name__, exc.code,
             )
             return [self._notice(event, session_id, AGENT_ERROR_UI_TEXT)]
         if not self._result_current(event, connection_id, initial_rev):

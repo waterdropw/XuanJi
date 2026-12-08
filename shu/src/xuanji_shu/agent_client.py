@@ -87,33 +87,50 @@ class AgentClient:
                     f"{self._base_url}/v1/agent/decide",
                     json=request.model_dump(),
                 )
-        except (TimeoutError, httpx.HTTPError, httpx.InvalidURL) as exc:
+        except TimeoutError as exc:
+            logger.error("agent worker request timed out")
+            raise AgentUnavailable(
+                "agent worker request timed out", code="timeout"
+            ) from exc
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # ``InvalidURL`` is not an ``HTTPError`` subclass, but a
             # misconfigured base URL is the same degradation for the
             # caller: one explicit AgentUnavailable, never a raw httpx
             # exception escaping the boundary.
             logger.error("agent worker request failed with %s", type(exc).__name__)
-            raise AgentUnavailable("agent worker unreachable") from exc
-        if response.status_code != 200:
             raise AgentUnavailable(
-                f"agent worker returned HTTP {response.status_code}"
+                "agent worker unreachable", code="unreachable"
+            ) from exc
+        if response.status_code != 200:
+            if response.status_code in (429, 403):
+                raise AgentUnavailable(
+                    f"agent worker returned HTTP {response.status_code}",
+                    code="model_quota",
+                )
+            raise AgentUnavailable(
+                f"agent worker returned HTTP {response.status_code}",
+                code="unreachable",
             )
         try:
             payload = response.json()
         except ValueError as exc:
-            raise AgentUnavailable("agent worker returned invalid JSON") from exc
+            raise AgentUnavailable(
+                "agent worker returned invalid JSON", code="invalid_response"
+            ) from exc
         try:
             decision = AgentDecision.model_validate(payload)
         except ValidationError as exc:
             raise AgentUnavailable(
-                "agent decision failed AgentDecision validation"
+                "agent decision failed AgentDecision validation",
+                code="invalid_response",
             ) from exc
         if (
             decision.session_id != request.session_id
             or decision.run_id != request.run_id
         ):
             raise AgentUnavailable(
-                "agent decision does not belong to the originating request"
+                "agent decision does not belong to the originating request",
+                code="contract_mismatch",
             )
         return decision
 

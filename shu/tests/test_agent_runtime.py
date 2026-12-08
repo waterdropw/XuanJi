@@ -328,7 +328,7 @@ async def test_client_total_deadline_and_external_cancel_propagate(external_canc
         logs = "\n".join(record.getMessage() for record in caplog.records)
         assert "private-user-text" not in logs
         if not external_cancel:
-            assert "agent worker request failed with TimeoutError" in logs
+            assert "agent worker request timed out" in logs
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

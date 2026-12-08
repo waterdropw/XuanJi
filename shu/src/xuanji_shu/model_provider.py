@@ -314,7 +314,8 @@ def _validated_decision(payload: Any, request: AgentRequest) -> AgentDecision:
         logger.error("model decision rejected by AgentDecision schema: %s",
                      str(exc).replace("\n", " ")[:200])
         raise AgentUnavailable(
-            "model decision failed AgentDecision validation"
+            "model decision failed AgentDecision validation",
+            code="invalid_response",
         ) from exc
     if (
         decision.session_id != request.session_id
@@ -324,7 +325,8 @@ def _validated_decision(payload: Any, request: AgentRequest) -> AgentDecision:
                      "session=%r run=%r", decision.session_id, decision.run_id,
                      request.session_id, request.run_id)
         raise AgentUnavailable(
-            "model decision does not belong to the originating request"
+            "model decision does not belong to the originating request",
+            code="contract_mismatch",
         )
     try:
         if decision.surface is not None:
@@ -333,7 +335,8 @@ def _validated_decision(payload: Any, request: AgentRequest) -> AgentDecision:
         logger.error("model decision surface not catalog-conformant: %s",
                      str(exc)[:200])
         raise AgentUnavailable(
-            "model decision surface is not catalog-conformant"
+            "model decision surface is not catalog-conformant",
+            code="invalid_response",
         ) from exc
     return decision
 
@@ -467,7 +470,9 @@ class _ModelProvider:
         # Atomic on the serving loop: no await between admission and increment.
         # No semaphore waiters, retries, or unbounded admission queue.
         if self._in_flight >= self.max_concurrency:
-            raise AgentUnavailable("model provider concurrency limit reached")
+            raise AgentUnavailable(
+                "model provider concurrency limit reached", code="model_quota"
+            )
         self._in_flight += 1
         started = time.monotonic()
         try:
@@ -481,7 +486,9 @@ class _ModelProvider:
                 "model provider %s request failed with %s",
                 type(self).__name__, type(exc).__name__,
             )
-            raise AgentUnavailable("model provider unreachable") from exc
+            raise AgentUnavailable(
+                "model provider unreachable", code="unreachable"
+            ) from exc
         except AgentUnavailable:
             self._record_provenance(
                 request, started, outcome="error",
@@ -501,6 +508,11 @@ class _ModelProvider:
     ) -> Any:
         try:
             response = await self._client.post(url, json=payload, headers=headers)
+        except TimeoutError as exc:
+            logger.error("model provider %s request timed out", type(self).__name__)
+            raise AgentUnavailable(
+                "model provider request timed out", code="timeout"
+            ) from exc
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # Class names only: transport exceptions can embed URLs and
             # request bodies must never reach the logs.
@@ -509,7 +521,9 @@ class _ModelProvider:
                 type(self).__name__,
                 type(exc).__name__,
             )
-            raise AgentUnavailable("model provider unreachable") from exc
+            raise AgentUnavailable(
+                "model provider unreachable", code="unreachable"
+            ) from exc
         if response.status_code != 200:
             # Status-only evidence: the dual-QEMU acceptance verifies a real
             # provider failure from this line. Never log the endpoint,
@@ -518,15 +532,23 @@ class _ModelProvider:
                 "model provider %s request failed with HTTP%s",
                 type(self).__name__, response.status_code,
             )
+            if response.status_code in (429, 403):
+                raise AgentUnavailable(
+                    f"model provider returned HTTP {response.status_code}",
+                    code="model_quota",
+                )
             raise AgentUnavailable(
-                f"model provider returned HTTP {response.status_code}"
+                f"model provider returned HTTP {response.status_code}",
+                code="unreachable",
             )
         try:
             return response.json()
         except ValueError as exc:
             logger.error("model provider response is not valid JSON: %s",
                          str(exc)[:200])
-            raise AgentUnavailable("model provider returned invalid JSON") from exc
+            raise AgentUnavailable(
+                "model provider returned invalid JSON", code="invalid_response"
+            ) from exc
 
     def _truncated(self, request: AgentRequest) -> None:
         # Distinguish a real HTTP 200 token-limit stop from unreachable/429
@@ -537,7 +559,9 @@ class _ModelProvider:
             "session_id": request.session_id, "run_id": request.run_id,
             "http_status": 200, "reason": "output_truncated",
         }, sort_keys=True))
-        raise AgentUnavailable("model provider response was truncated")
+        raise AgentUnavailable(
+            "model provider response was truncated", code="invalid_response"
+        )
 
     async def _decision(
         self, payload: Any, request: AgentRequest, started: float, *,
@@ -822,10 +846,15 @@ class AnthropicProvider(_ModelProvider):
             if not isinstance(content, list):
                 logger.error("anthropic response has no content list; keys=%s",
                              sorted(body.keys()) if isinstance(body, dict) else type(body).__name__)
-                raise AgentUnavailable("anthropic response has no content list")
+                raise AgentUnavailable(
+                    "anthropic response has no content list", code="invalid_response"
+                )
             if any(not isinstance(block, dict) for block in content):
                 logger.error("anthropic response has malformed content blocks")
-                raise AgentUnavailable("anthropic response has malformed content")
+                raise AgentUnavailable(
+                    "anthropic response has malformed content",
+                    code="invalid_response",
+                )
             decisions = [
                 block for block in content
                 if block.get("type") == "tool_use"
@@ -857,7 +886,9 @@ class AnthropicProvider(_ModelProvider):
                 ]
                 continue
             raise AgentUnavailable(
-                "anthropic response must contain exactly one emit_decision tool_use block"
+                "anthropic response must contain exactly one "
+                "emit_decision tool_use block after a corrective retry",
+                code="invalid_response",
             )
         return await self._decision(
             decisions[0].get("input"), request, started,
@@ -919,20 +950,30 @@ class OpenAICompatibleProvider(_ModelProvider):
         )
         choices = body.get("choices") if isinstance(body, dict) else None
         if not isinstance(choices, list) or not choices:
-            raise AgentUnavailable("openai-compatible response has no choices")
+            raise AgentUnavailable(
+                "openai-compatible response has no choices",
+                code="invalid_response",
+            )
         if len(choices) != 1 or not isinstance(choices[0], dict):
-            raise AgentUnavailable("openai-compatible response has ambiguous choices")
+            raise AgentUnavailable(
+                "openai-compatible response has ambiguous choices",
+                code="invalid_response",
+            )
         if choices[0].get("finish_reason") == "length":
             self._truncated(request)
         message = choices[0].get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
-            raise AgentUnavailable("openai-compatible response has no content")
+            raise AgentUnavailable(
+                "openai-compatible response has no content",
+                code="invalid_response",
+            )
         try:
             decision_payload = json.loads(content)
         except ValueError as exc:
             raise AgentUnavailable(
-                "openai-compatible response content is not valid JSON"
+                "openai-compatible response content is not valid JSON",
+                code="invalid_response",
             ) from exc
         return await self._decision(
             decision_payload, request, started,

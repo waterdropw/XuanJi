@@ -229,7 +229,7 @@ Principle: **one primary and one backup per layer, and never a third unless abso
 |---|---|---|
 | Edge media server | **MediaMTX** | Single binary; RTSP/SRT/WebRTC/LL-HLS conversion out of the box |
 | Transcoding pipeline | **GStreamer** | Same plugin system as the device side; complete MPP/VA-API/NVENC hardware codecs |
-| Cloud SFU (if WebRTC is enabled) | **LiveKit** | The best-engineered open-source SFU; the Pixel Streaming signaling layer is a reference, not a dependency |
+| Cloud SFU (if WebRTC is enabled) | **LiveKit** | The best-engineered SFU available; the Pixel Streaming signaling layer is a reference, not a dependency |
 | Device-side playback | LL-HLS with **hls.js** (MSE) | WebRTC waits until hardware decode on real devices is ready |
 
 ### Inference Runtime (W3–W6)

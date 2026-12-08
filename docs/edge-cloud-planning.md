@@ -232,7 +232,7 @@ KWS tiny 模型（sherpa-onnx KWS / openWakeWord，几百 KB）占单核 5–10%
 |---|---|---|
 | 边缘媒体服务器 | **MediaMTX** | 单二进制，RTSP/SRT/WebRTC/LL-HLS 互转开箱即用 |
 | 转码 pipeline | **GStreamer** | 与端侧同一套插件体系，MPP/VA-API/NVENC 硬编齐全 |
-| 云端 SFU（若开 WebRTC） | **LiveKit** | 工程化最好的开源 SFU；Pixel Streaming 信令层作参考不作依赖 |
+| 云端 SFU（若开 WebRTC） | **LiveKit** | 工程化成熟度最高的 SFU；Pixel Streaming 信令层作参考不作依赖 |
 | 端侧播放 | LL-HLS 用 **hls.js**（MSE） | WebRTC 留到真机硬解就绪 |
 
 ### 推理运行时（W3–W6）

@@ -2,7 +2,7 @@
 
 > Language: English translation of the [Chinese original](../hardware-compat.md) — the Chinese docs under `docs/` are primary for local development.
 
-> This table consolidates the full evaluation of candidate hardware for XuanJi OS. Hard prerequisites of the XuanJi software stack: **mainline Linux kernel + Buildroot, Mesa open-source GPU drivers (v3d / panfrost / panthor / lima), and WPE WebKit + Cog running with DRM/KMS direct output**. Platforms depending on proprietary GPU drivers or lacking a general-purpose GPU are downgraded/excluded outright.
+> This table consolidates the full evaluation of candidate hardware for XuanJi OS. Hard prerequisites of the XuanJi software stack: **mainline Linux kernel + Buildroot, Mesa GPU drivers (v3d / panfrost / panthor / lima), and WPE WebKit + Cog running with DRM/KMS direct output**. Platforms depending on proprietary GPU drivers or lacking a general-purpose GPU are downgraded/excluded outright.
 >
 > Price research date: **2026-12-01**. Items marked "live-checked" are real-time prices queried from AmeriDroid / Adafruit / Milk-V official sites and similar channels; items marked "reference" are market prices from domestic (CN) channels (official stores / JD / Taobao), not verified in real time. **The DRAM price-up cycle since late 2025 has put the entire SBC market at a premium; USD→CNY converted at ≈7.2**.
 
@@ -37,7 +37,7 @@
 | 25 | ODROID-N2+ 4G (Hardkernel) | S922X / Mali-G52 / panfrost | 4G | **$167.95 ≈ ¥1210** | AmeriDroid, live-checked | ⚠️ Same as #16 |
 | 26 | ODROID-M1S Kit (Hardkernel) | RK3568 / Mali-G52 / panfrost | 4G | **$179.95 ≈ ¥1300** (incl. case/power/eMMC) | AmeriDroid, live-checked | ✅ Out-of-the-box industrial kit; bare-board value is worse than ROCK 3B |
 | 27 | Raspberry Pi 4B 8G (Raspberry Pi) | BCM2711 / VideoCore Ⅵ / v3d | 8G | **$190 ≈ ¥1370** | Adafruit, live-checked | ✅ Same as #18, currently heavily overpriced |
-| 28 | NVIDIA Jetson Orin Nano Super | Orin / Ampere / proprietary + open-source KMS | 8G | **$249 ≈ ¥1790** | NVIDIA official MSRP | ⚠️ Performance ceiling, but the proprietary stack conflicts with the Buildroot/Mesa strategy |
+| 28 | NVIDIA Jetson Orin Nano Super | Orin / Ampere / proprietary KMS | 8G | **$249 ≈ ¥1790** | NVIDIA official MSRP | ⚠️ Performance ceiling, but the proprietary stack conflicts with the Buildroot/Mesa strategy |
 | 29 | SE5-16 Sophgo AI box (BM1684X) | BM1684X / no general-purpose GPU | 16G | ¥3,000+ | Reference | ❌ TPU box, no mainline DRM |
 | 30 | Milk-V Pioneer (Sophgo) | SG2042 RISC-V server | 128G | ¥8,000+ | Reference | ❌ Positioning mismatch |
 
@@ -80,7 +80,7 @@ XuanJi uses DRM/KMS direct output; screen access comes in two routes:
 | Orange Pi Zero 3 (H618) | ✅ | ❌ No DSI interface | USB touch only | The only demerit: cannot direct-drive embedded touch panels |
 
 **Impact on selection**:
-- With **off-the-shelf HDMI capacitive touchscreens (with USB touch)** — the mainstream form factor for commercial signage/control panels — the Top 5 ranking is unchanged.
+- With **off-the-shelf HDMI capacitive touchscreens (with USB touch)** — the mainstream form factor for signage/control panels — the Top 5 ranking is unchanged.
 - For **embedded laminated panels (DSI direct drive)**: the Orange Pi Zero 3 is out, the Orange Pi 3B (RK3566) becomes the best in that tier, and the Raspberry Pi series (official panel) needs zero bring-up.
 - For **multi-screen on a single board**: RK3588 is a significant plus.
 

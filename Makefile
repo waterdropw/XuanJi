@@ -26,9 +26,13 @@ $(BUILDROOT_DIR)/.config: | buildroot
 # 树莓派 4B 目标（M2：真机点亮）——Docker 构建，独立 output 卷（与 QEMU 产物隔离）
 # 产物：镜像输出卷内 /output/images/sdcard.img（FAT32 boot + ext4 只读 rootfs，dd 到 SD 卡即用）
 # 说明：QEMU 与 rpi4 各自独立构建目录/卷，切换目标不会互相冲掉已编产物
+# 注意：defconfig 与 all 必须两步——卷内无 .config 时 make 一次解析
+# "defconfig all" 会因 all 先于配置生成而报 "Please configure Buildroot first"
 build-rpi4:
 	OUTPUT_VOLUME=xuanji-output-rpi4 ./scripts/docker-build.sh \
-	  'make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=16 -j16 xuanji_rpi4_defconfig all > /work/build-rpi4.log 2>&1; echo "exit=$$?"; tail -3 /work/build-rpi4.log; ls -la /output/images/'
+	  'make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=16 xuanji_rpi4_defconfig && \
+	   make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=16 -j16 all > /work/build-rpi4.log 2>&1; \
+	   echo "exit=$$?"; tail -3 /work/build-rpi4.log; ls -la /output/images/'
 
 run: build
 	./scripts/run-qemu.sh
