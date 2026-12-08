@@ -181,15 +181,20 @@ Schema、Evolution Guide 与多家厂商 renderer/背书），原"生态快速�
 - 现行 `surface.patch`/共享计数的 2D 侧更新统一到 A2UI `updateDataModel`
   （JSON Pointer 绑定），与[页面实时数据链路](page-data-feed.md)的 2D 数据
   路径合一。
-- renderer 选型：面向 WPE 的**最小自实现**（按 v1.0 JSON 规范，basic catalog
-  子集，JSON 推理格式起步；`@a2ui/lit` vendored 为备选评估——Three.js
-  vendored 先例已验证端侧自包含制品路径）。
-- **官方 SDK 集成路线（2026-12-07 补充）**：枢侧手写的提示词注入与 surface
-  校验是官方 Agent SDK（PyPI `a2ui-agent-sdk`：catalog 协商、skill 生成、
-  模型输出编译为 wire-stable 消息、live surface validation）职责的最小子集，
-  演进方向是枢侧 agent worker 直接引入官方 Python SDK；端侧则评估
-  `@a2ui/web_core` 预构建为无依赖单文件 ESM（同 `threejs-engine` 的
-  vendored + sha256 锁定 + 版本化制品模式）替换壳页手写状态管理。
+- renderer 选型（**2026-12-08 更新：官方 SDK 路线已落地**）：`@a2ui/web_core
+  0.17.0` + `@a2ui/lit 0.17.0` + basic catalog v1 预构建为无依赖单文件 ESM
+  （529KB，`web_runtime/a2ui/renderer.esm.min.js`），同 `threejs-engine` 的
+  vendored + sha256 锁定 + 版本化制品模式（lockfile sha256 / npm tarball SRI /
+  上游 commit 三重 provenance 锚）；壳页手写 renderer 与状态管理退役。
+- **官方 SDK 集成路线（2026-12-08 更新）**：端侧官方渲染器链路 P0–P3 已
+  落地——P0 制品化（docker 内可复现构建 + provenance 三重锚 + 契约单测）、
+  P1 壳→页 `page.a2ui` 下行（session/`view_rev` 校验 + 体积上限）、P2 页→枢
+  `xuanji-page-action` 上行（action 名词法 + Action Broker 允许列表）、P3
+  e2e `a2ui_sdk_case`（官方 eval fixture 经 SDK 直渲，schema 校验零错误、
+  零降级；Book Now 触控剩 click 合成断点——QEMU mouse 注入不合成 click，
+  真机触摸屏 touch 路径不受影响，待 QEMU 9.1+ virtio-multitouch 或 guest
+  uinput 触摸注入）。枢侧引入官方 Python SDK（catalog 协商、skill 生成、
+  模型输出编译为 wire-stable 消息）仍为演进方向。
 - **2D+3D 同链路（2026-12-07 补充）**：`Scene3D` 注册为 A2UI catalog 自定义
   宿主组件，仿官方 `catalog-vegachart` 先例（catalog 组件渲染复杂 spec：
   载荷 = scene_spec / 受信模板制品引用，渲染 = 三维场景模板可信代码）。

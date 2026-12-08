@@ -340,23 +340,78 @@ test('PageView markers relay only whitelisted iframe messages with a monotonic s
   const marker = (data, source = frame.contentWindow) => h.emit('message', { source, data });
   marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PAGE_READY' });
   marker({ type: 'xuanji-page-marker', marker: 'XUANJI_CONTROL:explode:10,20,30,40' });
-  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PART:cap:320,180' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_A2UI_ERRORS:0' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_A2UI_PICK:100,-20,120,40' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_A2UI_PICK_MISS' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_A2UI_PICK:1,2,3,4' });
   // 非法来源/类型/语法/长度一律忽略。
   marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PICK:core' }, {});
   marker({ type: 'other', marker: 'XUANJI_PICK:core' });
   marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PICK:' });
   marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PART:cap:1' });
   marker({ type: 'xuanji-page-marker', marker: 'X' + 'A'.repeat(200) });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_A2UI_ERRORS:-1' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_A2UI_PICK:1,2,3' });
+  marker({ type: 'xuanji-page-marker', marker: 'XUANJI_A2UI_PICK:x,y,w,h' });
   const snapshot = h.snapshot();
   assert.deepEqual(snapshot.page_markers, [
     { seq: 1, marker: 'XUANJI_PAGE_READY' },
     { seq: 2, marker: 'XUANJI_CONTROL:explode:10,20,30,40' },
-    { seq: 3, marker: 'XUANJI_PART:cap:320,180' }]);
-  assert.equal(snapshot.marker_seq, 3);
+    { seq: 3, marker: 'XUANJI_A2UI_ERRORS:0' },
+    { seq: 4, marker: 'XUANJI_A2UI_PICK:100,-20,120,40' },
+    { seq: 5, marker: 'XUANJI_A2UI_PICK_MISS' },
+    { seq: 6, marker: 'XUANJI_A2UI_PICK:1,2,3,4' }]);
+  assert.equal(snapshot.marker_seq, 6);
   // 灭屏/切换后旧 iframe 不再可注入。
   h.msg(blank(4)); h.paint();
   marker({ type: 'xuanji-page-marker', marker: 'XUANJI_PICK:core' });
-  assert.equal(h.snapshot().marker_seq, 3);
+  assert.equal(h.snapshot().marker_seq, 6);
+});
+test('page.a2ui relays official wire messages to the live PageView only', () => {
+  const h = active();
+  const page = { component: 'PageView',
+    props: { src: 'http://10.0.2.2:8000/artifacts/a2ui-host/v1' }, children: [] };
+  h.msg(sw(2, column(text('页面'), page)));
+  const frame = h.elements.get('surface').children[0].children[1];
+  const pushed = [];
+  frame.contentWindow.postMessage = (msg) => pushed.push(msg);
+  const push = (rev, session, messages, extra = {}) =>
+    h.msg({ type: 'page.a2ui', surface_id: 'main', session_id: session,
+            view_rev: rev, messages, ...extra });
+  const messages = [{ version: '1.0', createSurface: { surfaceId: 'main' } }];
+  // 过期 rev / 未来 rev / 异 session / 空消息 / 非数组 / 超限载荷：全部丢弃。
+  push(1, 's1', messages);
+  push(3, 's1', messages);
+  push(2, 's2', messages);
+  push(2, 's1', []);
+  push(2, 's1', 'x');
+  push(2, 's1', [{ oversized: 'B'.repeat(200000) }]);
+  assert.equal(pushed.length, 0);
+  push(2, 's1', messages);
+  assert.deepEqual(JSON.parse(JSON.stringify(pushed)),
+    [{ type: 'xuanji-page-a2ui', messages }]);
+});
+test('A2UI page actions relay as a2ui: input text with lexical validation', () => {
+  const h = active();
+  const page = { component: 'PageView',
+    props: { src: 'http://10.0.2.2:8000/artifacts/a2ui-host/v1' }, children: [] };
+  h.msg(sw(2, column(text('页面'), page)));
+  const frame = h.elements.get('surface').children[0].children[1];
+  const action = (data, source = frame.contentWindow) =>
+    h.emit('message', { source, data });
+  action({ type: 'xuanji-page-action', name: 'book_restaurant' });
+  assert.equal(h.messages('input.event').at(-1).text, 'a2ui:book_restaurant');
+  // 非法词法 / 超长 / 错误来源 / 未知类型：一律不上行。
+  const before = h.messages('input.event').length;
+  action({ type: 'xuanji-page-action', name: 'bad name!' });
+  action({ type: 'xuanji-page-action', name: 'x'.repeat(64) });
+  action({ type: 'xuanji-page-action', name: 'ok' }, {});
+  action({ type: 'other', name: 'ok' });
+  assert.equal(h.messages('input.event').length, before);
+  // 灭屏后旧 iframe 失效，action 不再上行。
+  h.msg(blank(3)); h.paint();
+  action({ type: 'xuanji-page-action', name: 'book_restaurant' });
+  assert.equal(h.messages('input.event').length, before);
 });
 test('root PageView enters full-screen page mode and leaves it on other trees', () => {
   const h = active();

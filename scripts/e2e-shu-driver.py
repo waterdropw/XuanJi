@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import time
 import urllib.error
 import urllib.parse
@@ -47,6 +48,10 @@ THREE_ONLY = os.environ.get("SHU_THREE_ONLY", "0") == "1"
 PAGE_GEN_ONLY = os.environ.get("SHU_PAGE_GEN_ONLY", "0") == "1"
 # G2 acceptance: one QEMU, generate a workbench page and then modify it.
 WORKBENCH_GEN = os.environ.get("SHU_WORKBENCH_GEN", "0") == "1"
+# 单 QEMU 完整链路：一台设备跑尽链路主干（独立链路/resync/baseline/soak/
+# 页面上屏/A2UI 官方载荷/three），跳过天然需要双屏的用例（共享计数器、
+# 随机路由双机分支、服务重启）。peer 为 None 时跨设备隔离断言自动省略。
+SINGLE_ONLY = os.environ.get("SHU_SINGLE_ONLY", "0") == "1"
 PAGE_REQUEST = os.environ.get("SHU_PAGE_REQUEST", (
     "生成一个三维能量核心展示页：深色实验室风格，发光核心与全息面板，"
     "支持拖动旋转和滚轮缩放"))
@@ -569,6 +574,31 @@ def source_module(relative_path, name):
     return module
 
 
+def source_package_module(relative_path, name, package="e2e_xuanji_shu"):
+    """Load a shu package module (relative imports allowed) without installing shu.
+
+    Same constraint as ``source_module``: the container has a bare python3.
+    A synthetic package whose ``__path__`` points at the checkout satisfies
+    relative imports (``from .ui import ...``); the loaded submodules must
+    stay dependency-free (ui.py, a2ui_compat.py are).
+    """
+    package_dir = ROOT / "shu" / "src" / "xuanji_shu"
+    path = package_dir / relative_path
+    require(path.is_file(),
+            f"missing source module: shu/src/xuanji_shu/{relative_path}")
+    if package not in sys.modules:
+        package_module = types.ModuleType(package)
+        package_module.__path__ = [str(package_dir)]
+        sys.modules[package] = package_module
+    spec = importlib.util.spec_from_file_location(f"{package}.{name}", path)
+    require(spec is not None and spec.loader is not None,
+            f"cannot load source module: {relative_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[f"{package}.{name}"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def colorful_ratio(shot):
     pixels = shot["crop"]
     colorful = 0
@@ -580,6 +610,13 @@ def colorful_ratio(shot):
 
 
 A2UI_CATALOG_ID = "xuanji/display@1"
+# 官方 eval 载荷（订餐卡片/列表，Apache-2.0，vendored 原文）：
+# shu/src/xuanji_shu/fixtures/a2ui/，provenance.json 锁定上游 commit 与哈希。
+A2UI_EVENT_MAP = {"book_restaurant": "counter.increment"}
+A2UI_FIXTURES = [
+    "restaurant_single_column_list_v1_0.json",
+    "restaurant_two_column_list_v1_0.json",
+]
 
 
 def a2ui(components, data_model=None):
@@ -1173,14 +1210,21 @@ class Qmp:
     def tap(self, x, y, width, height):
         # Exactly one down/up pair, never a grid of taps that may increment twice.
         require(0 <= x < width and 0 <= y < height, "tap outside screenshot")
+        # down/up 拆批 + 足够间隔：WebKit 的 click 合成需要 down/up 之间完成
+        # 完整事件循环（TCG 模拟下 guest 很慢，80ms 不够）；移动到目标、
+        # down、up 各自独立批次，间隔给足。up 后不立即移开指针（park 由
+        # 调用方在等完 click 证据后另行处理），避免 move 打断 click 合成。
+        pos = [("abs", "x", int(x * 32767 / width)), ("abs", "y", int(y * 32767 / height))]
         self.cmd("input-send-event", {"events": [
-            {"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / width)}},
-            {"type": "abs", "data": {"axis": "y", "value": int(y * 32767 / height)}},
-            {"type": "btn", "data": {"down": True, "button": "left"}},
+            {"type": t, "data": {"axis": a, "value": v}} for t, a, v in pos]})
+        time.sleep(0.1)
+        self.cmd("input-send-event", {"events": [
+            {"type": "btn", "data": {"down": True, "button": "left"}}]})
+        time.sleep(0.3)
+        self.cmd("input-send-event", {"events": [
             {"type": "btn", "data": {"down": False, "button": "left"}}]})
-        # Park the pointer outside the stable business crop after releasing it.
-        # Motion only: no second click/input action. Blank still checks every
-        # pixel, so a visible corner cursor must be fixed by the native layer.
+        time.sleep(0.2)
+        # 点击完成后 park 指针到屏幕外角（blank 检查要求光标不可见）。
         self.cmd("input-send-event", {"events": [
             {"type": "abs", "data": {"axis": "x", "value": 0}},
             {"type": "abs", "data": {"axis": "y", "value": 0}}]})
@@ -1746,6 +1790,8 @@ class Device:
 
 
 def unchanged(device, baseline, shot):
+    if device is None:  # 单机模式没有 peer，跨设备隔离断言不适用
+        return
     require(view(device) == baseline, f"cross-device DB mutation: {device.name}")
     device.ack(baseline["view_rev"], baseline["session_id"])
     device.qmp.stable_shot("isolation", same=shot)
@@ -1757,10 +1803,11 @@ def resync_check(device, peer):
     raster = device.rendered(before, "resync-before")
     cog = device.cog_identity()
     connection = device.status()["connection_id"]
-    peer_view = view(peer)
-    peer_raster = peer.rendered(peer_view, "resync-peer-before")
-    peer_cog = peer.cog_identity()
-    peer_connection = peer.status()["connection_id"]
+    if peer is not None:
+        peer_view = view(peer)
+        peer_raster = peer.rendered(peer_view, "resync-peer-before")
+        peer_cog = peer.cog_identity()
+        peer_connection = peer.status()["connection_id"]
     watermarks = rows("SELECT * FROM input_watermarks ORDER BY device_id, boot_id")
     diagnostic = device.guest()
     count = diagnostic.get("resync_count")
@@ -1802,9 +1849,10 @@ def resync_check(device, peer):
     require(completed(device.guest()), "late resync duplication or pending state")
     require(rows("SELECT * FROM input_watermarks ORDER BY device_id, boot_id") == watermarks,
             "debug resync tap leaked into business input")
-    unchanged(peer, peer_view, peer_raster)
-    require(peer.cog_identity() == peer_cog and peer.status()["connection_id"] == peer_connection,
-            "resync disturbed peer Cog or WS")
+    if peer is not None:
+        unchanged(peer, peer_view, peer_raster)
+        require(peer.cog_identity() == peer_cog and peer.status()["connection_id"] == peer_connection,
+                "resync disturbed peer Cog or WS")
     REPORT.setdefault("resync", []).append({
         "device_id": device.device_id, "view_rev": before["view_rev"],
         "resync_count_before": count, "resync_count_after": count + 1,
@@ -1827,7 +1875,10 @@ def agent_failure_evidence(offsets):
             require(os.fstat(stream.fileno()).st_size >= offset, "Agent evidence log truncated")
             stream.seek(offset)
             logs[name] = stream.read(65536).decode("utf-8", "replace")
-    provider = re.search(r"model provider (\w+) request failed with (\w+)", logs["agent.log"])
+    # 兼容两代日志格式：agent 服务的 "agent provider X failed with Y"（agent_runtime）
+    # 与枢侧 model_provider 的 "model provider X request failed with Y"。
+    provider = re.search(r"(?:agent|model) provider (\w+) (?:request )?failed with (\w+)",
+                         logs["agent.log"])
     response = re.search(r'POST /v1/agent/decide HTTP/1\.[01]" 503(?:\s|$)', logs["agent.log"])
     refused = "failed with AgentUnavailable; refusing to answer" in logs["agent.log"]
     controlled = "agent decision failed with AgentUnavailable; showing the error UI" in logs["shu.log"]
@@ -1915,8 +1966,8 @@ def classify_agent_response(device, state, operation, offsets):
 
 def independent_checks(device, peer):
     print(f"=== independent present/patch/touch/replay/blank: {device.name} ===", flush=True)
-    peer_view = view(peer)
-    peer_shot = peer.rendered(peer_view, "peer-baseline")
+    peer_view = view(peer) if peer is not None else None
+    peer_shot = peer.rendered(peer_view, "peer-baseline") if peer is not None else None
     before_present = device.rendered(view(device), "present-before")
     message = device.present("", ui=counter_surface(
         f"{device.name} PRESENT 1111111111111111"))
@@ -1944,12 +1995,13 @@ def independent_checks(device, peer):
     seq = rows("SELECT input_seq FROM input_watermarks WHERE device_id=? AND boot_id=?",
                (device.device_id, device.boot_id))
     old_seq = seq[0]["input_seq"] if seq else 0
+    ui_before_touch = view(device)["ui"]
     agent_offsets = agent_log_offsets()
     device.qmp.tap(patched["width"] // 2, patched["height"] // 2,
                    patched["width"], patched["height"])
     agent_view = wait_for("touch through real Agent", lambda: view(device),
                           lambda state: state["view_rev"] > patch["view_rev"] and
-                          state["ui"] != ui)
+                          state["ui"] != ui_before_touch)
     seq = rows("SELECT input_seq FROM input_watermarks WHERE device_id=? AND boot_id=?",
                (device.device_id, device.boot_id))
     require(seq and seq[0]["input_seq"] == old_seq + 1, "one touch did not produce exactly one input")
@@ -2126,6 +2178,13 @@ def shared_checks(devices):
                    (source.device_id, source.boot_id))
         old_seq = seq[0]["input_seq"] if seq else 0
         start = tap_counter(source)
+        # 对照实验证据：tap 壳页原生按钮后，顶层文档是否收到合成的 click。
+        shell_clicks = wait_for("shell click synthesis evidence",
+                                lambda: device.page_markers_since(0),
+                                lambda ms: any(m.startswith("XUANJI_SHELL_CLICK:") for m in ms),
+                                timeout=8)
+        REPORT["shell_click"] = [m for m in shell_clicks
+                                 if m.startswith("XUANJI_SHELL_CLICK:")][-1]
         state = wait_for("exact shared +1", lambda: http("GET", "/v1/shared/counters/demo"),
                          lambda item: item["value"] >= value)
         require(state["value"] == value and state["state_rev"] == before["state_rev"] + 1,
@@ -2242,8 +2301,11 @@ def restart_ownership(device, peer):
                 children.append((pid, fields[19]))
         require(len(children) == 1, f"expected one live child of Cog {cog}: {children}")
         child, start = children[0]
-        peer_view = view(peer)
-        peer_shot = peer.rendered(peer_view, "drm-peer")
+        if peer is not None:
+            peer_view = view(peer)
+            peer_shot = peer.rendered(peer_view, "drm-peer")
+        else:
+            peer_view = peer_shot = None
         previous = device.rendered(view(device), "drm-before")
         try:
             device.serial.run(f"kill -STOP {child}")
@@ -2301,10 +2363,11 @@ def routing_checks(devices):
         screenshots = [device.rendered(state, f"route-{label}-before")
                        if device.device_id in candidates else None
                        for device, state in zip(devices, before)]
+        ui = text_panel_surface(f"RANDOM {label} WWWWWWWWWWW")
         response = http("POST", "/v1/present", {
             "event_id": uuid.uuid4().hex, "session_id": f"s-route-{label}",
             "surface_id": "main", "display": "on",
-            "ui": text_panel_surface(f"RANDOM {label} WWWWWWWWWWW")})
+            "ui": ui})
         require({"device_id", "surface_id", "message"} <= response.keys(), "incomplete random present response")
         require(response["device_id"] in candidates and response["surface_id"] == "main",
                 f"random target not eligible: {response}")
@@ -2352,9 +2415,12 @@ def page_case(devices):
     """
     print("=== generated page on real WPE: artifact hosting + PageView iframe ===",
           flush=True)
-    device, peer = devices[0], devices[1]
-    peer_view = view(peer)
-    peer_shot = peer.rendered(peer_view, "page-peer")
+    device = devices[0]
+    peer = devices[1] if len(devices) > 1 else None
+    peer_view = peer_shot = None
+    if peer is not None:
+        peer_view = view(peer)
+        peer_shot = peer.rendered(peer_view, "page-peer")
     demo_page = source_module("shu/src/xuanji_shu/demo_page.py", "e2e_demo_page")
     DEMO_PAGE_ARTIFACT_ID = demo_page.DEMO_PAGE_ARTIFACT_ID
     DEMO_PAGE_HTML = demo_page.DEMO_PAGE_HTML
@@ -2396,6 +2462,192 @@ def page_case(devices):
        f"({shot['path']}, colorful={ratio:.3f})")
 
 
+def a2ui_official_case(devices):
+    """A2UI 官方载荷兼容性验收：vendored eval 实例走完整上屏链路。
+
+    官方订餐卡片/列表消息序列（createSurface/updateComponents/
+    updateDataModel）经 a2ui_compat 转换为 xuanji/display@1 内联 surface，
+    先过枢侧 catalog 裁决（与模型决策同一条 validate_surface 路径），
+    再经 present 下发到真实 WPE 壳页原生渲染。官方 book_restaurant
+    事件映射为 catalog 已声明的 counter.increment：Book Now 按钮必须以
+    真实 DOM bounds 出现，并且 QMP 真实触控后壳的 input_seq 前进
+    （按钮 action 通道上行证据）。截图与逐条降级记录进 REPORT。
+    """
+    print("=== official A2UI v1.0 payloads: vendored eval fixtures end-to-end ===",
+          flush=True)
+    compat = source_package_module("a2ui_compat.py", "e2e_a2ui_compat")
+    device = devices[0]
+    peer = devices[1] if len(devices) > 1 else None
+    peer_view = peer_shot = None
+    if peer is not None:
+        peer_view = view(peer)
+        peer_shot = peer.rendered(peer_view, "a2ui-peer")
+    fixture_dir = ROOT / "shu" / "src" / "xuanji_shu" / "fixtures" / "a2ui"
+    records = []
+    for name in A2UI_FIXTURES:
+        raw = (fixture_dir / name).read_text(encoding="utf-8")
+        messages = json.loads(raw)
+        result = compat.official_to_inline(messages, event_map=A2UI_EVENT_MAP)
+        surface = result.validated()  # 与模型决策同一条枢侧裁决
+        require(surface["catalogId"] == A2UI_CATALOG_ID,
+                f"{name}: converted surface lost the device catalog id")
+        label = name[:-len(".json")]
+        before = device.qmp.shot(f"a2ui-before-{label}")
+        message = device.present("官方 A2UI 载荷", session=f"s-a2ui-{label}",
+                                 ui=surface)
+        shot = device.rendered(message, f"a2ui-{label}", different=before)
+        diagnostic = device.guest()
+        require(diagnostic["business_visible"], f"{label}: lost business frame")
+        # 官方 Book Now 按钮（事件映射后）必须是真实 DOM 且带 bounds
+        bounds = diagnostic.get("button_bounds", {}).get("counter.increment")
+        require(bounds and bounds["width"] > 0 and bounds["height"] > 0,
+                f"{label}: Book Now button has no real DOM bounds")
+        records.append({
+            "fixture": name,
+            "components": len(surface["components"]),
+            "degradation_notes": result.notes,
+            "screenshot": shot["path"],
+            "button_bounds": bounds,
+        })
+        ok(f"official payload rendered on real WPE: {name} "
+           f"({len(surface['components'])} components, {shot['path']})")
+    # 真实触控 Book Now：action 通道上行证据（壳 input_seq 前进）。
+    # 此时在屏的是最后一个 fixture，必须用它的实时 bounds。
+    bounds = records[-1]["button_bounds"]
+    seq_before = device.guest()["input_seq"]
+    shot = device.qmp.stable_shot("a2ui-tap")
+    device.qmp.tap(bounds["x"] + bounds["width"] / 2,
+                   bounds["y"] + bounds["height"] / 2,
+                   shot["width"], shot["height"])
+    wait_for("official Book Now tap reached the shell input channel",
+             device.guest, lambda item: item["input_seq"] > seq_before)
+    records.append({"tap": "book_restaurant→counter.increment",
+                    "input_seq_before": seq_before,
+                    "input_seq_after": device.guest()["input_seq"]})
+    REPORT["a2ui_official"] = {
+        "fixtures": A2UI_FIXTURES,
+        "event_map": A2UI_EVENT_MAP,
+        "records": records,
+    }
+    unchanged(peer, peer_view, peer_shot)
+    ok("official A2UI eval payloads adjudicated, rendered and interactive" +
+       (f"; peer isolated ({peer.name})" if peer is not None else ""))
+
+
+def a2ui_sdk_case(devices):
+    """A2UI SDK 直渲验收（完全兼容路线 P0→P3）：官方渲染器制品零降级全链路。
+
+    渲染器制品（vendored @a2ui/web_core+lit bundle，sha256 锁定）与 host
+    页面制品（动态 import 渲染器）先后发布；PageView 全屏加载后壳页经
+    ``page.a2ui`` 把官方订餐卡片原始 wire 消息推入 sandbox iframe，官方
+    MessageProcessor 全量 schema 校验（不经枢侧 compat 转换）。渲染错误
+    经白名单 marker ``XUANJI_A2UI_ERRORS`` 上报，Book Now 按钮位置经
+    ``XUANJI_A2UI_PICK`` 上报后 QMP 真实触控，action 以 ``a2ui:`` 前缀
+    经既有 input.event 上行（壳 input_seq 前进证据）。
+    """
+    print("=== official A2UI payloads rendered by the vendored SDK renderer ===",
+          flush=True)
+    device = devices[0]
+    peer = devices[1] if len(devices) > 1 else None
+    peer_view = peer_shot = None
+    if peer is not None:
+        peer_view = view(peer)
+        peer_shot = peer.rendered(peer_view, "a2ui-sdk-peer")
+    a2ui_mod = source_package_module("web_runtime/a2ui/__init__.py", "e2e_a2ui_mod")
+    host_mod = source_package_module("a2ui_host.py", "e2e_a2ui_host")
+    renderer_path = (ROOT / "shu" / "src" / "xuanji_shu" / "web_runtime" / "a2ui"
+                     / "renderer.esm.min.js")
+    renderer_bytes = renderer_path.read_bytes()
+    digest = hashlib.sha256(renderer_bytes).hexdigest()
+    require(digest == a2ui_mod.RENDERER_SHA256,
+            f"renderer digest {digest[:16]} != locked {a2ui_mod.RENDERER_SHA256[:16]}")
+    renderer = http("POST", "/v1/artifacts", {
+        "artifact_id": a2ui_mod.RENDERER_ARTIFACT_ID,
+        "content": renderer_bytes.decode("utf-8"),
+        "content_type": a2ui_mod.RENDERER_CONTENT_TYPE})
+    require({"artifact_id", "version"} <= renderer.keys(),
+            f"renderer artifact publish returned no usable reference: {renderer}")
+    page = http("POST", "/v1/artifacts", {
+        "artifact_id": "page-a2ui-host",
+        "content": host_mod.host_page_html(
+            f"../{a2ui_mod.RENDERER_ARTIFACT_ID}/v{renderer['version']}",
+            probe_label="Book Now")})
+    src = (f"http://10.0.2.2:8000/artifacts/{page['artifact_id']}"
+           f"/v{page['version']}")
+    cursor = device.guest().get("marker_seq", 0)
+    before = device.qmp.shot("a2ui-sdk-before")
+    # PageView 作根：全屏 page-mode（与 three/wbgen 同路径）。
+    message = device.present("A2UI SDK 直渲", session=f"s-a2ui-sdk-{device.name}",
+                             ui=a2ui([{"id": "page",
+                                       "component": {"type": "PageView", "src": src}}]))
+    # 页面加载后是白屏（渲染器就绪但未推消息），像素判定无意义：先等
+    # 渲染器制品动态 import + host 实例化完成的 marker 证据，推官方消息
+    # 让页面出现真实内容后再截图。
+    wait_for("SDK renderer page ready",
+             lambda: [item["marker"] for item in device.page_markers_since(cursor)],
+             lambda ms: "XUANJI_PAGE_READY" in ms)
+    # 零降级：官方 fixture 原始消息不枢侧 compat，直接推入官方渲染器。
+    official = json.loads((ROOT / "shu" / "src" / "xuanji_shu" / "fixtures" / "a2ui"
+                           / A2UI_FIXTURES[0]).read_text(encoding="utf-8"))
+    push = http("POST", device.prefix + "/surfaces/main/a2ui", {
+        "session_id": message["session_id"], "view_rev": message["view_rev"],
+        "messages": official})
+    require(push["type"] == "page.a2ui" and push["view_rev"] == message["view_rev"],
+            "page.a2ui push did not relay official messages verbatim")
+    markers = wait_for("SDK render evidence markers",
+                       lambda: [item["marker"] for item in device.page_markers_since(cursor)],
+                       lambda ms: any(m.startswith("XUANJI_A2UI_ERRORS:") for m in ms)
+                       and any(m.startswith("XUANJI_A2UI_PICK:") for m in ms))
+    require(device.guest()["business_visible"], "SDK case lost business frame")
+    shot = device.rendered(message, "a2ui-sdk", different=before)
+    err = [m for m in markers if m.startswith("XUANJI_A2UI_ERRORS:")][-1]
+    require(err == "XUANJI_A2UI_ERRORS:0",
+            f"official messages failed the SDK schema validation: {err}")
+    pick = [m for m in markers if m.startswith("XUANJI_A2UI_PICK:")][-1]
+    px, py, pw, ph = (int(v) for v in pick.split(":", 1)[1].split(","))
+    frame_bounds = device.guest().get("page_view_bounds")
+    require(frame_bounds and frame_bounds.get("width", 0) > 0,
+            "SDK case missing page_view_bounds for tap mapping")
+    tap_x = frame_bounds["x"] + px + pw / 2
+    tap_y = frame_bounds["y"] + py + ph / 2
+    # 真实触控 Book Now：action 经页面 onAction → 壳中继 → input 上行。
+    # ACTION marker 是动作名直接证据；input_seq 是壳上行业务证据。
+    seq_before = device.guest()["input_seq"]
+    tap_shot = device.qmp.stable_shot("a2ui-sdk-tap")
+    device.qmp.tap(tap_x, tap_y, tap_shot["width"], tap_shot["height"])
+    markers = wait_for("SDK Book Now action evidence",
+                       lambda: [item["marker"] for item in device.page_markers_since(cursor)],
+                       lambda ms: any(m.startswith("XUANJI_A2UI_ACTION:") for m in ms))
+    action_name = [m.split(":", 1)[1] for m in markers
+                   if m.startswith("XUANJI_A2UI_ACTION:")][-1]
+    require(action_name == "book_restaurant",
+            f"SDK tap produced unexpected action {action_name!r}")
+    wait_for("SDK Book Now tap reached the shell input channel",
+             device.guest, lambda item: item["input_seq"] > seq_before)
+    REPORT["a2ui_sdk"] = {
+        "renderer": {"artifact": renderer, "sha256": digest,
+                     "bytes": len(renderer_bytes),
+                     "lockfile_sha256": a2ui_mod.RENDERER_LOCKFILE_SHA256,
+                     "upstream": a2ui_mod.provenance()["upstream"],
+                     "toolchain": a2ui_mod.provenance()["build"]["toolchain"]},
+        "page_artifact": page, "src": src,
+        "push": {"session_id": message["session_id"],
+                 "view_rev": message["view_rev"],
+                 "messages": len(official)},
+        "render_errors": err.split(":", 1)[1],
+        "action": action_name,
+        "pick": {"page": [px, py, pw, ph], "frame_bounds": frame_bounds,
+                 "tap": [tap_x, tap_y]},
+        "input_seq_before": seq_before,
+        "input_seq_after": device.guest()["input_seq"],
+        "screenshot": shot["path"],
+    }
+    unchanged(peer, peer_view, peer_shot)
+    ok("official A2UI payload rendered by the vendored SDK renderer "
+       f"(errors=0, Book Now tapped, {shot['path']})" +
+       (f"; peer isolated ({peer.name})" if peer is not None else ""))
+
+
 def three_case(devices):
     """G0 引擎锁定验收：Three.js 样机走「引擎制品 + 页面制品 + PageView」全链路。
 
@@ -2431,12 +2683,13 @@ def three_case(devices):
     src = (f"http://10.0.2.2:8000/artifacts/{sample['artifact_id']}"
            f"/v{sample['version']}?spin=0")
     before = device.qmp.shot("three-before")
+    # PageView 作根：page-mode 直接铺满 display 尺寸（与 wbgen 同路径）。
+    # 非根 PageView 的 .ui-page 固定尺寸在壳内不可靠，且 G0 验收只需
+    # 引擎/页面/交互证据，无需壳层标签。
     message = http("POST", device.prefix + "/surfaces/main/present", {
         "event_id": uuid.uuid4().hex,
         "session_id": f"s-three-{device.name}", "display": "on",
         "ui": a2ui([
-            {"id": "root", "component": {"type": "Column", "children": ["label", "page"]}},
-            {"id": "label", "component": {"type": "Text", "text": "璇玑 G0 · Three.js 样机"}},
             {"id": "page", "component": {"type": "PageView", "src": src}}])})
     by_id = {entry["id"]: entry["component"] for entry in message["ui"]["components"]}
     require(by_id["page"]["type"] == "PageView",
@@ -2714,7 +2967,7 @@ def main():
                 wait_for("Shu health", lambda: http("GET", "/health"),
                          lambda state: state.get("status") == "ok", timeout=30)
                 require(not rows("SELECT device_id FROM devices"), "e2e requires its own fresh host DB")
-                single = THREE_ONLY or PAGE_GEN_ONLY or WORKBENCH_GEN
+                single = THREE_ONLY or PAGE_GEN_ONLY or WORKBENCH_GEN or SINGLE_ONLY
                 devices = [Device(index, directory)
                            for index in range(1 if single else 2)]
                 require(AGENT_REQUIRED in {"0", "1"}, "SHU_AGENT_REQUIRED must be 0 or 1")
@@ -2738,6 +2991,22 @@ def main():
                 elif WORKBENCH_GEN:
                     # G2 gate: generate a workbench, then modify it.
                     workbench_generation_case(devices[0])
+                elif SINGLE_ONLY:
+                    # 单 QEMU 完整链路：一台设备跑尽链路主干，含 A2UI 官方载荷。
+                    for device in devices:
+                        before = device.qmp.shot("initial-fallback")
+                        message = device.present(f"{device.name} ISOLATED BASELINE 000000000000")
+                        device.rendered(message, "initial", different=before)
+                    for device in devices:
+                        restart_ownership(device, None)
+                        independent_checks(device, None)
+                        resync_check(device, None)
+                    baseline(devices)
+                    soak(devices)
+                    page_case(devices)
+                    a2ui_official_case(devices)
+                    a2ui_sdk_case(devices)
+                    three_case(devices)
                 else:
                     require(devices[0].device_id != devices[1].device_id,
                             "data images contain the same identity; fresh overlays must yield distinct devices")
@@ -2767,6 +3036,8 @@ def main():
                     service_restart(devices)
                     soak(devices)
                     page_case(devices)
+                    a2ui_official_case(devices)
+                    a2ui_sdk_case(devices)
                     three_case(devices)
                 for device in devices:
                     device.record["final_view"] = view(device)

@@ -1,0 +1,19 @@
+{
+  "source": "https://github.com/a2ui-project/a2ui",
+  "source_path": "eval/examples/payloads/",
+  "commit": "2c16570a24e909df5fb72b06fe4eafdb131db180",
+  "commit_date": "2026-12-08T01:49:09Z",
+  "license": "Apache-2.0",
+  "fetched_at": "2026-12-08",
+  "files": {
+    "restaurant_single_column_list_v1_0.json": {
+      "sha256": "346577e41833fd80d6e428c7d272bc67bd7cfc8bb47dbc98102916739613b761",
+      "upstream": "eval/examples/payloads/restaurant_single_column_list_v1_0.json"
+    },
+    "restaurant_two_column_list_v1_0.json": {
+      "sha256": "2785b21d92d0b40bd7f05f78c8fccd45a6d549498e2eafa9dc1ee1b9eff24c08",
+      "upstream": "eval/examples/payloads/restaurant_two_column_list_v1_0.json"
+    }
+  },
+  "note": "A2UI 官方 eval 标准 surface 载荷（订餐卡片/列表），逐字 vendored，不改动原文；璇玑侧经 a2ui_compat 转换为 xuanji/display@1 内联 surface 后进入双机 e2e，验证 A2UI v1.0 语义兼容性。"
+}

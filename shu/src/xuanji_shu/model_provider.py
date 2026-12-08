@@ -27,11 +27,13 @@ records carry class names only.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import math
 import json
 import logging
 import os
+from collections import OrderedDict
 from pathlib import Path
 import time
 import tomllib
@@ -64,6 +66,9 @@ DEFAULT_PROVENANCE_LOG = "xuanji-provenance.jsonl"
 # 模型的 page_draft 才会被发布为版本化制品；未授权时草稿被直接丢弃
 PAGE_RENDER_TOOL = "page.render"
 MAX_PAGE_DRAFT_BYTES = 2 * 1024 * 1024
+# 多轮场景编辑：provider 按 session 记住的上一轮 scene_spec 基线上限。
+# 每个 session 只存一份最新 spec，超过容量的最旧 session 被淘汰。
+MAX_TRACKED_SCENE_SESSIONS = 32
 
 
 def _validate_timeout(value: float) -> float:
@@ -148,7 +153,9 @@ _DECISION_SCHEMA_PROPERTIES: dict[str, Any] = {
             "Data-only 3D scene spec for the trusted page template; only "
             "when the envelope contains page_template. Conform to "
             "page_template.spec_schema. Never contain HTML, JavaScript, "
-            "CSS, URLs or code."
+            "CSS, URLs or code. When the envelope contains "
+            "scene_spec_previous, modify that baseline incrementally and "
+            "emit the complete updated spec."
         ),
     },
 }
@@ -215,6 +222,7 @@ EMIT_DECISION_TOOL_NAME = "emit_decision"
 def _user_content(
     request: AgentRequest, engine: dict[str, Any] | None = None,
     template: dict[str, Any] | None = None,
+    previous_spec: dict[str, Any] | None = None,
 ) -> str:
     """The JSON envelope the model actually reads the IDs from.
 
@@ -227,6 +235,9 @@ def _user_content(
     import 说明符 + 版本，供 3D 页面草稿使用（见 _engine_envelope）。
     ``template``（page_template 字段）是受信场景模板的名称/版本与
     scene_spec schema，仅在页面能力与引擎可用时下发。
+    ``previous_spec``（scene_spec_previous 字段）是同一 session 上一轮
+    已上屏的 scene_spec 基线：修改类请求以它为部件清单做增量修改，
+    只在 page_template 同场下发（没有模板就没有 scene_spec 语义）。
     """
     envelope: dict[str, Any] = {
         "session_id": request.session_id,
@@ -241,6 +252,8 @@ def _user_content(
         envelope["page_engine"] = engine
     if template is not None:
         envelope["page_template"] = template
+    if template is not None and previous_spec is not None:
+        envelope["scene_spec_previous"] = previous_spec
     return json.dumps(envelope, ensure_ascii=False)
 
 
@@ -297,6 +310,9 @@ def _validated_decision(payload: Any, request: AgentRequest) -> AgentDecision:
     try:
         decision = AgentDecision.model_validate(payload)
     except ValidationError as exc:
+        # 仅记原因摘要（不含 payload 内容），受控降级时 e2e 可定位。
+        logger.error("model decision rejected by AgentDecision schema: %s",
+                     str(exc).replace("\n", " ")[:200])
         raise AgentUnavailable(
             "model decision failed AgentDecision validation"
         ) from exc
@@ -304,6 +320,9 @@ def _validated_decision(payload: Any, request: AgentRequest) -> AgentDecision:
         decision.session_id != request.session_id
         or decision.run_id != request.run_id
     ):
+        logger.error("model decision belongs to session=%r run=%r, expected "
+                     "session=%r run=%r", decision.session_id, decision.run_id,
+                     request.session_id, request.run_id)
         raise AgentUnavailable(
             "model decision does not belong to the originating request"
         )
@@ -311,6 +330,8 @@ def _validated_decision(payload: Any, request: AgentRequest) -> AgentDecision:
         if decision.surface is not None:
             decision.surface = validate_surface(decision.surface)
     except ValueError as exc:
+        logger.error("model decision surface not catalog-conformant: %s",
+                     str(exc)[:200])
         raise AgentUnavailable(
             "model decision surface is not catalog-conformant"
         ) from exc
@@ -356,6 +377,11 @@ class _ModelProvider:
         )
         self._engine_ref: dict[str, Any] | None = None
         self._engine_failed = False
+        # 多轮场景编辑轻路线：同一 session 上一轮成功发布的 scene_spec
+        # （normalize 后的）。worker 常驻，同 session 下一轮请求注入
+        # envelope，模型基于上一轮部件清单做增量修改。容量有界：超限
+        # 淘汰最旧 session，worker 重启丢失后回到无基线的首轮行为。
+        self._scene_specs: OrderedDict[str, dict[str, Any]] = OrderedDict()
         # 生成侧覆盖（prompt-lab / A-B 调优）；None 用默认 profile。
         self._system_prompt_override = system_prompt
         self._profile = profile
@@ -409,6 +435,33 @@ class _ModelProvider:
         if engine is None:
             return None, None
         return engine, scene_template.template_envelope()
+
+    def _previous_spec(self, request: AgentRequest) -> dict[str, Any] | None:
+        """上一轮 scene_spec 基线：显式字段优先，其次 session 记忆。
+
+        显式传入的基线先做本地校验——无效 spec 不注入（宁可回到无
+        基线的首轮行为，也不能把非法数据当部件清单喂给模型）。
+        """
+        explicit = request.scene_spec_previous
+        if explicit is not None:
+            try:
+                return scene_template.validate_scene_spec(explicit)
+            except ValueError as exc:
+                logger.info(
+                    "explicit scene_spec_previous dropped: %s", str(exc)[:160]
+                )
+        remembered = self._scene_specs.get(request.session_id)
+        if remembered is not None:
+            self._scene_specs.move_to_end(request.session_id)
+            return copy.deepcopy(remembered)
+        return None
+
+    def _remember_spec(self, session_id: str, spec: dict[str, Any]) -> None:
+        """记录本轮成功发布的 normalized spec，供同 session 下一轮注入。"""
+        self._scene_specs[session_id] = copy.deepcopy(spec)
+        self._scene_specs.move_to_end(session_id)
+        while len(self._scene_specs) > MAX_TRACKED_SCENE_SESSIONS:
+            self._scene_specs.popitem(last=False)
 
     async def decide(self, request: AgentRequest) -> AgentDecision:
         # Atomic on the serving loop: no await between admission and increment.
@@ -471,6 +524,8 @@ class _ModelProvider:
         try:
             return response.json()
         except ValueError as exc:
+            logger.error("model provider response is not valid JSON: %s",
+                         str(exc)[:200])
             raise AgentUnavailable("model provider returned invalid JSON") from exc
 
     def _truncated(self, request: AgentRequest) -> None:
@@ -618,6 +673,8 @@ class _ModelProvider:
         except ValueError as exc:
             logger.info("scene spec dropped: %s", str(exc)[:160])
             return decision, "invalid_spec"
+        # 本轮成功发布的 normalized spec 成为同 session 下一轮的增量基线
+        self._remember_spec(request.session_id, normalized)
         artifact_id = page_artifact_id(request.run_id)
         try:
             ref = await self._publisher.publish(artifact_id, html)
@@ -723,6 +780,7 @@ class AnthropicProvider(_ModelProvider):
         self, request: AgentRequest, started: float,
     ) -> AgentDecision:
         engine, template = await self._page_envelope(request)
+        previous_spec = self._previous_spec(request)
         system_prompt = self._system_prompt(request)
         payload: dict[str, Any] = {
             "model": self.model,
@@ -730,13 +788,15 @@ class AnthropicProvider(_ModelProvider):
             "system": system_prompt,
             "messages": [
                 {"role": "user",
-                 "content": _user_content(request, engine, template)}
+                 "content": _user_content(request, engine, template, previous_spec)}
             ],
             "tools": [_emit_decision_tool(request.ui_catalog)],
             "tool_choice": {
                 "type": "tool",
                 "name": EMIT_DECISION_TOOL_NAME,
             },
+            # 默认 temperature=1 随机性大；强制工具调用下用确定性采样。
+            "temperature": 0,
         }
         if self.thinking_disabled:
             payload["thinking"] = {"type": "disabled"}
@@ -745,22 +805,57 @@ class AnthropicProvider(_ModelProvider):
             headers["authorization"] = f"Bearer {self._auth_token}"
         else:
             headers["x-api-key"] = self._api_key
-        body = await self._post_json(
-            f"{self.base_url}/v1/messages", headers, payload
-        )
-        if isinstance(body, dict) and body.get("stop_reason") == "max_tokens":
-            self._truncated(request)
-        content = body.get("content") if isinstance(body, dict) else None
-        if not isinstance(content, list):
-            raise AgentUnavailable("anthropic response has no content list")
-        if any(not isinstance(block, dict) for block in content):
-            raise AgentUnavailable("anthropic response has malformed content")
-        decisions = [
-            block for block in content
-            if block.get("type") == "tool_use"
-            and block.get("name") == EMIT_DECISION_TOOL_NAME
-        ]
-        if len(decisions) != 1:
+        # 部分兼容网关不完全执行 tool_choice，偶发返回纯文本而不调用
+        # emit_decision；这是网关对 forced tool 的兼容缺口（temperature=0
+        # 只能消除采样随机性，不能强制指令遵循，且实测网关未透传采样参
+        # 数——同一 payload 两次回复文本不同）。重试时把纯文本回复回传并
+        # 附加明确纠正指令，比盲发同一 payload 成功率高。
+        decisions: list[dict[str, Any]] = []
+        content: list[Any] | None = None
+        for attempt in range(2):
+            body = await self._post_json(
+                f"{self.base_url}/v1/messages", headers, payload
+            )
+            if isinstance(body, dict) and body.get("stop_reason") == "max_tokens":
+                self._truncated(request)
+            content = body.get("content") if isinstance(body, dict) else None
+            if not isinstance(content, list):
+                logger.error("anthropic response has no content list; keys=%s",
+                             sorted(body.keys()) if isinstance(body, dict) else type(body).__name__)
+                raise AgentUnavailable("anthropic response has no content list")
+            if any(not isinstance(block, dict) for block in content):
+                logger.error("anthropic response has malformed content blocks")
+                raise AgentUnavailable("anthropic response has malformed content")
+            decisions = [
+                block for block in content
+                if block.get("type") == "tool_use"
+                and block.get("name") == EMIT_DECISION_TOOL_NAME
+            ]
+            if len(decisions) == 1:
+                break
+            text_preview = next((block.get("text", "")[:120]
+                                 for block in content
+                                 if isinstance(block, dict)
+                                 and block.get("type") == "text"), "")
+            logger.error("anthropic response tool_use count=%d; block types=%s; "
+                         "attempt=%d; text_preview=%r", len(decisions),
+                         sorted({block.get("type") for block in content
+                                 if isinstance(block, dict)}), attempt + 1,
+                         text_preview)
+            if attempt == 0:
+                logger.warning("anthropic response lacked emit_decision tool_use "
+                               "despite tool_choice; retrying with corrective turn")
+                payload = dict(payload)
+                payload["messages"] = list(payload["messages"]) + [
+                    {"role": "assistant",
+                     "content": [block for block in content if isinstance(block, dict)]},
+                    {"role": "user",
+                     "content": "Your previous reply was plain text. That is not "
+                                "acceptable: you must answer by calling the "
+                                "emit_decision tool exactly once with the decision "
+                                "as its input. Respond now with that tool call."},
+                ]
+                continue
             raise AgentUnavailable(
                 "anthropic response must contain exactly one emit_decision tool_use block"
             )
@@ -803,6 +898,7 @@ class OpenAICompatibleProvider(_ModelProvider):
         self, request: AgentRequest, started: float,
     ) -> AgentDecision:
         engine, template = await self._page_envelope(request)
+        previous_spec = self._previous_spec(request)
         system_prompt = self._system_prompt(request)
         payload = {
             "model": self.model,
@@ -812,7 +908,7 @@ class OpenAICompatibleProvider(_ModelProvider):
                     "content": system_prompt,
                 },
                 {"role": "user",
-                 "content": _user_content(request, engine, template)},
+                 "content": _user_content(request, engine, template, previous_spec)},
             ],
             "response_format": DECISION_RESPONSE_FORMAT,
             "max_completion_tokens": self.max_tokens,

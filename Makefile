@@ -8,7 +8,7 @@ BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run shu-dev agent-run agent-dev test-offline model-contract-test e2e-shu e2e-dual g0-probe g0-probe-qemu prompt-lab
+.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run shu-dev agent-run agent-dev test-offline model-contract-test e2e-shu e2e-single e2e-dual e2e-regression a2ui-renderer-build g0-probe g0-probe-qemu prompt-lab
 
 buildroot:
 	@[ -d $(BUILDROOT_DIR)/.git ] || git clone --depth 1 --branch $(BUILDROOT_VERSION) \
@@ -51,7 +51,20 @@ smoke:
 e2e-shu:
 	./scripts/e2e-shu.sh
 
+e2e-single:
+	SHU_SINGLE_ONLY=1 ./scripts/e2e-shu.sh
+
 e2e-dual: e2e-shu
+
+# 每日定时回归：离线单测（含模型网关契约）+ 单 QEMU 完整链路。
+# cron 示例：0 3 * * * cd /path/to/XuanJi && make e2e-regression >> output/e2e-regression.log 2>&1
+e2e-regression: test-offline e2e-single
+
+# A2UI 官方渲染器制品可复现构建（优先 docker 内，sha256 可复现）。
+# 升级：改 shu/src/xuanji_shu/web_runtime/a2ui/build/package.json 版本 +
+# npm install 重生成 lock → make a2ui-renderer-build → make e2e-shu 门禁。
+a2ui-renderer-build:
+	./scripts/build-a2ui-renderer.sh
 
 # G0 WebGL 能力探测：托管探针页并收集端侧报告（roadmap "生成式 Web 展示上限验证" G0）
 # 宿主机浏览器： http://127.0.0.1:8899/probe.html?report=http://127.0.0.1:8899/report

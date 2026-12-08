@@ -421,3 +421,89 @@ def test_resync_after_display_off_switch_returns_full_snapshot(tmp_path):
     assert resync["view_rev"] == off["view_rev"]
     assert resync["ui"]["components"][0]["component"]["text"] == "kept"
     assert manager.ack("panel-1", "main", off["view_rev"]) is True
+
+
+def _host_page_device(manager: SurfaceManager) -> dict:
+    """Present a full-screen PageView page (SDK direct-render path)."""
+    return manager.switch(
+        "panel-1", "main", "s1",
+        ui={
+            "surfaceId": "main",
+            "catalogId": CATALOG_ID,
+            "components": [
+                {"id": "page", "component": {"type": "PageView",
+                                              "src": "http://10.0.2.2:8000/artifacts/a2ui-host/v1"}},
+            ],
+            "dataModel": {},
+        },
+    )
+
+
+def test_push_a2ui_relays_wire_messages_without_bumping_view_rev(tmp_path):
+    """SDK 直渲下行（P1）：官方 wire 消息推送不改版本、不落库。"""
+    manager = SurfaceManager(Store(tmp_path / "shu.db"))
+    switch = _host_page_device(manager)
+    messages = [
+        {"version": "1.0", "createSurface": {"surfaceId": "main"}},
+        {"version": "1.0", "updateComponents": {"components": []}},
+    ]
+    wire = manager.push_a2ui("panel-1", "main", "s1", switch["view_rev"], messages)
+    assert wire["type"] == "page.a2ui"
+    assert wire["session_id"] == "s1"
+    assert wire["view_rev"] == switch["view_rev"]
+    assert wire["messages"] == messages
+    assert wire["renderer"]["protocol"] == "1.0"
+    # 推送不产生新 revision，快照不变；resync 不重放 A2UI 消息。
+    replay = manager.resync("panel-1", "main")
+    assert replay["type"] == "surface.switch"
+    assert replay["view_rev"] == switch["view_rev"]
+
+
+def test_push_a2ui_rejects_stale_or_invalid_state(tmp_path):
+    """过期 rev / 异 session / 灭屏 / 空载荷 / 超限载荷：全部拒绝。"""
+    manager = SurfaceManager(Store(tmp_path / "shu.db"))
+    switch = _host_page_device(manager)
+    rev, messages = switch["view_rev"], [{"version": "1.0"}]
+    with pytest.raises(ValueError, match="no live PageView"):
+        manager.push_a2ui("panel-2", "main", "s1", 1, messages)
+    with pytest.raises(ValueError, match="does not match"):
+        manager.push_a2ui("panel-1", "main", "s1", rev + 1, messages)
+    with pytest.raises(ValueError, match="does not match"):
+        manager.push_a2ui("panel-1", "main", "s9", rev, messages)
+    with pytest.raises(ValueError, match="messages must be"):
+        manager.push_a2ui("panel-1", "main", "s1", rev, [])
+    with pytest.raises(ValueError, match="messages must be"):
+        manager.push_a2ui("panel-1", "main", "s1", rev, [{"version": 1}, "x"])
+    with pytest.raises(ValueError, match="exceed"):
+        manager.push_a2ui("panel-1", "main", "s1", rev,
+                          [{"blob": "B" * 20000}] * 8)
+    # 灭屏后拒绝推送（ui 已释放，iframe 已清空，推了也白发）。
+    manager.blank("panel-1", "main")
+    with pytest.raises(ValueError, match="no live PageView"):
+        manager.push_a2ui("panel-1", "main", "s1", rev, messages)
+
+
+def test_host_page_html_locks_renderer_import_and_diag_channel():
+    """A2UI host 页面模板：锁定制品 import + 诊断 marker + 双向通道 + 探针。"""
+    from xuanji_shu.a2ui_host import host_page_html, renderer_import_url
+    from xuanji_shu.web_runtime.a2ui import RENDERER_ARTIFACT_ID
+
+    html = host_page_html(renderer_import_url(3))
+    assert f"../{RENDERER_ARTIFACT_ID}/v3" in html
+    for token in ("XUANJI_PAGE_READY", "xuanji-page-a2ui", "xuanji-page-action",
+                  "xuanji-page-marker", "processMessagesWithErrors"):
+        assert token in html
+    # 交互探针：label 经 JSON 字面量烧进页面；非法 label/URL 拒绝。
+    probed = host_page_html(renderer_import_url(1), probe_label="Book Now")
+    assert '"Book Now"' in probed
+    assert "XUANJI_A2UI_ERRORS:" in probed
+    assert "XUANJI_A2UI_PICK:" in probed and "XUANJI_A2UI_PICK_MISS" in probed
+    assert host_page_html(renderer_import_url(1)).count("__PROBE_LABEL__") == 0
+    with pytest.raises(ValueError):
+        host_page_html("https://evil.example.com/renderer.mjs")
+    with pytest.raises(ValueError):
+        host_page_html("../a2ui-renderer/v0")
+    with pytest.raises(ValueError):
+        host_page_html(renderer_import_url(1), probe_label="bad label\u0000")
+    with pytest.raises(ValueError):
+        host_page_html(renderer_import_url(1), probe_label="x" * 65)

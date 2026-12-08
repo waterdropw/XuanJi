@@ -11,6 +11,8 @@
 #                                （默认要求真实模型；离线 demo 需 SHU_AGENT_REQUIRED=0）
 #   SHU_WORKBENCH_GEN=1          单 QEMU：模型生成三维工作台，再生成修改版
 #                                （两轮都要求新制品 + 引擎引用 + 上屏/拖动）
+#   SHU_SINGLE_ONLY=1            单 QEMU 完整链路：独立链路/resync/baseline/
+#                                soak/页面上屏/A2UI 官方载荷/three（无双屏用例）
 #   SHU_QEMU_GL=1|0              默认 1：virgl/GLES（WebGL2，3D 验收）；
 #                                0 = 软件渲染（保留给纯协议回归/CI 低配）
 #   SHU_GL_DISPLAY=auto|gtk,gl=on|egl-headless  GL 显示后端（默认自动）
@@ -21,6 +23,7 @@ ROOT="$(pwd -P)"
 THREE_ONLY="${SHU_THREE_ONLY:-0}"
 PAGE_GEN_ONLY="${SHU_PAGE_GEN_ONLY:-0}"
 WORKBENCH_GEN="${SHU_WORKBENCH_GEN:-0}"
+SINGLE_ONLY="${SHU_SINGLE_ONLY:-0}"
 # three 视觉验证不经过模型；未显式要求时允许离线 Agent。
 # pagegen 默认需要真实模型（离线时走确定性 demo 页，需显式 SHU_AGENT_REQUIRED=0）。
 if [ "$THREE_ONLY" = "1" ] && [ -z "${SHU_AGENT_REQUIRED+x}" ]; then
@@ -57,6 +60,7 @@ mkdir -p "$ROOT/output/e2e"
 if [ "$THREE_ONLY" = "1" ]; then E2E_PREFIX=three
 elif [ "$PAGE_GEN_ONLY" = "1" ]; then E2E_PREFIX=pagegen
 elif [ "$WORKBENCH_GEN" = "1" ]; then E2E_PREFIX=wbgen
+elif [ "$SINGLE_ONLY" = "1" ]; then E2E_PREFIX=single
 else E2E_PREFIX=dual; fi
 ARTIFACTS="${SHU_ARTIFACTS:-$(mktemp -d "$ROOT/output/e2e/${E2E_PREFIX}.XXXXXX")}"
 mkdir -p "$ARTIFACTS"
@@ -254,6 +258,7 @@ printf -v DRIVER_COMMAND '%q ' env \
     "SHU_THREE_ONLY=$THREE_ONLY" \
     "SHU_PAGE_GEN_ONLY=$PAGE_GEN_ONLY" \
     "SHU_WORKBENCH_GEN=$WORKBENCH_GEN" \
+    "SHU_SINGLE_ONLY=$SINGLE_ONLY" \
     "SHU_QEMU_GL=${SHU_QEMU_GL:-1}" \
     "SHU_GL_DISPLAY=${SHU_GL_DISPLAY:-auto}" \
     "SHU_XVFB_SCREEN=${SHU_XVFB_SCREEN:-1280x800x24}" \
@@ -329,7 +334,7 @@ if (( rc != 0 )); then
     exit "$rc"
 fi
 # 不再沿用单设备 display=off 终态断言；以驱动完整结构化报告为准。
-python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" "$THREE_ONLY" "$PAGE_GEN_ONLY" "$WORKBENCH_GEN" <<'PY'
+python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" "$THREE_ONLY" "$PAGE_GEN_ONLY" "$WORKBENCH_GEN" "$SINGLE_ONLY" <<'PY'
 import hashlib
 import json
 import sys
@@ -418,6 +423,19 @@ if wbgen_mode == "1":
     print(f"wbgen PASS：工作台生成 {rounds[0]['screenshot']}（{rounds[0]['generation_seconds']:.1f}s）"
           f" -> 修改版 {rounds[1]['screenshot']}（{rounds[1]['generation_seconds']:.1f}s），"
           f"两份新制品，colorful={rounds[0]['colorful_pixel_ratio']}/{rounds[1]['colorful_pixel_ratio']}")
+    raise SystemExit(0)
+single_full_mode = sys.argv[6] if len(sys.argv) > 6 else "0"
+if single_full_mode == "1":
+    # 单 QEMU 完整链路：一台设备跑尽主干，A2UI 官方载荷必须有交互记录。
+    assert len(report["devices"]) == 1
+    official = [rec for rec in report["a2ui_official"]["records"]
+                if "fixture" in rec]
+    assert official and all(rec["button_bounds"]["width"] > 0 for rec in official)
+    assert report["raster_checks"]
+    for item in report["raster_checks"]:
+        assert item["result"] == "passed" and item["consecutive_frames"] >= 3
+    print(f"single-full PASS：单 QEMU 完整链路，A2UI 官方载荷 "
+          f"{len(official)} 个全部可交互（末个 fixture：{official[-1]['fixture']}）")
     raise SystemExit(0)
 assert len(report["devices"]) == 2
 assert len({device["device_id"] for device in report["devices"]}) == 2

@@ -790,3 +790,146 @@ async def test_provenance_records_scene_contract(tmp_path):
     assert entry["contract"]["template"] == "assembly-workbench:1"
     assert entry["contract"]["template_schema_sha256"]
     await provider.aclose()
+
+
+# -- 多轮场景编辑轻路线：上一轮 scene_spec 注入生成 envelope -------------------
+
+def multi_round_scene_mock(envelopes: list, specs: list) -> httpx.MockTransport:
+    """按轮次返回不同的 scene_spec，捕获每轮 envelope。"""
+    publish = publish_handler()
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/artifacts":
+            return publish(request)
+        envelope = user_envelope(request)
+        envelopes.append(envelope)
+        index = min(calls["n"], len(specs) - 1)
+        calls["n"] += 1
+        extra = {"scene_spec": specs[index]} if specs[index] is not None else {}
+        return httpx.Response(200, json={"content": [{
+            "type": "tool_use", "id": "t1", "name": "emit_decision",
+            "input": decision_payload(envelope, **extra),
+        }]})
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_explicit_scene_spec_previous_is_injected_next_to_page_template():
+    envelopes: list[dict] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=multi_round_scene_mock(envelopes, [None]),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    baseline = copy.deepcopy(scene_template.DEFAULT_SPEC)
+    request = make_request(allowed_tools=[PAGE_RENDER_TOOL])
+    request.scene_spec_previous = baseline
+    await provider.decide(request)
+    envelope = envelopes[0]
+    # 基线与 page_template 同场下发，且是本地校验后的 normalized spec
+    assert envelope["scene_spec_previous"] == (
+        scene_template.validate_scene_spec(baseline))
+    assert "page_template" in envelope
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_provider_remembers_published_spec_for_same_session():
+    envelopes: list[dict] = []
+    first_spec = copy.deepcopy(scene_template.load_example("industrial-ops"))
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=multi_round_scene_mock(envelopes, [first_spec, None]),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    tools = [PAGE_RENDER_TOOL]
+    await provider.decide(make_request(allowed_tools=tools))
+    # 首轮无基线；本轮发布的 normalized spec 成为下一轮 envelope 字段
+    assert "scene_spec_previous" not in envelopes[0]
+    modified = make_request("同一工作台增加告警展开视图",
+                            allowed_tools=tools)
+    await provider.decide(modified)
+    assert envelopes[1]["scene_spec_previous"] == (
+        scene_template.validate_scene_spec(first_spec))
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_scene_spec_memory_is_not_shared_across_sessions():
+    envelopes: list[dict] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=multi_round_scene_mock(
+            envelopes, [copy.deepcopy(scene_template.DEFAULT_SPEC), None]),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    tools = [PAGE_RENDER_TOOL]
+    await provider.decide(make_request(allowed_tools=tools))
+    other = AgentRequest(
+        session_id="s2", run_id="r2", device_id="panel-1",
+        text="同一个工作台的展开视图", allowed_tools=tools,
+    )
+    await provider.decide(other)
+    assert "scene_spec_previous" not in envelopes[1]
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_invalid_explicit_scene_spec_previous_is_dropped():
+    envelopes: list[dict] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=multi_round_scene_mock(envelopes, [None]),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    request = make_request(allowed_tools=[PAGE_RENDER_TOOL])
+    request.scene_spec_previous = {"parts": []}  # 缺 title/style/panels
+    await provider.decide(request)
+    assert "scene_spec_previous" not in envelopes[0]
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_explicit_scene_spec_previous_wins_over_session_memory():
+    envelopes: list[dict] = []
+    published_spec = copy.deepcopy(scene_template.DEFAULT_SPEC)
+    explicit_spec = copy.deepcopy(scene_template.load_example("industrial-ops"))
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=multi_round_scene_mock(envelopes, [published_spec, None]),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    tools = [PAGE_RENDER_TOOL]
+    await provider.decide(make_request(allowed_tools=tools))
+    request = make_request(allowed_tools=tools)
+    request.scene_spec_previous = explicit_spec
+    await provider.decide(request)
+    assert envelopes[1]["scene_spec_previous"] == (
+        scene_template.validate_scene_spec(explicit_spec))
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_scene_spec_memory_is_bounded_per_provider():
+    envelopes: list[dict] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=multi_round_scene_mock(
+            envelopes, [copy.deepcopy(scene_template.DEFAULT_SPEC)]),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    tools = [PAGE_RENDER_TOOL]
+    await provider.decide(make_request(allowed_tools=tools))
+    for index in range(64):
+        session = AgentRequest(
+            session_id=f"session-{index}", run_id=f"r{index}",
+            device_id="panel-1", text="生成工作台", allowed_tools=tools,
+        )
+        await provider.decide(session)
+    from xuanji_shu.model_provider import MAX_TRACKED_SCENE_SESSIONS
+    assert len(provider._scene_specs) == MAX_TRACKED_SCENE_SESSIONS
+    # 最旧 session 已淘汰，新 session 在记忆中
+    assert "s1" not in provider._scene_specs
+    assert "session-63" in provider._scene_specs
+    await provider.aclose()

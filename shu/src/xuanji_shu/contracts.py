@@ -60,6 +60,11 @@ class AgentRequest(BaseModel):
     agent_capabilities: list[str] = []
     allowed_tools: list[str] = []
     ui_catalog: list[str] = ["TextPanel", "Column", "Text", "Button"]
+    # 多轮场景编辑轻路线：同一 session 上一轮已上屏的 scene_spec 基线
+    # （可选）。枢侧/调用方显式传入时优先生效；未传入时 provider 用
+    # 自己按 session 记住的上一轮已发布 spec 兑现同一语义。spec 原文
+    # 仍不进 AgentDecision——这里只是生成侧的输入基线。
+    scene_spec_previous: dict[str, Any] | None = None
 
 
 class AgentDecision(BaseModel):

@@ -237,6 +237,14 @@ class PatchRequest(BaseModel):
     display: Literal["on", "off"] | None = None
 
 
+class A2uiPushRequest(BaseModel):
+    """SDK 直渲下行：官方 A2UI wire 消息推给当前 PageView 页面（P1）。"""
+
+    session_id: str = Field(min_length=1)
+    view_rev: int = Field(ge=1)
+    messages: list[dict[str, Any]]
+
+
 class CounterSubscribeRequest(BaseModel):
     device_id: str = Field(min_length=1)
     surface_id: str = Field(min_length=1)
@@ -708,6 +716,34 @@ def create_app(
         policy.mark_activity(device_id, surface_id)
         await pusher.push(device_id, surface_id, message)
         return message
+
+    @app.post("/v1/devices/{device_id}/surfaces/{surface_id}/a2ui")
+    async def a2ui_push_surface(
+        device_id: str, surface_id: str, body: A2uiPushRequest
+    ) -> dict:
+        """Relay official A2UI wire messages to the live PageView page.
+
+        SDK 直渲路径（完全兼容路线 P1）：不 bump ``view_rev``、不落库，
+        视图/会话/灭屏/体积校验全部前置；失败时页面保持当前渲染状态，
+        由调用方修正后重推。
+        """
+        require_surface(device_id, surface_id)
+        try:
+            message = surfaces.push_a2ui(
+                device_id, surface_id,
+                session_id=body.session_id, view_rev=body.view_rev,
+                messages=body.messages,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        sent = await pusher.push(device_id, surface_id, message)
+        if not sent:
+            raise HTTPException(status_code=503, detail="device offline")
+        return message
+
+    @app.post("/v1/surfaces/{surface_id}/a2ui")
+    async def legacy_a2ui_push(surface_id: str, body: A2uiPushRequest) -> dict:
+        return await a2ui_push_surface(resolve_surface(surface_id), surface_id, body)
 
     @app.post("/v1/shared/counters/{key}")
     async def create_counter(key: str) -> dict:

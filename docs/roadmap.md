@@ -136,7 +136,7 @@ G0 的能力探测是短期必要验证，不做通用兼容平台。手写样�
 - [ ] 首轮以选定硬件上的 1080p 为性能基线，目标为常规交互接近 60fps、重效果场景至少维持可交互的 30fps，本地触控/指针输入到视觉反馈 P95 不超过 100ms（不含模型生成与页面加载耗时，后两者单独记录）；这些是待验证目标，不是已达成承诺。根据实测建立画质与性能档位，不让低配测试环境决定最终视觉上限。
 - [ ] 覆盖快速 A/B 切换、迟到加载回调、断线重连、亮灭屏、资源加载失败和脚本故障；确认旧页面不回传当前动作，恢复不依赖旧页面业务缓存。
 - [ ] 页面实时数据链路（G3）：按[草案](page-data-feed.md)分 Slice A–D 落地——共享计数 feed 端到端 → 枢侧 ingest/订阅/限频 → `scene_spec` 声明式绑定 → 生命周期/背压/性能；验收为不重载页面更新面板、旧视图数据丢弃、切换/灭屏取消订阅且控制通道不受影响。
-- [ ] 显示组合架构:`Scene3D` 宿主组件 + `VideoWall`/overlay 显示级合成。**2026-12-07 决策:2D 组合格式采用 A2UI v1.0**——授信、边界、契约冲突优先以 A2UI 语义为准,A2UI 无法覆盖(设备数据 feed、Session/`view_rev` 编排)的才自研;自研嵌套树格式由 A2UI surface payload 替代。逐项裁决与 renderer 选型(面向 WPE 的最小自实现)见[显示组合架构 §8](display-composition.md)。**2026-12-07 进展**:A2UI v1.0 surface 端到端已落地——枢侧 catalog JSON Schema 校验与壳页最小 A2UI renderer(PageView 宿主 + updateDataModel)全链路打通,双机 e2e 覆盖;`Scene3D`/`VideoWall` 显示级合成未实施。
+- [ ] 显示组合架构:`Scene3D` 宿主组件 + `VideoWall`/overlay 显示级合成。**2026-12-07 决策:2D 组合格式采用 A2UI v1.0**——授信、边界、契约冲突优先以 A2UI 语义为准,A2UI 无法覆盖(设备数据 feed、Session/`view_rev` 编排)的才自研;自研嵌套树格式由 A2UI surface payload 替代。逐项裁决与 renderer 选型见[显示组合架构 §8](display-composition.md)。**2026-12-08 进展**:官方 `@a2ui/web_core`+`@a2ui/lit` 渲染器 vendored 制品化(P0,provenance 三重锚),壳页双向通道落地(P1 下行 `page.a2ui`/P2 上行 `xuanji-page-action`),官方 eval fixture 经 SDK 直渲 e2e 渲染零降级(P3;Book Now 触控剩 QEMU mouse 路径 click 合成断点,真机 touch 路径不受影响);`Scene3D`/`VideoWall` 显示级合成未实施。
 - [ ] 观察重复生成、切换和销毁时的资源水位，覆盖 WebGL 上下文丢失与恢复，释放纹理、几何体、材质、渲染目标、动画循环和监听器；灭屏后停止绘制。页面故障可退出或恢复，常驻系统控制仍可用。若页面脚本可阻塞外层控制，需调整容器/宿主方案，不能仅依赖同线程超时。
 - [ ] 根据实测结果确定展示容器、资源预算与后续产品化边界，再决定哪些页面固化为可信模板、哪些保留模型生成，以及是否复用 Adaptive Cards/A2UI 等机制。
 

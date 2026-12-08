@@ -19,6 +19,7 @@ import pytest
 from .helpers import make_request
 
 from xuanji_shu.agent_runtime import AgentRuntime, AgentUnavailable
+from xuanji_shu.contracts import AgentRequest
 from xuanji_shu.model_provider import (
     AnthropicProvider,
     OpenAICompatibleProvider,
@@ -64,13 +65,20 @@ DECISION_INPUT = {
 def _decision_for(request: httpx.Request) -> dict:
     """A well-behaved model: echoes the envelope IDs of the request."""
     payload = json.loads(request.content)
-    user_message = [m for m in payload["messages"] if m["role"] == "user"][-1]
-    envelope = json.loads(user_message["content"])
-    return {
-        **DECISION_INPUT,
-        "session_id": envelope["session_id"],
-        "run_id": envelope["run_id"],
-    }
+    # 纠正重试后最后一条 user 消息是纯文本纠正指令；envelope 取最近一条
+    # 能解析出 session_id 的 user 消息（模拟真实模型读上下文取任务）。
+    for message in reversed([m for m in payload["messages"] if m["role"] == "user"]):
+        try:
+            envelope = json.loads(message["content"])
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(envelope, dict) and "session_id" in envelope:
+            return {
+                **DECISION_INPUT,
+                "session_id": envelope["session_id"],
+                "run_id": envelope["run_id"],
+            }
+    raise AssertionError("no decision envelope in request")
 
 
 def anthropic_mock(captured: list | None = None) -> httpx.MockTransport:
@@ -176,6 +184,106 @@ async def test_anthropic_forces_emit_decision_tool():
     (user_message,) = payload["messages"]
     assert user_message["role"] == "user"
     assert json.loads(user_message["content"])["text"] == "显示能耗"
+    await provider.aclose()
+
+
+def _text_block(text: str) -> dict:
+    return {"type": "text", "text": text}
+
+
+def _tool_use_block(request: httpx.Request) -> dict:
+    return {
+        "type": "tool_use",
+        "id": "toolu_retry",
+        "name": "emit_decision",
+        "input": _decision_for(request),
+    }
+
+
+def sequential_anthropic_mock(captured, responses) -> httpx.MockTransport:
+    """Serves canned responses in order; blocks may be request callables."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if captured is not None:
+            captured.append(request)
+        blocks = [block(request) if callable(block) else block
+                  for block in responses.pop(0)]
+        return httpx.Response(200, json={"content": blocks})
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_forced_tool_uses_deterministic_temperature():
+    """Compatibility gateways ignore tool_choice under default sampling.
+
+    Deterministic sampling (temperature=0) is part of the forced-tool
+    contract: the request must pin it so plain-text answers stay rare.
+    """
+    captured: list[httpx.Request] = []
+    provider = AnthropicProvider(
+        api_key="test", model="test-model", transport=anthropic_mock(captured)
+    )
+    await provider.decide(make_request("显示能耗"))
+    (request,) = captured
+    payload = json.loads(request.content)
+    assert payload["tool_choice"] == {"type": "tool", "name": "emit_decision"}
+    assert payload["temperature"] == 0
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_text_only_response_retries_once_then_succeeds():
+    """A text-only reply despite tool_choice is retried exactly once."""
+    captured: list[httpx.Request] = []
+    provider = AnthropicProvider(
+        api_key="test", model="test-model",
+        transport=sequential_anthropic_mock(captured, [
+            [_text_block("好的，我来帮您。")],
+            [_tool_use_block],
+        ]),
+    )
+    decision = await provider.decide(make_request("显示能耗"))
+    assert decision.message == "ok"
+    assert len(captured) == 2, "text-only reply must trigger exactly one retry"
+    # 重试不是盲发同一 payload：第二次请求必须回传纯文本回复并附加纠正
+    # 指令（temperature=0 只能消除采样随机性，不能强制 tool_choice 遵循；
+    # 且实测网关未透传采样参数——同一 payload 两次回复文本不同）。
+    second = json.loads(captured[1].content)
+    assert second["messages"][0] == json.loads(captured[0].content)["messages"][0]
+    assert len(second["messages"]) == 3
+    assert second["messages"][1]["role"] == "assistant"
+    assert any(block.get("type") == "text" and "帮您" in block.get("text", "")
+               for block in second["messages"][1]["content"])
+    assert second["messages"][2]["role"] == "user"
+    assert "emit_decision" in second["messages"][2]["content"]
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_text_only_twice_is_controlled_unavailable(caplog):
+    """Persistent text-only answers degrade controllably with a diagnosable log.
+
+    The log must carry the tool_use count and a text preview so e2e can
+    distinguish gateway quirks from request errors — never a bare failure.
+    """
+    captured: list[httpx.Request] = []
+    provider = AnthropicProvider(
+        api_key="test", model="test-model",
+        transport=sequential_anthropic_mock(captured, [
+            [_text_block("无法调用工具。")],
+            [_text_block("仍然无法调用工具。")],
+        ]),
+    )
+    with caplog.at_level(logging.ERROR, logger="xuanji_shu.model_provider"):
+        with pytest.raises(AgentUnavailable):
+            await provider.decide(make_request("显示能耗"))
+    assert len(captured) == 2, "must stop after the single retry"
+    previews = [r.getMessage() for r in caplog.records
+                if "tool_use count=0" in r.getMessage()]
+    assert previews, "text-only rejections must be logged with tool_use count"
+    assert "text_preview=" in previews[-1]
+    assert "无法调用工具" in previews[-1]
     await provider.aclose()
 
 
@@ -338,9 +446,7 @@ def test_provider_from_env_rejects_bad_disable_thinking_value(monkeypatch):
         provider_from_env()
 
 
-def _full_request() -> "AgentRequest":
-    from xuanji_shu.contracts import AgentRequest
-
+def _full_request() -> AgentRequest:
     return AgentRequest(
         session_id="sess-42",
         run_id="run-42",

@@ -79,7 +79,11 @@ var pageFrame = null;
 // 下不落 /tmp/cog.log，故页面 postMessage 到壳，由壳写入诊断文件。
 var pageMarkers = [];
 var pageMarkerSeq = 0;
-var PAGE_MARKER_RE = /^XUANJI_(PAGE_READY|PICK:[a-z0-9-]{1,32}|PANEL:[a-z0-9-]{1,32}|PART:[a-z0-9-]{1,32}:-?\d+,-?\d+|EXPLODE:[01]|CONTROL:explode:-?\d+,-?\d+,\d+,\d+)$/;
+var PAGE_MARKER_RE = /^XUANJI_(PAGE_READY|PICK:[a-z0-9-]{1,32}|PANEL:[a-z0-9-]{1,32}|PART:[a-z0-9-]{1,32}:-?\d+,-?\d+|EXPLODE:[01]|CONTROL:explode:-?\d+,-?\d+,\d+,\d+|A2UI_ERRORS:[0-9]+|A2UI_PICK:-?[0-9]+,-?[0-9]+,[0-9]+,[0-9]+|A2UI_PICK_MISS|A2UI_PUSH:[0-9]+|A2UI_ACTION:[A-Za-z][A-Za-z0-9_.]{0,47}|A2UI_ACTION_BAD:[A-Za-z0-9_ .,:{}"-]{0,60}|A2UI_(POINTERDOWN|POINTERUP|MOUSEDOWN|MOUSEUP|TOUCHSTART|CLICK|POINTERMOVE):-?\d+,-?\d+,[a-z0-9-]{1,12}|A2UI_PAGE_ERROR:.{1,80})$/;
+// A2UI SDK 直渲页（官方渲染器制品）的通道约束：上行 action 名词法；下行
+// wire 消息体积上限（官方 payload 21 组件 ≈ 15KB，留 8 倍余量）。
+var A2UI_ACTION_RE = /^[A-Za-z][A-Za-z0-9_.]{0,47}$/;
+var MAX_A2UI_PUSH_BYTES = 131072;
 var CATALOG_ID = 'xuanji/display@1';
 // 预装设备 catalog（xuanji/display@1）：与枢侧 ui.CATALOG 同源。授信锚点
 // 是 catalog 本身（A2UI 裁决 §8）：组件、props、事件都只能来自这里。
@@ -126,8 +130,15 @@ function renderBar() {
 }
 // 严格规范化成全新的瞬态 A2UI surface；不能注入 HTML、URL、style 或事件属性。
 function dataLookup(model, dotted) {
+  // 数组下标段（$.dataModel.items.0.name）：官方 A2UI 模板 List 展开后
+  // 绑定路径含数组下标；record() 排除数组，这里显式支持数字段遍历。
   var cur = model, parts = dotted.split('.');
   for (var i = 0; i < parts.length; i++) {
+    if (Array.isArray(cur) && /^\d+$/.test(parts[i])) {
+      var idx = Number(parts[i]);
+      if (idx < cur.length) { cur = cur[idx]; continue; }
+      return undefined;
+    }
     if (record(cur) && own(cur, parts[i])) cur = cur[parts[i]];
     else return undefined;
   }
@@ -291,18 +302,29 @@ addEventListener('xuanji-power', function (ev) {
   session.powerMode = d.success && (d.mode === 'backlight' || d.mode === 'dpms') ? d.mode : 'unsupported';
   reportDiagnostics();
 });
-// 生成页诊断标记的中继：只接受当前 PageView iframe 发来的、匹配固定
-// 语法的短标记；不做通用消息桥，不改变页面权限边界。
+// 生成页消息中继：只接受当前 PageView iframe 发来的两类受限消息——
+// 白名单语法的诊断标记，与 A2UI SDK 页面上行的组件动作；不做通用
+// 消息桥，不改变页面权限边界。
 addEventListener('message', function (ev) {
   if (!pageFrame || ev.source !== pageFrame.contentWindow) return;
   var data = ev.data;
-  if (!data || data.type !== 'xuanji-page-marker' ||
-      typeof data.marker !== 'string' || data.marker.length > 128 ||
-      !PAGE_MARKER_RE.test(data.marker)) return;
-  pageMarkerSeq += 1;
-  pageMarkers.push({ seq: pageMarkerSeq, marker: data.marker });
-  if (pageMarkers.length > 64) pageMarkers.shift();
-  reportDiagnostics();
+  if (!data || typeof data.type !== 'string') return;
+  if (data.type === 'xuanji-page-marker') {
+    if (typeof data.marker !== 'string' || data.marker.length > 128 ||
+        !PAGE_MARKER_RE.test(data.marker)) return;
+    pageMarkerSeq += 1;
+    pageMarkers.push({ seq: pageMarkerSeq, marker: data.marker });
+    if (pageMarkers.length > 64) pageMarkers.shift();
+    reportDiagnostics();
+    return;
+  }
+  // A2UI SDK 页面上行组件动作（如官方 catalog 的按钮）：词法校验后
+  // 映射为 'a2ui:<name>' 文本经既有 input.event 上行——动作只是文本，
+  // 状态变更仍只经 agent 裁决；灭屏时按 sendInput 的唤醒语义处理。
+  if (data.type === 'xuanji-page-action') {
+    if (typeof data.name !== 'string' || !A2UI_ACTION_RE.test(data.name)) return;
+    sendInput('a2ui:' + data.name);
+  }
 });
 function pointerParts(pointer) {
   return pointer.slice(1).split('/').map(function (t) { return t.replace(/~1/g, '/').replace(/~0/g, '~'); });
@@ -414,6 +436,27 @@ function onMsg(ev) {
     return;
   }
   if (!session.ready || m.surface_id !== 'main') return;
+  if (m.type === 'page.a2ui') {
+    // SDK 直渲下行（P1）：把官方 A2UI wire 消息推给当前 PageView 页面。
+    // 只在页面就绪（有 PageView 且 session/rev 全部匹配）时转发；其余
+    // 情况静默丢弃（推送是附加数据，不参与 resync 语义）。
+    if (!pageFrame || !session.surface || !uint(m.view_rev)
+        || m.view_rev !== session.rev
+        || m.session_id !== session.sessionId
+        || !Array.isArray(m.messages) || !m.messages.length
+        || utf8Size(JSON.stringify(m.messages)) > MAX_A2UI_PUSH_BYTES) return;
+    try {
+      pageFrame.contentWindow.postMessage(
+        { type: 'xuanji-page-a2ui', messages: m.messages }, '*');
+      // 诊断证据：转发确实发生（区分壳丢弃与页面异常）。
+      pageMarkerSeq += 1;
+      pageMarkers.push({ seq: pageMarkerSeq,
+        marker: 'XUANJI_A2UI_PUSH:' + m.messages.length });
+      if (pageMarkers.length > 64) pageMarkers.shift();
+      reportDiagnostics();
+    } catch (e) { /* 页面不在线时丢弃，等枢重推 */ }
+    return;
+  }
   if (['surface.switch', 'surface.patch', 'surface.blank'].indexOf(m.type) < 0) {
     if (m.type === 'surface.ack.rejected') requestResync();
     return;
@@ -556,6 +599,17 @@ function reportDiagnostics() {
     setInterval(reportDiagnostics, 1000);
   }
   addEventListener('pointerdown', function () { sendInput('触控'); });
+  // 决定性对照实验：WebKit mouse 路径是否在任何地方合成 click？
+  // 若 tap 壳页原生按钮后这里也收不到 click，则 WPE mouse 路径根本
+  // 不做 click 合成（需走 touch 路径：真机触摸屏 / QEMU multitouch）。
+  addEventListener('click', function (ev) {
+    pageMarkerSeq += 1;
+    pageMarkers.push({ seq: pageMarkerSeq,
+      marker: 'XUANJI_SHELL_CLICK:' + Math.round(ev.clientX) + ','
+        + Math.round(ev.clientY) });
+    if (pageMarkers.length > 64) pageMarkers.shift();
+    reportDiagnostics();
+  }, true);
   document.getElementById('meta').textContent = innerWidth + 'x' + innerHeight;
   renderBar(); connect();
 })();

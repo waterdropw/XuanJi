@@ -11,6 +11,7 @@ so it mints no new revision and triggers no screen transition.
 from __future__ import annotations
 
 import copy
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -18,6 +19,12 @@ from typing import Any
 from .contracts import SurfaceSwitch
 from .store import Store
 from .ui import MAX_PROP_CHARS, validate_surface
+from .web_runtime.a2ui import PROTOCOL_VERSION as _A2UI_PROTOCOL_VERSION
+from .web_runtime.a2ui import SDK_VERSIONS
+
+# 与设备壳页 MAX_A2UI_PUSH_BYTES 同值：官方 A2UI wire 消息推送上限
+# （官方 payload 21 组件 ≈ 15KB，留 8 倍余量）。壳侧独立校验，不信任枢。
+MAX_A2UI_PUSH_BYTES = 131072
 
 
 class SurfaceManager:
@@ -166,6 +173,47 @@ class SurfaceManager:
         """Accept an ack only when it matches the current ``view_rev``."""
         view = self._store.get_surface_view(device_id, surface_id)
         return view is not None and view["view_rev"] == view_rev
+
+    def push_a2ui(
+        self,
+        device_id: str,
+        surface_id: str,
+        session_id: str,
+        view_rev: int,
+        messages: list[Any],
+    ) -> dict:
+        """Relay official A2UI wire messages to the live PageView page.
+
+        SDK 直渲路径（完全兼容路线 P1）：管理面把官方 payload 的 A2UI
+        消息（createSurface/updateComponents/updateDataModel）推给当前
+        PageView 页面，经壳页 ``xuanji-page-a2ui`` 通道进官方 Message
+        Processor。这是附加推送：不 bump ``view_rev``、不写 ``Store``、
+        resync 不重放（页面丢失渲染状态时由调用方重推）。校验全部在
+        推送前完成：当前视图必须存在且未灭屏，session/rev 必须匹配，
+        载荷必须是非空 dict 列表且体积受限；catalog schema 校验由页面
+        侧官方 MessageProcessor 负责，枢不重复实现、不降级适配。
+        """
+        view = self._store.get_surface_view(device_id, surface_id)
+        if view is None or view["ui"] is None:
+            raise ValueError(f"surface {surface_id!r} has no live PageView page")
+        if view["display"] == "off":
+            raise ValueError(f"surface {surface_id!r} is blanked; present first")
+        if view["session_id"] != session_id or view["view_rev"] != view_rev:
+            raise ValueError("a2ui push does not match the current view")
+        if not isinstance(messages, list) or not messages \
+                or not all(isinstance(m, dict) for m in messages):
+            raise ValueError("messages must be a non-empty list of A2UI objects")
+        size = len(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode())
+        if size > MAX_A2UI_PUSH_BYTES:
+            raise ValueError(f"a2ui messages exceed {MAX_A2UI_PUSH_BYTES} bytes")
+        return {
+            "type": "page.a2ui",
+            "surface_id": surface_id,
+            "session_id": session_id,
+            "view_rev": view_rev,
+            "messages": messages,
+            "renderer": {"sdk": SDK_VERSIONS, "protocol": _A2UI_PROTOCOL_VERSION},
+        }
 
     def resync(
         self, device_id: str, surface_id: str, *, now: datetime | None = None

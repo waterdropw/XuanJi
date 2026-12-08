@@ -1,0 +1,16 @@
+{
+  "name": "xuanji-a2ui-renderer-build",
+  "version": "1.0.0",
+  "private": true,
+  "description": "璇玑 A2UI 官方渲染器制品的可复现构建。版本由 package-lock.json 锁定（npm ci 拒绝漂移）；升级 = 改这里的版本 + npm install 重生成 lock + 跑构建 + 过 make e2e-shu 门禁。",
+  "scripts": {
+    "build": "esbuild entry.js --bundle --format=esm --minify --outfile=../renderer.esm.min.js && esbuild info-entry.js --bundle --platform=node --format=esm --outfile=a2ui-info.mjs && node a2ui-info.mjs"
+  },
+  "dependencies": {
+    "@a2ui/lit": "0.17.0",
+    "@a2ui/web_core": "0.17.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

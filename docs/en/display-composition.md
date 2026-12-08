@@ -191,18 +191,23 @@ Contract-layer changes:
 - The current `surface.patch`/shared-counter 2D-side updates are unified into A2UI
   `updateDataModel` (JSON Pointer bindings), merging with the 2D data
   path of the [page real-time data feed](page-data-feed.md).
-- Renderer selection: a **minimal in-house implementation** targeting WPE (per the v1.0 JSON
-  spec, a basic-catalog subset, starting from the JSON inference format; `@a2ui/lit` is vendored
-  as a backup candidate — the Three.js vendoring precedent already proved the device-side
-  self-contained artifact path).
-- **Official SDK integration route (added 2026-12-07)**: the Shu-side hand-written prompt
-  injection and surface validation are a minimal subset of the official Agent SDK's job (PyPI
-  `a2ui-agent-sdk`: catalog negotiation, skill generation, compiling model output into
-  wire-stable messages, live surface validation); the evolution path is to adopt the official
-  Python SDK in the Shu-side agent worker directly. On the device side, evaluate pre-building
-  `@a2ui/web_core` into a dependency-free single-file ESM (same vendored + sha256-pinned +
-  versioned-artifact pattern as `threejs-engine`) to replace the shell's hand-written state
-  management.
+- Renderer selection (**updated 2026-12-08: the official SDK route has landed**): `@a2ui/web_core
+  0.17.0` + `@a2ui/lit 0.17.0` + basic catalog v1 are pre-built into a dependency-free
+  single-file ESM (529KB, `web_runtime/a2ui/renderer.esm.min.js`), following the same
+  vendored + sha256-pinned + versioned-artifact pattern as `threejs-engine` (triple
+  provenance anchors: lockfile sha256 / npm tarball SRI / upstream commit); the shell's
+  hand-written renderer and state management are retired.
+- **Official SDK integration route (updated 2026-12-08)**: the device-side official renderer
+  chain P0–P3 has landed — P0 artifact-ization (reproducible docker build + triple provenance
+  anchors + contract tests), P1 shell→page `page.a2ui` downstream (session/`view_rev`
+  validation + size cap), P2 page→Shu `xuanji-page-action` upstream (action-name lexing +
+  Action Broker allow-list), P3 e2e `a2ui_sdk_case` (official eval fixtures rendered by the
+  vendored SDK, schema validation zero-error / zero-degradation; the Book Now touch loop has
+  one remaining break: QEMU mouse injection does not synthesize click — the real-device
+  touchscreen touch path is unaffected; pending QEMU 9.1+ virtio-multitouch or guest uinput
+  touch injection). Adopting the official Python SDK on the Shu side (catalog negotiation,
+  skill generation, compiling model output into wire-stable messages) remains the evolution
+  path.
 - **One chain for 2D+3D (added 2026-12-07)**: register `Scene3D` as a custom A2UI catalog host
   component, following the official `catalog-vegachart` precedent (a catalog component that
   renders a complex spec: payload = scene_spec / trusted-template artifact reference, rendering

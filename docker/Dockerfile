@@ -37,6 +37,9 @@ RUN set -e; \
     apt-get update && apt-get install -y --no-install-recommends \
         build-essential git wget curl ca-certificates \
         cpio unzip rsync bc file patch \
+        # nodejs/npm：A2UI 官方渲染器制品可复现构建（esbuild bundle），
+        # sha256 锚要求构建环境锁定（宿主机 node 版本人人不同会漂移）。
+        nodejs npm \
         libncurses-dev libssl-dev \
         python3 perl texinfo \
         qemu-system-arm qemu-utils \

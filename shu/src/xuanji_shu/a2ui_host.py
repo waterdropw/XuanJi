@@ -1,0 +1,209 @@
+"""A2UI 官方渲染器 host 页面模板（完全兼容路线 P0→P3 的页面侧）。
+
+页面在 PageView sandbox iframe 内运行，动态 ``import()`` 锁定的官方渲染器
+制品（``@a2ui/web_core`` + ``@a2ui/lit`` + basic catalog v1，见
+``web_runtime/a2ui/__init__.py``），然后经壳页 postMessage 通道收官方
+A2UI wire 消息、上行动作：
+
+* **下行（P1）**：壳 → 页 ``{type:"xuanji-page-a2ui", messages:[...]}``——
+  枢侧把官方 payload 的 A2UI 消息（createSurface/updateComponents/
+  updateDataModel）按当前视图推入；页面侧 ``processMessagesWithErrors`` 进
+  MessageProcessor，渲染错误经诊断 marker 上报。
+* **上行（P2）**：页 → 壳 ``{type:"xuanji-page-action", name, args?}``——
+  官方 catalog 组件的 action（如 Book Now 按钮）由页面捕获后转发给壳，
+  壳映射为 ``a2ui:<name>`` 文本经既有 ``input.event`` 上行（与壳页 Button
+  的 sendInput 同一语义：动作只是文本上报，状态变更仍只经 agent 裁决）。
+
+安全边界：iframe 是 opaque origin（sandbox 无 allow-same-origin），页面
+只能 postMessage；下行载荷由页面侧 MessageProcessor 按 catalog schema
+严格校验，不执行页面外代码；action 名受 ``ACTION_NAME_RE`` 约束。渲染器
+制品是唯一允许 import 的模块（版本由制品引用锁定）。
+
+页面就绪证据经既有诊断 marker（``XUANJI_PAGE_READY``）上报，e2e 直接复用
+现有 ``page_markers_since`` 断言通道。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+from .web_runtime import a2ui
+
+A2UI_HOST_MARKER_RE = re.compile(r"^XUANJI_PAGE_READY$")
+
+# 上行动作名：官方 catalog 的 action 名（如 book_restaurant）经 event_map
+# 绑定；这里只约束词法，业务白名单在枢侧（与壳页 EVENTS 同纪律）。
+ACTION_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]{0,47}$")
+
+
+def validate_action_name(name: str) -> str:
+    """校验页面上行的 action 名（壳页转发前调用）。"""
+    if not isinstance(name, str) or not ACTION_NAME_RE.match(name):
+        raise ValueError("action name")
+    return name
+
+
+def host_page_html(renderer_import: str, probe_label: str | None = None) -> str:
+    """A2UI 官方渲染器 host 页面。
+
+    ``renderer_import`` 必须是渲染器制品的相对版本 URL（页面制品动态
+    ``import`` 用，如 ``../a2ui-renderer/v3``；与 threejs 引擎制品同模式）。
+    ``probe_label`` 是可选的交互探针标签（如官方订餐卡片的 ``Book Now``）：
+    每批消息渲染后页面跨 shadow DOM 找到含该标签的最深可点元素，把其
+    viewport 矩形经白名单 marker ``XUANJI_A2UI_PICK`` 上报，e2e 据此把
+    页面内坐标映射到屏幕触控坐标（与受信模板 ``XUANJI_CONTROL`` 同语义）。
+    """
+    if not re.match(r"^\.\./[a-z0-9-]+/v[1-9][0-9]*$", renderer_import):
+        raise ValueError("renderer_import must be a relative versioned URL")
+    label_js = "null"
+    if probe_label is not None:
+        if not re.match(r"^[A-Za-z][A-Za-z0-9 .,-]{0,63}$", probe_label):
+            raise ValueError("probe_label")
+        label_js = json.dumps(probe_label)
+    return _HOST_TEMPLATE.replace("__RENDERER_IMPORT__", renderer_import).replace(
+        "__PROBE_LABEL__", label_js)
+
+
+def renderer_import_url(version: int) -> str:
+    """相对 import URL（页面制品与渲染器制品同处 ArtifactStore 命名空间）。"""
+    if version < 1:
+        raise ValueError("version")
+    return f"../{a2ui.RENDERER_ARTIFACT_ID}/v{version}"
+
+
+_HOST_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>璇玑 · A2UI 官方渲染器</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #ffffff; color: #1c1b1f;
+    overflow: hidden; font-family: sans-serif; }
+  a2ui-surface { display: block; height: 100vh; overflow: auto; }
+  #boot { padding: 4vmin; font-size: 3.6vmin; color: #666; }
+</style>
+</head>
+<body>
+<div id="boot">A2UI 渲染器加载中…</div>
+<script type="module">
+'use strict';
+const boot = document.getElementById('boot');
+function emitMarker(marker) {
+  try {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: 'xuanji-page-marker', marker: marker }, '*');
+    }
+  } catch (e) { /* 诊断通道不可用不影响页面 */ }
+}
+const ready = (info) => { boot.textContent = ''; emitMarker('XUANJI_PAGE_READY'); };
+const PROBE_LABEL = __PROBE_LABEL__;
+// 跨 shadow DOM 找含指定标签的最深叶子元素（官方 lit 组件默认 open
+// shadowRoot）；返回其在 iframe viewport 内的矩形，e2e 经壳页上报的
+// page_view_bounds 映射到屏幕坐标。找不到返回 null。
+function probeRect(label) {
+  const surface = document.querySelector('a2ui-surface');
+  if (!surface) return null;
+  let found = null;
+  (function walk(root) {
+    if (found) return;
+    for (const el of root.querySelectorAll('*')) {
+      if (found) return;
+      if (el.shadowRoot) walk(el.shadowRoot);
+      if (el.childElementCount === 0
+          && (el.textContent || '').indexOf(label) >= 0) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 4 && r.height > 4) { found = r; return; }
+      }
+    }
+  })(surface.shadowRoot || surface);
+  return found;
+}
+function reportProbe() {
+  if (!PROBE_LABEL) return;
+  const r = probeRect(PROBE_LABEL);
+  if (r) {
+    emitMarker('XUANJI_A2UI_PICK:' + Math.round(r.x) + ',' + Math.round(r.y)
+      + ',' + Math.round(r.width) + ',' + Math.round(r.height));
+  } else {
+    emitMarker('XUANJI_A2UI_PICK_MISS');
+  }
+}
+try {
+  const mod = await import('__RENDERER_IMPORT__');
+  // 官方 MessageProcessor：catalog schema 严格校验（渲染错误不出进程）。
+  const host = mod.createHost({
+    onAction: (action) => {
+      // P2 上行：官方组件 action → 壳中继 → input.event。onAction 载荷为
+      // 扁平 ActionEvent {name, surfaceId, ...}；防御性兼容 {event:{name}}
+      // 包装（bundle cx() 规范化前的中间形态）。
+      const src = action && typeof action === 'object'
+        && action.event && typeof action.event === 'object' ? action.event : action;
+      const name = String(src && typeof src.name === 'string' ? src.name : '');
+      if (!/^[A-Za-z][A-Za-z0-9_.]{0,47}$/.test(name)) {
+        // 收到 action 但名字解析失败也要留证据（否则静默丢上行无法定位）。
+        emitMarker('XUANJI_A2UI_ACTION_BAD:'
+          + String(action && action.name !== undefined ? action.name
+            : JSON.stringify(action).slice(0, 60)).replace(/[^A-Za-z0-9_ .,:{}"-]/g, ''));
+        return;
+      }
+      // 证据 marker：动作名直接上报（e2e 断言不依赖 input_seq 时序）。
+      emitMarker('XUANJI_A2UI_ACTION:' + name);
+      try {
+        window.parent.postMessage({
+          type: 'xuanji-page-action', name: name,
+          args: action && action.args !== undefined ? { value: String(action.args).slice(0, 128) } : {},
+        }, '*');
+      } catch (e) { /* 上行失败不阻断渲染 */ }
+    },
+  });
+  // 下行（P1）：壳中继推送的官方 A2UI wire 消息。
+  addEventListener('message', (ev) => {
+    if (ev.source !== window.parent || !ev.data) return;
+    const data = ev.data;
+    if (data.type !== 'xuanji-page-a2ui' || !Array.isArray(data.messages)) return;
+    try {
+      const errors = host.processMessagesWithErrors(data.messages);
+      // 渲染结果证据：错误数经白名单 marker 上报（0 表示官方消息全通过）。
+      emitMarker('XUANJI_A2UI_ERRORS:' + (errors && errors.length ? errors.length : 0));
+      if (errors && errors.length) {
+        console.log('A2UI_RENDER_ERRORS:' + errors.length);
+        return;
+      }
+      if (PROBE_LABEL) setTimeout(reportProbe, 400);
+    } catch (e) {
+      // 处理器内部异常也要上报（否则链路断点无法定位）。
+      const msg = String(e && e.message || e).slice(0, 80);
+      emitMarker('XUANJI_A2UI_PAGE_ERROR:' + msg);
+      console.log('A2UI_PAGE_EXCEPTION:' + msg);
+    }
+  });
+  ready();
+  // 事件到达性诊断：真实触控多级监听（捕获阶段），定位 tap→click 断点在
+  // 哪一级（pointerdown / mousedown / mouseup / click / touchstart）。
+  ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'pointermove',
+    'click', 'touchstart'].forEach((type) => {
+    addEventListener(type, (ev) => {
+      const t = ev.target;
+      const tag = t && t.tagName ? String(t.tagName).toLowerCase().slice(0, 12) : 'n';
+      const x = typeof ev.clientX === 'number' ? Math.round(ev.clientX) : -1;
+      const y = typeof ev.clientY === 'number' ? Math.round(ev.clientY) : -1;
+      const suffix = type === 'click' ? 'CLICK'
+        : type === 'pointermove' && !ev.buttons ? null : type.toUpperCase();
+      // POINTERMOVE 仅在按住状态记录（避免指针自由移动刷爆 marker 缓冲）。
+      if (suffix) {
+        emitMarker('XUANJI_A2UI_' + suffix + ':' + x + ',' + y + ',' + tag);
+      }
+    }, true);
+  });
+  console.log('A2UI_HOST_READY');
+} catch (e) {
+  const msg = String(e && e.message || e).slice(0, 200);
+  boot.textContent = 'A2UI 渲染器加载失败';
+  console.log('A2UI_HOST_ERROR:' + msg);
+}
+</script>
+</body>
+</html>
+"""
