@@ -11,7 +11,10 @@ per-property whitelists are replaced by catalog-driven JSON Schema
 
 * whitelist rejection — only catalog components/props/events render,
 * size/depth/host limits — bytes, component count, depth, text budget,
-* ``PageView`` stays childless with an http(s) ``src``.
+* ``PageView``/``Scene3D`` stay childless with a hub-resolved ``src``
+  (the shell only loads URLs on this hub's artifact route — Scene3D is a
+  privileged host component per display-composition.md §6, never an
+  arbitrary URL).
 
 A2UI does not define host resource limits or the session envelope; those
 remain explicit host constraints here (see §8 of the adjudication).
@@ -41,6 +44,13 @@ _COMPONENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # JSON Pointers, which is what ``surface.patch`` updateDataModel uses.
 _BINDING_RE = re.compile(r"^\$\.dataModel((?:\.[A-Za-z0-9_-]+)+)$")
 _TEXT_BEARING = frozenset({"TextPanel", "Text", "Button"})
+
+# Scene3D is a privileged host component (display-composition.md §6): the
+# shell must never load an arbitrary URL into it, only this hub's trusted
+# artifact route (``/artifacts/<id>/v<n>``) pointing at a validated scene
+# page. The pattern below carries that rule inside the catalog itself.
+_SCENE_ARTIFACT_URL_PATTERN = (
+    r"^https?://[^/]+/artifacts/[A-Za-z0-9_-]{1,64}/v[0-9]{1,6}$")
 
 # The device catalog: preinstalled, versioned, shared by hub and shell.
 # ``schema`` is a JSON Schema subset the minimal validator below supports;
@@ -88,6 +98,31 @@ CATALOG: dict[str, Any] = {
                         "type": "string",
                         "maxLength": MAX_PROP_CHARS,
                         "pattern": "^https?://",
+                    },
+                },
+                "required": ["src"],
+                "additionalProperties": False,
+            },
+            "childless": True,
+        },
+        # Host component (display-composition.md §3.2/§8): a rectangular 3D
+        # viewport inside the 2D layout, backed by a trusted scene artifact
+        # (scene_spec template), never model-authored code. ``mode`` is fixed
+        # to "composed" (the only composition preset currently wired); the
+        # schema subset has no enum support, so a pattern carries it.
+        "Scene3D": {
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "src": {
+                        "type": "string",
+                        "maxLength": MAX_PROP_CHARS,
+                        "pattern": _SCENE_ARTIFACT_URL_PATTERN,
+                    },
+                    "mode": {
+                        "type": "string",
+                        "maxLength": 16,
+                        "pattern": "^composed$",
                     },
                 },
                 "required": ["src"],

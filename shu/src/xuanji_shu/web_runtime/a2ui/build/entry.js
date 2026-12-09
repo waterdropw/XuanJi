@@ -3,13 +3,21 @@
 // 渲染器）+ 官方 basic catalog v1（18 组件 + 函数）打包成单 ESM 文件，
 // 在 PageView sandbox iframe 内执行。
 // P1 将在 page-data 通道上接入 processMessages；P2 通过 actionHandler 上行。
-import { MessageProcessor } from '@a2ui/web_core';
-import { A2uiSurface } from '@a2ui/lit';
+//
+// Scene3D 宿主组件（display-composition.md §3.2/§6）：官方 catalog 之上的
+// 自定义组件注册，完全遵循上游扩展机制（仿官方 catalog-vegachart 先例与
+// basic catalog 的 Video 组件形态）——schema 经 spec() 注解的 zod 定义、
+// 元素继承 @a2ui/lit 的 A2uiLitElement、经 basicCatalog.withEntries() 派生
+// 派生 catalog（id/protocolVersion/函数集不变，现有 createSurface 消息
+// 引用的 basic catalogId 原样可用）。注册不修改官方包源码，bundle 升级
+// = 改版本号重跑构建，Scene3D 实现随入口文件一起重新编译。
+import { MessageProcessor, spec } from '@a2ui/web_core';
+import { DynamicStringSchema } from '@a2ui/web_core/v1_0';
+import { registerUniversalElement } from '@a2ui/web_core/universal';
+import { A2uiSurface, A2uiLitElement } from '@a2ui/lit';
 import { basicCatalog, injectBasicCatalogStyles } from '@a2ui/web_core/catalogs/basic/v1';
-
-if (!customElements.get('a2ui-surface')) {
-  throw new Error('a2ui-surface not registered');
-}
+import { html, css, nothing } from 'lit';
+import { z } from 'zod';
 
 /**
  * 创建渲染宿主：一个 MessageProcessor + 一个全屏 a2ui-surface。
@@ -17,8 +25,15 @@ if (!customElements.get('a2ui-surface')) {
  * onAction / onOutbound：P2 页→枢 action 上行出口（透传给壳中继）。
  */
 export function createHost({ onAction, onOutbound, surfaceId = 'main' } = {}) {
+  // 环境断言放在调用期而非模块求值期：求值期抛错只会让动态 import 静默
+  // 失败（host 页 catch 无 marker 可上报），页面表现为白屏无 PAGE_READY。
+  if (!customElements.get('a2ui-surface')) {
+    throw new Error('a2ui-surface not registered');
+  }
   injectBasicCatalogStyles();
-  const processor = new MessageProcessor([basicCatalog], onAction, {
+  // host catalog（basic + Scene3D 宿主组件）替代裸 basicCatalog：
+  // createSurface 引用的仍是 basic catalogId，语义向后兼容。
+  const processor = new MessageProcessor([hostCatalog], onAction, {
     outboundListener: onOutbound,
   });
   const el = document.createElement('a2ui-surface');
@@ -51,9 +66,128 @@ export function createHost({ onAction, onOutbound, surfaceId = 'main' } = {}) {
   };
 }
 
+// ---- Scene3D 宿主组件（枢 catalog `xuanji/display@1` 的 SDK 直渲页镜像）----
+//
+// 安全边界与壳页实现（shell index.html Scene3D）一致：矩形视口内嵌沙箱
+// iframe（sandbox 无 allow-same-origin），src 只能是枢制品路由
+// `http(s)://<host>/artifacts/<id>/v<n>`（枢侧 ui.CATALOG pattern 已校验，
+// 元素侧再验一次——页面内执行层不信任上游载荷），指向受信 scene_spec
+// 模板制品，绝不加载任意 URL/模型生成代码。
+//
+// 嵌套通道（三层 iframe）：scene iframe → 本页（host 页）→ 壳。
+// * 上行：scene 页的 `xuanji-page-marker` 由本元素以 host 页身份转发给壳
+//   （壳只认 pageFrame.contentWindow 来源的 marker，故必须经本页转发）；
+// * 下行：壳发给本页的 `xuanji-page-visibility`（灭屏停绘/亮屏恢复）由
+//   host 页 CustomEvent 转入元素，元素再 postMessage 给 scene iframe。
+const SCENE_SRC_RE = /^https?:\/\/[^/]+\/artifacts\/[A-Za-z0-9_-]{1,64}\/v[0-9]{1,6}$/;
+
+class XuanjiScene3dElement extends A2uiLitElement {
+  /** @nocollapse */
+  static tagName = 'xuanji-scene3d';
+
+  /** @nocollapse */
+  static styles = css `
+    :host {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: #000;
+    }
+    iframe {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: #000;
+    }
+  `;
+
+  render() {
+    const props = this.controller && this.controller.props;
+    const src = props && typeof props.src === 'string' ? props.src : '';
+    if (!SCENE_SRC_RE.test(src)) {
+      console.warn(`Scene3D src must be a hub artifact route (/artifacts/<id>/v<n>), got: ${String(src).slice(0, 80)}`);
+      return nothing;
+    }
+    return html `
+      <iframe src=${src}
+        sandbox="allow-scripts allow-pointer-lock"
+        title="xuanji-scene3d"></iframe>
+    `;
+  }
+
+  connectedCallback() {
+    super.connectedCallback();
+    // scene 页上行 marker：核对来源后以本页身份转发给壳。
+    this._onSceneMessage = (ev) => {
+      const frame = this.renderRoot && this.renderRoot.querySelector('iframe');
+      if (!frame || !frame.contentWindow || ev.source !== frame.contentWindow) return;
+      const data = ev.data;
+      if (!data || data.type !== 'xuanji-page-marker' || typeof data.marker !== 'string') return;
+      try { window.parent.postMessage(data, '*'); } catch (e) { /* 上行失败不阻断渲染 */ }
+    };
+    addEventListener('message', this._onSceneMessage);
+    // host 页下发的灭屏/亮屏（CustomEvent）转发给 scene 页。
+    this._onSceneVisibility = (ev) => {
+      const frame = this.renderRoot && this.renderRoot.querySelector('iframe');
+      if (!frame || !frame.contentWindow) return;
+      try {
+        frame.contentWindow.postMessage(
+          { type: 'xuanji-page-visibility', visible: !!(ev.detail && ev.detail.visible) }, '*');
+      } catch (e) { /* 下行失败不影响页面 */ }
+    };
+    addEventListener('xuanji-scene-visibility', this._onSceneVisibility);
+  }
+
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    removeEventListener('message', this._onSceneMessage);
+    removeEventListener('xuanji-scene-visibility', this._onSceneVisibility);
+  }
+}
+
+/** Scene3D 组件 API：src 为受信制品路由（支持 `${...}` 动态绑定），mode 钉死 composed。 */
+export const Scene3dApi = {
+  name: 'Scene3D',
+  schema: spec(z
+    .object({
+      'src': DynamicStringSchema.describe('REF:#/$defs/DynamicString|The trusted hub artifact route (/artifacts/<id>/v<n>) of the scene template page to embed. Never an arbitrary URL or model-generated code.'),
+      'mode': z
+        .enum(['composed'])
+        .describe("The only supported composition mode: the scene renders inside the A2UI surface composition.")
+        .optional(),
+    })
+    .strict(), { mixins: [] }),
+};
+
+/** WebComponentImplementation（官方扩展面）：{name, schema, tagName, element}。 */
+export const Scene3dImplementation = {
+  ...Scene3dApi,
+  tagName: XuanjiScene3dElement.tagName,
+  element: XuanjiScene3dElement,
+};
+
+/**
+ * host catalog：basic catalog v1 + Scene3D 宿主组件（copyWith 追加语义：
+ * components 传入全量列表，故带原 basic 条目；catalogId/函数集/主题不变，
+ * 现有 `createSurface {catalogId: <basic>}` 消息无需改动即可解析 Scene3D）。
+ *
+ * 注意不能用 withEntries：它是替换语义且 functions 为必填——传单条
+ * Scene3D 会丢掉全部 basic 组件，缺省 functions 则在 rebuild 内直接
+ * TypeError（模块求值期抛出 → 动态 import 静默失败 → 页面无 PAGE_READY）。
+ */
+export const hostCatalog = basicCatalog.copyWith({
+  components: [...basicCatalog.components.values(), Scene3dImplementation],
+});
+
+// 注册自定义元素（官方扩展面 API，幂等：已注册同 tag 时跳过）。catalog
+// 入册只让 MessageProcessor 能解析 Scene3D；customElements 注册才让
+// a2ui-surface 真正渲染出该组件。
+registerUniversalElement(Scene3dImplementation);
+
 export { MessageProcessor, A2uiSurface, basicCatalog };
 
 // 升级门禁所需的结构化版本信息（build 脚本经 info bundle 提取写 provenance）。
 export const SDK_VERSIONS = { web_core: '0.17.0', lit: '0.17.0' };
 export const PROTOCOL_VERSION_MIN = '1.0';
-export const BASIC_COMPONENT_NAMES = Object.keys(basicCatalog.components);
+export const BASIC_COMPONENT_NAMES = [...basicCatalog.components.keys()];

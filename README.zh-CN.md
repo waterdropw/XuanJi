@@ -34,17 +34,29 @@
 
 ## 🎨 效果展示
 
-以下为 **QEMU 全链路实拍效果**（端侧 WPE WebKit 渲染上屏）：
+以下均为 **QEMU 全链路实拍**（端侧 WPE WebKit 渲染上屏），按载荷来源分组：
 
-| 开机待机（可信壳页） | 装配视图 | 爆炸视图 |
+**① A2UI 官方案例 · 官方渲染器直渲** —— 官方 v1.0 wire 载荷逐字推入 vendored 的 a2ui-project 官方 SDK 渲染器（schema 全量校验、零降级），不改编官方组件：
+
+| 官方订餐卡（官方 eval 载荷） | 官方画廊 · 咖啡点单卡 | 官方画廊 · 航班状态卡 |
 |---|---|---|
-| ![可信壳页开机待机界面](docs/images/boot-screen.jpg) | ![三维能量核心分析工作台 · 装配视图](docs/images/energy-core-1.jpg) | ![三维能量核心分析工作台 · 爆炸视图](docs/images/energy-core-2.jpg) |
+| ![A2UI 官方订餐卡](docs/images/a2ui-sdk-booking.jpg) | ![A2UI 官方画廊 · 咖啡点单卡](docs/images/a2ui-sdk-coffee-order.jpg) | ![A2UI 官方画廊 · 航班状态卡](docs/images/a2ui-sdk-flight-status.jpg) |
 
-| 机房运维诊断工作台 · 装配视图 | 机房运维诊断工作台 · 爆炸视图 |
+*订餐卡来自官方 eval 标准载荷（Book Now 经真实触控完成动作上行闭环）；点单卡/航班卡取自官方首页画廊典型案例（Card/Row/Column/Divider/Button 纯本地组合，无外链图片依赖）。*
+
+**② 项目自定义 Scene3D · 受信模板渲染** —— 模型只产出 scene_spec 数据，渲染与交互全部由受信 Three.js 场景模板代码完成（端侧 WebGL 实时渲染，非像素流）：
+
+| 三维能量核心分析工作台 · 装配视图 | 三维能量核心分析工作台 · 爆炸视图 |
 |---|---|
-| ![机房运维诊断工作台 · 装配视图](docs/images/industrial-ops-1.jpg) | ![机房运维诊断工作台 · 爆炸视图](docs/images/industrial-ops-2.jpg) |
+| ![三维能量核心分析工作台 · 装配视图](docs/images/energy-core-1.jpg) | ![三维能量核心分析工作台 · 爆炸视图](docs/images/energy-core-2.jpg) |
 
-*开机待机：璇玑七政导航 · 云端已就绪；三维能量核心分析工作台：拖动旋转 · 滚轮缩放 · 部件拾取 · 爆炸视图；机房运维诊断工作台：机柜/UPS/精密空调/桥架 · 异常告警联动 · 爆炸视图*
+*拖动旋转 · 滚轮缩放 · 部件拾取 · 爆炸视图：指针事件穿透 PageView 沙箱驱动真实 WebGL 重绘，面板与三维部件联动。*
+
+**③ 可信壳页 · 开机待机** —— Agent 不可达时的兜底界面，屏幕照常可用：
+
+| 开机待机（璇玑七政导航 · 云端已就绪） |
+|---|
+| ![可信壳页开机待机界面](docs/images/boot-screen.jpg) |
 
 **不做什么**（极简是纪律，不是口号）：
 

@@ -13,7 +13,17 @@
     "restaurant_two_column_list_v1_0.json": {
       "sha256": "2785b21d92d0b40bd7f05f78c8fccd45a6d549498e2eafa9dc1ee1b9eff24c08",
       "upstream": "eval/examples/payloads/restaurant_two_column_list_v1_0.json"
+    },
+    "coffee_order_v1_0.json": {
+      "sha256": "98a59b667e94eb38120ec14b3fefeff40724f8130fd578079f9b631be9ebbea6",
+      "origin": "composed",
+      "based_on": "官方首页画廊典型案例 Coffee Order（docs/assets/a2ui_gallery_examples.png），非逐字 vendored"
+    },
+    "flight_status_v1_0.json": {
+      "sha256": "aac42f7b7030728682e3eadbfcf5617b1ab14af992b17038430058ee648f1d02",
+      "origin": "composed",
+      "based_on": "官方首页画廊典型案例 Flight Status（docs/assets/a2ui_gallery_examples.png），非逐字 vendored"
     }
   },
-  "note": "A2UI 官方 eval 标准 surface 载荷（订餐卡片/列表），逐字 vendored，不改动原文；璇玑侧经 a2ui_compat 转换为 xuanji/display@1 内联 surface 后进入双机 e2e，验证 A2UI v1.0 语义兼容性。"
+  "note": "A2UI 官方 eval 标准 surface 载荷（订餐卡片/列表）逐字 vendored（origin: upstream，不改动原文）；coffee_order/flight_status 为官方首页画廊典型案例的璇玑侧复刻（origin: composed，仅使用官方 basic catalog v1 组件与官方 wire 语义，无外链图片依赖），每条均经 vendored 官方渲染器 schema 校验（web_runtime/a2ui/build/validate-fixtures.mjs，errors=0）。璇玑侧均经 a2ui_compat 转换或 SDK 直渲进入双机 e2e，验证 A2UI v1.0 语义兼容性。"
 }

@@ -42,3 +42,6 @@ docs-local/
 .vscode/*.code-workspace
 .vscode/settings.local.json
 .idea/
+
+# A2UI 渲染器构建依赖（package-lock.json 锁定，npm ci 可复现还原）
+node_modules/

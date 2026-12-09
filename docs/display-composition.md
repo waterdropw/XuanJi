@@ -200,6 +200,26 @@ Schema、Evolution Guide 与多家厂商 renderer/背书），原"生态快速�
   载荷 = scene_spec / 受信模板制品引用，渲染 = 三维场景模板可信代码）。
   2D 与 3D 走同一 session/surface/`view_rev` 链路，多轮修改统一为 A2UI
   增量消息（2D `updateDataModel`、3D scene patch）；可向上游提案。
+  **2026-12-08 落地**：`Scene3D` 进入设备 catalog（`ui.CATALOG` + 壳页
+  预装，`xuanji/display@1`）——childless、`src` 仅接受本枢制品路由
+  （`/artifacts/<id>/v<n>`，catalog pattern 承载 §6 特权校验，拒绝任意
+  URL/模型生成代码）、`mode` 钉死 `composed`；壳页在 surface 链路将其
+  渲染为沙箱 iframe（与 PageView 同机制，加载受信 scene_spec 模板制品），
+  灭屏/切换复用页面可见性下行契约（`xuanji-page-visibility`）。
+  **A2UI SDK 直渲页内的 Scene3D 已实施（2026-12-08）**：renderer bundle
+  构建入口按上游自定义组件扩展面（仿 catalog-vegachart 先例）注册
+  `Scene3D`（`spec()` 注解 zod schema + `A2uiLitElement` 子类
+  `xuanji-scene3d`，元素内嵌沙箱 iframe，src 限本枢制品路由），经
+  `basicCatalog.withEntries()` 派生 host catalog——catalogId/函数集不变，
+  现有 `createSurface` 消息无需改动；不改官方包源码，catalog 指纹仍锚定
+  上游 basic catalog 18 组件。嵌套链路（scene iframe → host 页 → 壳）：
+  scene 页 marker 由元素以 host 页身份中继给壳（壳只认 pageFrame 来源），
+  壳下发的 `xuanji-page-visibility` 由 host 页 CustomEvent 转入元素后
+  转发给 scene iframe；e2e `a2ui_sdk` 场景步骤验收 marker 中继 + 拖动
+  交互 + 像素变化。
+  `VideoWall`/composition 层（§3.3）涉及 DRM overlay plane 与硬解
+  DMABuf，QEMU 链路无法验收，待真机（M3）与 §9 开放问题（composition
+  schema 最小字段）收敛后实施。
 - 三档展示频谱保持：A2UI catalog 组合（本节）→ `scene_spec` 受信模板
   （[scene-templates.md](scene-templates.md)）→ 沙箱生成页（PageView）。
   `artifact_request` 与 `surface` 各管各的档位。

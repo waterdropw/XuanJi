@@ -1022,6 +1022,17 @@ async def _handle_message(
         device_id = orchestrator.authorize_surface(connection_id, surface_id)
         snapshot = orchestrator.snapshot(device_id, surface_id)
         return [snapshot] if snapshot is not None else []
+    if kind == "page.a2ui.sync":
+        # 页面（重）加载完成后的重放请求：壳页 PageView 每次报
+        # PAGE_READY 时发送。枢只在最近一批推送仍与当前视图同会话同
+        # rev 且未灭屏时回放 page.a2ui，否则不回消息——重放永远不会
+        # 把旧会话的内容投到新视图上。
+        surface_id = message.get("surface_id")
+        if not isinstance(surface_id, str) or not surface_id:
+            raise ValueError("page.a2ui.sync requires a surface_id")
+        device_id = orchestrator.authorize_surface(connection_id, surface_id)
+        replay = orchestrator.page_a2ui_sync(device_id, surface_id)
+        return [replay] if replay is not None else []
     logger.warning("unknown message type %r", kind)
     return [_error("unknown_type")]
 

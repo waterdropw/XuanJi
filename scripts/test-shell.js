@@ -96,6 +96,21 @@ function harness(options = {}) {
     }
   };
   context.window = context;
+  // Worker 总线 stub：壳页把 WS+心跳整体放进 Blob Worker（独立线程）。
+  // 沙箱在同一 vm 上下文内执行 blob 源码，共享 Socket/timer stub，
+  // 与真实浏览器中 Worker 与主线程共享 WebProcess 资源的行为对齐。
+  context.Blob = class { constructor(parts) { this._src = parts.map(String).join(''); } };
+  context.URL = { createObjectURL: blob => blob._src };
+  context.Worker = class {
+    constructor(src) {
+      const selfStub = { postMessage: data => { if (this.onmessage) this.onmessage({ data }); } };
+      context.__workerSelf = selfStub;
+      vm.runInContext(`var self = __workerSelf; (0, eval)(${JSON.stringify(src)});`, context,
+        { filename: 'worker-blob.js' });
+      this._self = selfStub;
+    }
+    postMessage(data) { if (this._self.onmessage) this._self.onmessage({ data }); }
+  };
   if (options.bridge) context.webkit = { messageHandlers: { xuanjiPower: { postMessage: value => power.push(value) } } };
   vm.createContext(context); vm.runInContext(source, context, { filename: htmlPath });
   function paint() { for (let i = 0; i < 2; i++) raf.splice(0).forEach(fn => fn()); }
@@ -391,6 +406,36 @@ test('page.a2ui relays official wire messages to the live PageView only', () => 
   assert.deepEqual(JSON.parse(JSON.stringify(pushed)),
     [{ type: 'xuanji-page-a2ui', messages }]);
 });
+test('PAGE_READY requests a2ui replay; same view/rev replay reaches the live iframe', () => {
+  const h = active();
+  const page = { component: 'PageView',
+    props: { src: 'http://10.0.2.2:8000/artifacts/a2ui-host/v1' }, children: [] };
+  h.msg(sw(2, column(text('页面'), page)));
+  const frame = h.elements.get('surface').children[0].children[1];
+  const pushed = [];
+  frame.contentWindow.postMessage = (msg) => pushed.push(msg);
+  const marker = () => h.emit('message',
+    { source: frame.contentWindow, data: { type: 'xuanji-page-marker', marker: 'XUANJI_PAGE_READY' } });
+  const messages = [{ version: '1.0', createSurface: { surfaceId: 'main' } }];
+  // 首载 PAGE_READY：向枢发 sync 请求（尚无批次可放，枢不回消息）。
+  marker();
+  assert.deepEqual(h.messages('page.a2ui.sync'),
+    [{ type: 'page.a2ui.sync', surface_id: 'main' }]);
+  assert.equal(pushed.length, 0);
+  // 页面重载（Cog 崩溃恢复路径）：新 PAGE_READY 再次 sync；枢回放同
+  // 会话同 rev 的最近一批 → 经既有 page.a2ui 通道转发进 iframe。
+  marker();
+  assert.equal(h.messages('page.a2ui.sync').length, 2);
+  h.msg({ type: 'page.a2ui', surface_id: 'main', session_id: 's1',
+          view_rev: 2, messages });
+  assert.deepEqual(JSON.parse(JSON.stringify(pushed)),
+    [{ type: 'xuanji-page-a2ui', messages }]);
+  // 非 PageView 视图（无 iframe）时 PAGE_READY 不发 sync。
+  h.msg(sw(3, text('plain')));
+  const syncBefore = h.messages('page.a2ui.sync').length;
+  h.emit('message', { source: {}, data: { type: 'xuanji-page-marker', marker: 'XUANJI_PAGE_READY' } });
+  assert.equal(h.messages('page.a2ui.sync').length, syncBefore);
+});
 test('A2UI page actions relay as a2ui: input text with lexical validation', () => {
   const h = active();
   const page = { component: 'PageView',
@@ -473,31 +518,39 @@ test('native bridge off/on and unsupported result still ACK logical black', () =
   h.emit('xuanji-power', { detail: { display: 'on', mode: 'dpms', success: true } });
   assert.equal(h.snapshot().power_mode, 'dpms');
 });
-test('ping continues during blank, pong seq/RTT validated, missing pong clears old UI at 15s', () => {
+test('ping continues during blank, pong seq/RTT validated, silence rebuilds socket and keeps rev', () => {
   const h = active(); h.msg(blank(2)); h.advance(5000); h.msg({ type: 'pong', seq: 2 });
   assert.equal(h.c.session.pongSeq, 2); h.advance(5000);
   assert.equal(h.messages('ping').length, 3);
   h.msg({ type: 'pong', seq: 1 }); h.msg({ type: 'pong', seq: 999 }); h.msg({ type: 'pong', seq: true });
   assert.equal(h.c.session.pongSeq, 2); h.advance(10000);
-  assert.equal(h.c.session.ready, false); assert.equal(h.c.session.display, 'on');
-  assert.equal(h.c.session.rev, 0); assert.equal(h.c.session.surface, null);
+  // pong 静默 15s：Worker 只重建 socket（不通知主线程毁视图），
+  // 业务状态与 rev 保留——同 rev 重放会被等 rev 守卫跳过。
+  assert.equal(h.c.session.ready, false); assert.equal(h.c.session.rev, 2);
+  h.advance(1000); assert.equal(h.sockets.length, 2); h.ready();
+  h.msg(blank(2)); assert.equal(h.c.session.rev, 2); assert.equal(h.c.session.ready, true);
 });
 test('busy incoming surface traffic cannot replace a pong for heartbeat', () => {
   const h = active(); h.advance(10000); h.msg(sw(2)); h.advance(5000);
-  assert.equal(h.c.session.ready, false); assert.equal(h.elements.get('surface').children.length, 0);
+  // 静默 15s 只重建连接：业务视图保留等待重放，不再清空。
+  assert.equal(h.c.session.ready, false);
+  assert.ok(h.elements.get('surface').children.length > 0);
 });
-test('close clears old business/rev/pending and new epoch starts with full snapshot only', () => {
+test('close keeps view/rev; reconnect skips same-rev replay, newer snapshot applies', () => {
   const h = active(); h.c.requestResync(); h.sockets[0].close();
+  // 瞬断：主线程保留视图与 rev，等待 Worker 重连（不清业务、不重置会话）。
   assert.equal(h.c.session.ready, false); assert.equal(h.c.session.resyncPending, false);
-  assert.equal(h.elements.get('surface').children.length, 0); assert.equal(h.c.session.sessionId, null);
-  h.advance(1000); h.ready(); h.msg(patch(1, 2, [dm(1)]));
-  assert.equal(h.c.session.rev, 0); h.msg(sw(1, text('new epoch'))); assert.equal(h.c.session.rev, 1);
+  assert.equal(h.elements.get('surface').textContent, '0+1'); assert.equal(h.c.session.rev, 1);
+  h.advance(1000); h.ready();
+  h.msg(sw(1)); assert.equal(h.elements.get('surface').textContent, '0+1');
+  h.msg(sw(2, text('new epoch'))); h.paint();
+  assert.equal(h.c.session.rev, 2); assert.equal(h.elements.get('surface').textContent, 'new epoch');
 });
 test('old socket open/message/close/error cannot pollute current connection or send old ACK', () => {
-  const h = active(), old = h.sockets[0]; old.close(); h.advance(1000); h.ready(); h.msg(sw(1, text('fresh')));
+  const h = active(), old = h.sockets[0]; old.close(); h.advance(1000); h.ready(); h.msg(sw(2, text('fresh')));
   const helloCount = h.messages('device.hello').length;
   old.onopen(); old.message(sw(999)); old.onclose(); old.onerror(); h.paint();
-  assert.equal(h.c.session.ready, true); assert.equal(h.c.session.rev, 1);
+  assert.equal(h.c.session.ready, true); assert.equal(h.c.session.rev, 2);
   assert.equal(h.messages('device.hello').length, helloCount); assert.equal(h.elements.get('surface').textContent, 'fresh');
 });
 test('same DEVICE/BOOT survives Cog reload; different boot/device isolated; storage load failure safe', () => {
@@ -525,10 +578,13 @@ test('malformed input baseline does not corrupt monotonic sequence', () => {
     h.ready(); assert.equal(h.c.session.inputSeq, 0);
   }
 });
-test('constructor/send failure recovers to preinstalled system page', () => {
-  const h = harness({ constructThrows: true }); h.advance(1000); assert.equal(h.c.session.ready, false);
+test('constructor/send failure keeps retrying without a half-ready session', () => {
+  const h = harness({ constructThrows: true }); h.advance(1000); h.advance(2000);
+  assert.equal(h.c.session.ready, false); assert.equal(h.c.busLive, false);
   const broken = harness({ sendThrows: true }); broken.sockets[0].open();
-  assert.equal(broken.c.session.ready, false); assert.equal(broken.c.ws, null);
+  // 发送失败由 Worker 吞掉重试：主线程不误判连接死亡、不清视图。
+  assert.equal(broken.c.session.ready, false);
+  assert.equal(broken.sockets[0].readyState, 1);
 });
 test('real diagnostics pointer emits surface.resync and actual bounds/visibility state', async () => {
   const h = active(); h.elements.get('resync-button').pointer();

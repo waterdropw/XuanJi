@@ -1,5 +1,7 @@
 """Tests for A2UI v1.0 surface snapshots and versioned surface display state."""
 
+import re
+
 from datetime import datetime, timezone
 
 import pytest
@@ -238,6 +240,63 @@ def test_build_snapshot_rejects_unknown_component():
         build_snapshot(unknown_component_surface("Iframe"), "hello")
 
 
+def test_scene3d_host_component_accepts_trusted_artifact_url():
+    """Scene3D 宿主组件（display-composition.md §3.2）：受信制品路由通过。"""
+    snapshot = build_snapshot(
+        {
+            "surfaceId": "main",
+            "catalogId": CATALOG_ID,
+            "components": [
+                {"id": "root", "component": {"type": "Scene3D",
+                    "src": "http://hub:8000/artifacts/scene-workbench/v3",
+                    "mode": "composed"}},
+            ],
+            "dataModel": {},
+        },
+        "工作台",
+    )
+    assert snapshot["components"][0]["component"]["type"] == "Scene3D"
+    assert snapshot["components"][0]["component"]["src"].endswith(
+        "/artifacts/scene-workbench/v3")
+
+
+def test_scene3d_rejects_non_artifact_and_non_composed_props():
+    """特权校验（§6）：src 必须是本枢制品路由；mode 只接受 composed。"""
+    def scene3d(**props):
+        base = {"src": "http://hub:8000/artifacts/scene-x/v1", "mode": "composed"}
+        base.update(props)
+        return {
+            "surfaceId": "main",
+            "catalogId": CATALOG_ID,
+            "components": [{"id": "root", "component": {"type": "Scene3D", **base}}],
+            "dataModel": {},
+        }
+
+    # 任意 URL / 非制品路径 / 模型生成页都拒绝——特权资源只走受信模板制品
+    with pytest.raises(ValueError):
+        build_snapshot(scene3d(src="http://evil.example.com/page.html"), "hi")
+    with pytest.raises(ValueError):
+        build_snapshot(scene3d(src="http://hub:8000/static/pool.html"), "hi")
+    with pytest.raises(ValueError):
+        build_snapshot(scene3d(src="http://hub:8000/artifacts/../secret"), "hi")
+    # mode 是组合预设钉死的：其它预设（如 video-wall）走 display composition
+    with pytest.raises(ValueError):
+        build_snapshot(scene3d(mode="fullscreen"), "hi")
+    # childless：3D 视口内不放 2D 组件
+    with pytest.raises(ValueError):
+        build_snapshot({
+            "surfaceId": "main",
+            "catalogId": CATALOG_ID,
+            "components": [
+                {"id": "root", "component": {"type": "Scene3D",
+                    "src": "http://hub:8000/artifacts/scene-x/v1", "mode": "composed",
+                    "children": ["t"]}},
+                {"id": "t", "component": {"type": "Text", "text": "in"}},
+            ],
+            "dataModel": {},
+        }, "hi")
+
+
 def test_build_snapshot_renders_message_and_normalizes_surface():
     snapshot = build_snapshot(empty_panel_surface(), "你好")
     assert snapshot["components"] == [
@@ -423,10 +482,15 @@ def test_resync_after_display_off_switch_returns_full_snapshot(tmp_path):
     assert manager.ack("panel-1", "main", off["view_rev"]) is True
 
 
-def _host_page_device(manager: SurfaceManager) -> dict:
+def _host_page_device(
+    manager: SurfaceManager,
+    device_id: str = "panel-1",
+    session_id: str = "s1",
+    data_model: dict | None = None,
+) -> dict:
     """Present a full-screen PageView page (SDK direct-render path)."""
     return manager.switch(
-        "panel-1", "main", "s1",
+        device_id, "main", session_id,
         ui={
             "surfaceId": "main",
             "catalogId": CATALOG_ID,
@@ -434,7 +498,7 @@ def _host_page_device(manager: SurfaceManager) -> dict:
                 {"id": "page", "component": {"type": "PageView",
                                               "src": "http://10.0.2.2:8000/artifacts/a2ui-host/v1"}},
             ],
-            "dataModel": {},
+            "dataModel": data_model if data_model is not None else {},
         },
     )
 
@@ -483,6 +547,43 @@ def test_push_a2ui_rejects_stale_or_invalid_state(tmp_path):
         manager.push_a2ui("panel-1", "main", "s1", rev, messages)
 
 
+def test_page_a2ui_sync_replays_only_matching_live_view(tmp_path):
+    """页面重载重放：同会话同 rev 才回放；新视图/patch/灭屏/他机一律拒绝。"""
+    manager = SurfaceManager(Store(tmp_path / "shu.db"))
+    switch = _host_page_device(manager)
+    messages = [
+        {"version": "1.0", "createSurface": {"surfaceId": "main"}},
+        {"version": "1.0", "updateComponents": {"components": []}},
+    ]
+    # 未推送过任何批次：重放请求返回 None（首载 PAGE_READY 的空同步）。
+    assert manager.page_a2ui_sync("panel-1", "main") is None
+    wire = manager.push_a2ui("panel-1", "main", "s1", switch["view_rev"], messages)
+    # 页面重载（Cog 崩溃重启）后的同步：返回与推送完全一致的批次。
+    replay = manager.page_a2ui_sync("panel-1", "main")
+    assert replay == wire
+    # 重新 present（新视图，带可 patch 的 dataModel）：旧批次失效。
+    fresh = _host_page_device(manager, data_model={"n": 1})
+    assert manager.page_a2ui_sync("panel-1", "main") is None
+    wire2 = manager.push_a2ui("panel-1", "main", "s1", fresh["view_rev"], messages)
+    assert manager.page_a2ui_sync("panel-1", "main") == wire2
+    # patch 使 view_rev 前进：旧批次不再匹配当前视图；patch 后重新推送
+    # 即恢复重放（增量更新内容本就该由调用方重推）。
+    manager.patch(
+        "panel-1", "main", "s1",
+        ops=[{"type": "updateDataModel", "values": {"/n": 2}}],
+        base_view_rev=fresh["view_rev"],
+    )
+    assert manager.page_a2ui_sync("panel-1", "main") is None
+    # 设备隔离：他机即使同 rev 也拿不到别人的批次。
+    other = _host_page_device(manager, device_id="panel-2", session_id="s2")
+    wire3 = manager.push_a2ui("panel-2", "main", "s2", other["view_rev"], messages)
+    assert manager.page_a2ui_sync("panel-1", "main") is None
+    assert manager.page_a2ui_sync("panel-2", "main") == wire3
+    # 灭屏：页面已释放，重放请求返回 None。
+    manager.blank("panel-2", "main")
+    assert manager.page_a2ui_sync("panel-2", "main") is None
+
+
 def test_host_page_html_locks_renderer_import_and_diag_channel():
     """A2UI host 页面模板：锁定制品 import + 诊断 marker + 双向通道 + 探针。"""
     from xuanji_shu.a2ui_host import host_page_html, renderer_import_url
@@ -493,12 +594,23 @@ def test_host_page_html_locks_renderer_import_and_diag_channel():
     for token in ("XUANJI_PAGE_READY", "xuanji-page-a2ui", "xuanji-page-action",
                   "xuanji-page-marker", "processMessagesWithErrors"):
         assert token in html
+    # Scene3D 嵌套链路（宿主组件见 renderer bundle）：壳下发的灭屏/亮屏经
+    # CustomEvent 转入元素，元素再转发给嵌套 scene iframe。
+    for token in ("xuanji-page-visibility", "xuanji-scene-visibility"):
+        assert token in html
     # 交互探针：label 经 JSON 字面量烧进页面；非法 label/URL 拒绝。
     probed = host_page_html(renderer_import_url(1), probe_label="Book Now")
     assert '"Book Now"' in probed
     assert "XUANJI_A2UI_ERRORS:" in probed
     assert "XUANJI_A2UI_PICK:" in probed and "XUANJI_A2UI_PICK_MISS" in probed
     assert host_page_html(renderer_import_url(1)).count("__PROBE_LABEL__") == 0
+    # 模板是 Python 字符串：JS 正则里的 \r\n 必须写成 \\r\\n，否则 Python
+    # 会把转义解析成真实 CR/LF 写进页面——正则字面量跨行 = 整个 module
+    # 脚本语法错误 = 无 marker、无 renderer 请求的静默黑屏（曾踩坑）。
+    script = html.split('<script type="module">')[1].split('</script>')[0]
+    assert "\r" not in script, "页面脚本含裸 CR（Python 模板吞了 JS 转义）"
+    assert re.search(r"/\[[^/\]]*[\r\n]", script) is None, \
+        "JS 正则字面量内不得出现真实换行"
     with pytest.raises(ValueError):
         host_page_html("https://evil.example.com/renderer.mjs")
     with pytest.raises(ValueError):

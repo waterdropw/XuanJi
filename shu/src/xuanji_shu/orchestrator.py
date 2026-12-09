@@ -104,6 +104,14 @@ class Orchestrator:
         """Current complete view, or ``None`` when never displayed."""
         return self._surfaces.resync(device_id, surface_id)
 
+    def page_a2ui_sync(self, device_id: str, surface_id: str) -> dict | None:
+        """Last pushed page.a2ui batch if it still matches the live view.
+
+        壳页页面（重）加载完成（PAGE_READY）后请求重放：只有批次仍与
+        当前视图同会话同 rev 且未灭屏时才返回，否则 ``None``。
+        """
+        return self._surfaces.page_a2ui_sync(device_id, surface_id)
+
     def handle_ack(self, device_id: str, surface_id: str, view_rev: int) -> dict:
         """Answer ``surface.ack`` with ok or the revision mismatch."""
         if self._surfaces.ack(device_id, surface_id, view_rev):

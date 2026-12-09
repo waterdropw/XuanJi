@@ -31,9 +31,13 @@
     padding: 1.6vmin 4vmin; border: .3vmin solid rgba(232,228,216,.4); border-radius: 1.5vmin; }
   .ui-page { width: 84vmin; height: 56vmin; border: .25vmin solid rgba(232,228,216,.3);
     background: #fff; }
+  /* Scene3D 宿主组件：矩形 3D 视口，与 ui-page 同布局语义；嵌在 Row/Column
+     中时保持边框（区分视口与面板），作为业务树根时同 ui-page 铺满。 */
+  .ui-scene3d { width: 84vmin; height: 56vmin; border: .25vmin solid rgba(232,228,216,.3);
+    background: #000; }
   /* 生成页作为业务树根时铺满屏幕：页面自身承载完整视觉，不留壳层边框/留白。 */
   #surface.page-mode { padding: 0; gap: 0; }
-  #surface.page-mode .ui-page { width: 100%; height: 100%; border: none;
+  #surface.page-mode .ui-page, #surface.page-mode .ui-scene3d { width: 100%; height: 100%; border: none;
     background: #000; }
   #diagnostic-controls { position: fixed; right: 2vmin; bottom: 2vmin; z-index: 10; }
   /* 诊断自动化挂钩：只在 diagnostics=1 的调试/验收镜像创建；视觉透明但
@@ -57,16 +61,18 @@ var WS_URL = PARAMS.get('ws') || 'ws://10.0.2.2:8000/ws/v1';
 var DEVICE_ID = PARAMS.get('device') || 'panel-1';
 var BOOT_ID = PARAMS.get('boot') || 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 var SEQ_KEY = 'xuanji:last_input_seq:' + JSON.stringify([DEVICE_ID, BOOT_ID]);
-var PING_INTERVAL_MS = 5000, PONG_TIMEOUT_MS = 15000, RESYNC_TIMEOUT_MS = 3000;
+var RESYNC_TIMEOUT_MS = 3000; // PING 周期与 PONG 超时由 Worker 线程持有（见 workerMain）。
 var MAX_RESYNC_ATTEMPTS = 3, DIAGNOSTIC_TIMEOUT_MS = 3000;
 var MAX_NODES = 512, MAX_DEPTH = 32, MAX_TREE_BYTES = 65536, MAX_MESSAGE_BYTES = 131072;
 var MAX_DATA_MODEL_BYTES = 16384;
-var session = { ready: false, inputSeq: 0, rev: 0, hbSeq: 0, pongSeq: 0,
+var session = { ready: false, inputSeq: 0, rev: 0, pongSeq: 0,
   sessionId: null, surface: null, display: 'on', wakeMask: ['network', 'touch'],
   resyncPending: false, resyncCount: 0, powerMode: 'unsupported', powerAckCount: 0 };
-var ws = null, epoch = 0, retryS = 1, reconnectTimer = null, pingTimer = null;
-var resyncTimer = null, lastPongAt = 0, commit = 0;
-var pendingPings = new Map();
+var epoch = 0, commit = 0, resyncTimer = null;
+// 连接总线：WS 与心跳整体运行在 Worker 线程。主线程被同一 WebProcess
+// 的重活（SDK 直渲渲染、3D 合成）长时间阻塞时，心跳照常收发，壳不再
+// 因 pong 静默误判并自毁视图——这正是 SDK 推送后白屏的根因。
+var bus = null, busLive = false;
 var diagnosticEnabled = PARAMS.get('diagnostics') === '1';
 var diagnosticBusy = false, diagnosticDirty = false, diagnosticSeq = 0, resyncAttempts = 0;
 var PAGE_ID = window.crypto && typeof window.crypto.randomUUID === 'function' ? window.crypto.randomUUID()
@@ -75,11 +81,25 @@ var buttonNodes = Object.create(null);
 // 当前生成页 iframe（PageView）：诊断上报其内容盒，供 e2e 把页面内
 // 坐标（如模板上报的控件矩形）映射到屏幕坐标。
 var pageFrame = null;
+// 页面可见性下行（灭屏停绘/亮屏恢复）：资源生命周期基线——灭屏后页面
+// 不得继续渲染（rAF/GL 功耗与重建成本），页面销毁前也先通知停绘，
+// 避免"旧页面上屏最后动作"。iframe 跨源（sandbox 无 allow-same-origin），
+// 只能 postMessage 契约；页面侧监听约定见生成提示词与受信模板。
+function notifyPageVisibility(visible) {
+  if (!pageFrame || !pageFrame.contentWindow) return;
+  try {
+    pageFrame.contentWindow.postMessage(
+      { type: 'xuanji-page-visibility', visible: visible }, '*');
+  } catch (e) { /* 页面尚未加载完成时 target-origin 校验失败，可忽略 */ }
+  // 隐藏作为第二重保险：不依赖页面配合（如未实现约定的生成页），
+  // rAF 会因不可见被浏览器节流/停调
+  pageFrame.style.visibility = visible ? 'visible' : 'hidden';
+}
 // 生成页诊断标记（仅受信模板白名单语法）：iframe console 在 Cog/WPE
 // 下不落 /tmp/cog.log，故页面 postMessage 到壳，由壳写入诊断文件。
 var pageMarkers = [];
 var pageMarkerSeq = 0;
-var PAGE_MARKER_RE = /^XUANJI_(PAGE_READY|PICK:[a-z0-9-]{1,32}|PANEL:[a-z0-9-]{1,32}|PART:[a-z0-9-]{1,32}:-?\d+,-?\d+|EXPLODE:[01]|CONTROL:explode:-?\d+,-?\d+,\d+,\d+|A2UI_ERRORS:[0-9]+|A2UI_PICK:-?[0-9]+,-?[0-9]+,[0-9]+,[0-9]+|A2UI_PICK_MISS|A2UI_PUSH:[0-9]+|A2UI_ACTION:[A-Za-z][A-Za-z0-9_.]{0,47}|A2UI_ACTION_BAD:[A-Za-z0-9_ .,:{}"-]{0,60}|A2UI_(POINTERDOWN|POINTERUP|MOUSEDOWN|MOUSEUP|TOUCHSTART|CLICK|POINTERMOVE):-?\d+,-?\d+,[a-z0-9-]{1,12}|A2UI_PAGE_ERROR:.{1,80})$/;
+var PAGE_MARKER_RE = /^XUANJI_(PAGE_READY|PAGE_GL_LOST|PAGE_GL_RESTORED|PICK:[a-z0-9-]{1,32}|PANEL:[a-z0-9-]{1,32}|PART:[a-z0-9-]{1,32}:-?\d+,-?\d+|EXPLODE:[01]|CONTROL:explode:-?\d+,-?\d+,\d+,\d+|A2UI_ERRORS:[0-9]+|A2UI_PICK:-?[0-9]+,-?[0-9]+,[0-9]+,[0-9]+|A2UI_PICK_MISS|A2UI_PUSH:[0-9]+|A2UI_ACTION:[A-Za-z][A-Za-z0-9_.]{0,47}|A2UI_ACTION_BAD:[A-Za-z0-9_ .,:{}"-]{0,60}|A2UI_(POINTERDOWN|POINTERUP|MOUSEDOWN|MOUSEUP|TOUCHSTART|CLICK|POINTERMOVE):-?\d+,-?\d+,[a-z0-9-]{1,12}|A2UI_PAGE_ERROR:.{1,80})$/;
 // A2UI SDK 直渲页（官方渲染器制品）的通道约束：上行 action 名词法；下行
 // wire 消息体积上限（官方 payload 21 组件 ≈ 15KB，留 8 倍余量）。
 var A2UI_ACTION_RE = /^[A-Za-z][A-Za-z0-9_.]{0,47}$/;
@@ -92,10 +112,14 @@ var CATALOG = Object.freeze({
   Text: Object.freeze({ props: Object.freeze({ text: 1 }) }),
   Column: Object.freeze({ props: Object.freeze({}) }),
   Button: Object.freeze({ props: Object.freeze({ text: 1, action: 1 }) }),
-  PageView: Object.freeze({ props: Object.freeze({ src: 1 }), childless: true, required: Object.freeze(['src']) })
+  PageView: Object.freeze({ props: Object.freeze({ src: 1 }), childless: true, required: Object.freeze(['src']) }),
+  // 特权宿主组件（display-composition.md §3.2/§6）：矩形 3D 视口，src 只能
+  // 是枢制品路由（/artifacts/<id>/v<n>，枢侧 catalog pattern 同源校验），
+  // 指向受信 scene_spec 模板制品，绝不加载任意 URL/模型生成代码
+  Scene3D: Object.freeze({ props: Object.freeze({ src: 1, mode: 1 }), childless: true, required: Object.freeze(['src']) })
 });
 var EVENTS = Object.freeze({ 'counter.increment': 1 });
-var COMPONENTS = Object.freeze({ TextPanel: 'ui-panel', Column: 'ui-col', Text: 'ui-text', Button: 'ui-btn', PageView: 'ui-page' });
+var COMPONENTS = Object.freeze({ TextPanel: 'ui-panel', Column: 'ui-col', Text: 'ui-text', Button: 'ui-btn', PageView: 'ui-page', Scene3D: 'ui-scene3d' });
 var BINDING_RE = /^\$\.dataModel((?:\.[A-Za-z0-9_-]+)+)$/;
 var COMPONENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 function record(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
@@ -240,14 +264,16 @@ function buildSurface(payload, bounds) {
     if (own(built, id)) throw new Error('cycle');
     built[id] = 1;
     var entry = byId[id], c = entry.component, el;
-    if (c.type === 'PageView') {
-      // 生成页面容器：独立 iframe + sandbox（无 allow-same-origin，隔离壳页
-      // 来源）；故障/切换时随 replaceChildren 释放，控制通道不受影响。
+    if (c.type === 'PageView' || c.type === 'Scene3D') {
+      // 生成页面容器（PageView）/ 3D 宿主组件（Scene3D）：独立 iframe +
+      // sandbox（无 allow-same-origin，隔离壳页来源）；Scene3D 的 src 由枢
+      // 侧 catalog pattern 约束为本枢制品路由，指向受信 scene_spec 制品。
+      // 故障/切换时随 replaceChildren 释放，控制通道不受影响。
       el = document.createElement('iframe');
-      el.className = COMPONENTS.PageView;
+      el.className = COMPONENTS[c.type];
       el.src = resolveValue(c.src, payload.dataModel);
       el.setAttribute('sandbox', 'allow-scripts allow-pointer-lock');
-      el.setAttribute('title', 'xuanji-page');
+      el.setAttribute('title', c.type === 'Scene3D' ? 'xuanji-scene3d' : 'xuanji-page');
       pageFrame = el; pageRoot = true;
       return el;
     }
@@ -273,6 +299,8 @@ function buildSurface(payload, bounds) {
   return { el: rootEl, pageRoot: pageRoot };
 }
 function clearBusiness() {
+  // 页面销毁前先通知停绘：避免移除瞬间页面仍在请求 rAF/GL 提交
+  notifyPageVisibility(false);
   var surfaceEl = document.getElementById('surface');
   surfaceEl.replaceChildren();
   surfaceEl.style.display = 'none';
@@ -285,6 +313,9 @@ function setDisplay(display) {
   session.display = display;
   document.getElementById('blackout').style.display = display === 'off' ? 'block' : 'none';
   document.getElementById('diagnostic-controls').style.display = display === 'on' ? 'block' : 'none';
+  // 灭屏停绘 / 亮屏恢复（资源生命周期基线）：blackout 只是视觉遮挡，
+  // 页面渲染必须由页面自身停止（可见性消息），壳侧再叠 visibility 隐藏
+  if (changed) notifyPageVisibility(display === 'on');
   if (changed) {
     session.powerMode = 'unsupported';
     try {
@@ -315,6 +346,12 @@ addEventListener('message', function (ev) {
     pageMarkerSeq += 1;
     pageMarkers.push({ seq: pageMarkerSeq, marker: data.marker });
     if (pageMarkers.length > 64) pageMarkers.shift();
+    // 页面（重）加载完成：向枢请求重放最近一批 page.a2ui。枢校验
+    // 会话/rev 匹配后才回放；无批可放时不回消息。Cog 崩溃重启、
+    // WebKit 进程重建导致的页面重载由此恢复 SDK 直渲内容。
+    if (data.marker === 'XUANJI_PAGE_READY') {
+      send({ type: 'page.a2ui.sync', surface_id: 'main' });
+    }
     reportDiagnostics();
     return;
   }
@@ -336,7 +373,7 @@ function finishResync() {
 }
 function requestResync() {
   if (!session.ready || session.resyncPending) return;
-  if (resyncAttempts >= MAX_RESYNC_ATTEMPTS) { loseConnection(ws); return; }
+  if (resyncAttempts >= MAX_RESYNC_ATTEMPTS) { loseConnection(); return; }
   resyncAttempts += 1;
   session.resyncPending = true; session.resyncCount += 1;
   var thisEpoch = epoch;
@@ -357,6 +394,8 @@ function afterPaint() {
   }); });
 }
 function applySurface(payload, m) {
+  // switch 路径不经 clearBusiness：旧页面销毁前先通知停绘，再替换
+  notifyPageVisibility(false);
   pageFrame = null;
   var surfaceEl = document.getElementById('surface');
   // 根组件是 PageView 时进入全屏页面模式（无壳层边框/留白）。
@@ -406,12 +445,13 @@ function patchSurface(m) {
     components: JSON.parse(JSON.stringify(prev.components)), dataModel: model });
 }
 function sendInput(text) {
-  if (!session.ready || !ws || ws.readyState !== 1 || session.inputSeq >= Number.MAX_SAFE_INTEGER) return;
+  if (!session.ready || !busLive || session.inputSeq >= Number.MAX_SAFE_INTEGER) return;
   if (session.display === 'off') {
     if (session.wakeMask.indexOf('touch') < 0) return;
     text = '唤醒'; // 只上报输入，不移除遮罩，不选择 Session 或路由。
   }
   session.inputSeq += 1; storeSeqBaseline();
+  if (bus) bus.postMessage({ type: 'seq', n: session.inputSeq });
   send({ type: 'input.event', event_id: JSON.stringify([BOOT_ID, session.inputSeq]),
     input_seq: session.inputSeq, device_id: DEVICE_ID, boot_id: BOOT_ID, surface_id: 'main', text: text });
   reportDiagnostics();
@@ -424,15 +464,10 @@ function onMsg(ev) {
       || (m.boot_id !== undefined && m.boot_id !== BOOT_ID)) return;
   if (m.type === 'device.ready') {
     if (session.ready) return;
-    session.ready = true; retryS = 1; renderBar(); return;
+    session.ready = true; renderBar(); return;
   }
   if (m.type === 'pong') {
-    if (uint(m.seq) && m.seq > session.pongSeq && pendingPings.has(m.seq)) {
-      document.getElementById('rtt').textContent = 'RTT ' + Math.round(performance.now() - pendingPings.get(m.seq)) + 'ms';
-      session.pongSeq = m.seq; lastPongAt = performance.now();
-      pendingPings.forEach(function (_, seq) { if (seq <= m.seq) pendingPings.delete(seq); });
-      reportDiagnostics();
-    }
+    // pong 由 Worker 线程拦截处理（onBusMessage），主线程不参与心跳计时。
     return;
   }
   if (!session.ready || m.surface_id !== 'main') return;
@@ -487,48 +522,123 @@ function onMsg(ev) {
   } catch (e) { requestResync(); }
 }
 function send(obj) {
-  if (!ws || ws.readyState !== 1) return false;
-  try { ws.send(JSON.stringify(obj)); return true; } catch (e) { loseConnection(ws); return false; }
+  if (!bus || !busLive) return false;
+  try { bus.postMessage({ type: 'send', msg: obj }); return true; } catch (e) { return false; }
 }
-function loseConnection(socket) {
-  if (socket !== ws) return;
-  ws = null; epoch += 1; commit += 1;
-  if (pingTimer !== null) clearInterval(pingTimer);
-  pingTimer = null; pendingPings.clear(); finishResync();
-  session.ready = false; session.rev = 0; session.hbSeq = 0; session.pongSeq = 0;
+function loseConnection() {
+  // 主动硬复位（resync 耗尽等协议级故障）：清视图并要求 Worker 重建连接。
+  // WS 抖动不进入此路径——Worker 自行重连，视图按 view_rev 守卫保留。
+  epoch += 1; commit += 1; finishResync();
+  session.ready = false; session.rev = 0; session.pongSeq = 0;
   clearBusiness(); session.wakeMask = ['network', 'touch']; setDisplay('on'); renderBar();
-  try { socket.close(); } catch (e) { /* 已失效。 */ }
-  scheduleReconnect();
+  if (bus) { try { bus.postMessage({ type: 'reconnect' }); } catch (e) { /* 总线不可用。 */ } }
 }
-function scheduleReconnect() {
-  if (reconnectTimer !== null) return;
-  reconnectTimer = setTimeout(function () { reconnectTimer = null; connect(); }, retryS * 1000);
-  retryS = Math.min(retryS * 2, 10);
-}
-function connect() {
-  if (ws) return;
-  var socket, thisEpoch = ++epoch;
-  try { socket = new WebSocket(WS_URL); } catch (e) { scheduleReconnect(); return; }
-  ws = socket;
-  function current() { return ws === socket && epoch === thisEpoch; }
-  socket.onopen = function () {
-    if (!current()) return;
-    loadSeqBaseline(); lastPongAt = performance.now();
-    pingTimer = setInterval(sendPing, PING_INTERVAL_MS);
-    send({ type: 'device.hello', device_id: DEVICE_ID, boot_id: BOOT_ID, role: 'kiosk',
-      protocol_ver: 1, surfaces: ['main'], input_sources: ['touch'], capabilities: ['touch'],
-      last_input_seq: session.inputSeq });
-    sendPing();
+// 心跳与 WS 生命周期整体搬进 Worker 线程：主线程卡死不再饿死心跳。
+function workerMain(wsUrl, deviceId, bootId, initialSeq) {
+  var PING_INTERVAL_MS = 5000, PONG_TIMEOUT_MS = 15000;
+  var ws = null, retryS = 1, reconnectTimer = null, pingTimer = null;
+  var lastPongAt = 0, hbSeq = 0, pending = new Map(), lastSeq = initialSeq || 0;
+  function send(obj) {
+    if (ws && ws.readyState === 1) { try { ws.send(JSON.stringify(obj)); } catch (e) { /* 丢弃。 */ } }
+  }
+  function ping() {
+    if (!ws || ws.readyState !== 1) return;
+    if (performance.now() - lastPongAt >= PONG_TIMEOUT_MS) {
+      // pong 静默：只重建 socket，不通知主线程毁视图。枢在 hello 后
+      // 按快照重放；同 view_rev 重放会被壳的等 rev 守卫跳过，
+      // PageView iframe（含 SDK 已推送内容）原样保留。
+      try { ws.close(); } catch (e) { /* 关闭回调负责收尾。 */ }
+      return;
+    }
+    hbSeq += 1; pending.set(hbSeq, performance.now());
+    send({ type: 'ping', seq: hbSeq });
+  }
+  function scheduleReconnect() {
+    if (reconnectTimer !== null) return;
+    reconnectTimer = setTimeout(function () { reconnectTimer = null; connect(); }, retryS * 1000);
+    retryS = Math.min(retryS * 2, 10);
+  }
+  function connect() {
+    if (ws) return;
+    var socket;
+    try { socket = new WebSocket(wsUrl); } catch (e) { scheduleReconnect(); return; }
+    ws = socket;
+    socket.onopen = function () {
+      if (ws !== socket) return;
+      retryS = 1; lastPongAt = performance.now();
+      pingTimer = setInterval(ping, PING_INTERVAL_MS);
+      send({ type: 'device.hello', device_id: deviceId, boot_id: bootId, role: 'kiosk',
+        protocol_ver: 1, surfaces: ['main'], input_sources: ['touch'], capabilities: ['touch'],
+        last_input_seq: lastSeq });
+      ping();
+      self.postMessage({ type: 'open' });
+    };
+    socket.onmessage = function (ev) {
+      if (ws !== socket) return;
+      var m;
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (!m || typeof m !== 'object' || Array.isArray(m)) return;
+      if (m.type === 'pong') {
+        // 只认自己发出且未应答的 ping 回显：单调、防伪造、防旧帧。
+        if (!Number.isSafeInteger(m.seq) || !pending.has(m.seq)) return;
+        lastPongAt = performance.now();
+        var rtt = Math.round(performance.now() - pending.get(m.seq));
+        pending.forEach(function (_, seq) { if (seq <= m.seq) pending.delete(seq); });
+        self.postMessage({ type: 'pong', seq: m.seq, rtt: rtt });
+        return;
+      }
+      self.postMessage({ type: 'msg', message: m });
+    };
+    socket.onclose = socket.onerror = function () {
+      if (ws !== socket) return;
+      ws = null;
+      if (pingTimer !== null) { clearInterval(pingTimer); pingTimer = null; }
+      pending.clear();
+      self.postMessage({ type: 'closed' });
+      scheduleReconnect();
+    };
+  }
+  self.onmessage = function (ev) {
+    var d = ev.data || {};
+    if (d.type === 'seq' && Number.isFinite(d.n)) lastSeq = d.n;
+    else if (d.type === 'send') send(d.msg);
+    else if (d.type === 'reconnect') {
+      if (ws) { try { ws.close(); } catch (e) { /* onclose 收尾。 */ } }
+      else scheduleReconnect();
+    }
   };
-  socket.onmessage = function (ev) { if (current()) onMsg(ev); };
-  socket.onclose = function () { if (current()) loseConnection(socket); };
-  socket.onerror = function () { if (current()) loseConnection(socket); };
+  connect();
 }
-function sendPing() {
-  if (!ws || ws.readyState !== 1) return;
-  if (performance.now() - lastPongAt >= PONG_TIMEOUT_MS) { loseConnection(ws); return; }
-  session.hbSeq += 1; pendingPings.set(session.hbSeq, performance.now());
-  send({ type: 'ping', seq: session.hbSeq });
+function makeBus() {
+  if (bus) return;
+  var src = '(' + workerMain.toString() + ')(' + JSON.stringify(WS_URL) + ',' +
+    JSON.stringify(DEVICE_ID) + ',' + JSON.stringify(BOOT_ID) + ',' +
+    String(Number(session.inputSeq) || 0) + ');';
+  try {
+    bus = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+  } catch (e) { setTimeout(makeBus, 2000); return; } // 无 Worker 环境：定时重试。
+  bus.onmessage = function (ev) { onBusMessage(ev.data); };
+  bus.postMessage({ type: 'seq', n: session.inputSeq });
+}
+function onBusMessage(data) {
+  if (!data || typeof data.type !== 'string') return;
+  if (data.type === 'open') {
+    epoch += 1; commit += 1; busLive = true; renderBar(); return;
+  }
+  if (data.type === 'closed') {
+    // 瞬断：只标记未就绪并等待 Worker 重连，不清视图、不重置 rev——
+    // 同 view_rev 的重放会被跳过，PageView 内容不丢。挂起的 resync
+    // 计时器随 epoch 作废，一并收尾避免卡死重试循环。
+    epoch += 1; commit += 1; busLive = false; session.ready = false;
+    finishResync(); renderBar(); return;
+  }
+  if (data.type === 'pong') {
+    document.getElementById('rtt').textContent = 'RTT ' + data.rtt + 'ms';
+    session.pongSeq = data.seq; reportDiagnostics(); return;
+  }
+  if (data.type === 'msg' && data.message !== undefined && data.message !== null) {
+    onMsg({ data: JSON.stringify(data.message) });
+  }
 }
 function visible(el) {
   if (!el || !el.isConnected || !el.getClientRects().length) return false;
@@ -611,7 +721,7 @@ function reportDiagnostics() {
     reportDiagnostics();
   }, true);
   document.getElementById('meta').textContent = innerWidth + 'x' + innerHeight;
-  renderBar(); connect();
+  renderBar(); makeBus();
 })();
 </script>
 </body>

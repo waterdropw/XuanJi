@@ -1,0 +1,227 @@
+[
+  {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "main",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+    }
+  },
+  {
+    "version": "1.0",
+    "updateComponents": {
+      "surfaceId": "main",
+      "components": [
+        {
+          "id": "root",
+          "component": "Card",
+          "child": "order_column"
+        },
+        {
+          "id": "order_column",
+          "component": "Column",
+          "children": [
+            "coffee_title",
+            "coffee_subtitle",
+            "divider_menu",
+            "latte_row",
+            "latte_note",
+            "croissant_row",
+            "croissant_note",
+            "divider_totals",
+            "subtotal_row",
+            "tax_row",
+            "total_row",
+            "actions_row"
+          ]
+        },
+        {
+          "id": "coffee_title",
+          "component": "Text",
+          "text": "Sunrise Coffee"
+        },
+        {
+          "id": "coffee_subtitle",
+          "component": "Text",
+          "variant": "caption",
+          "text": "Order #1042 · Pickup in 12 min"
+        },
+        {
+          "id": "divider_menu",
+          "component": "Divider"
+        },
+        {
+          "id": "latte_row",
+          "component": "Row",
+          "justify": "spaceBetween",
+          "children": [
+            "latte_name",
+            "latte_price"
+          ]
+        },
+        {
+          "id": "latte_name",
+          "component": "Text",
+          "text": "Oat Milk Latte"
+        },
+        {
+          "id": "latte_price",
+          "component": "Text",
+          "text": "$6.45"
+        },
+        {
+          "id": "latte_note",
+          "component": "Text",
+          "variant": "caption",
+          "text": "Grande, Extra Shot, Warmed"
+        },
+        {
+          "id": "croissant_row",
+          "component": "Row",
+          "justify": "spaceBetween",
+          "children": [
+            "croissant_name",
+            "croissant_price"
+          ]
+        },
+        {
+          "id": "croissant_name",
+          "component": "Text",
+          "text": "Chocolate Croissant"
+        },
+        {
+          "id": "croissant_price",
+          "component": "Text",
+          "text": "$4.25"
+        },
+        {
+          "id": "croissant_note",
+          "component": "Text",
+          "variant": "caption",
+          "text": "Warmed"
+        },
+        {
+          "id": "divider_totals",
+          "component": "Divider"
+        },
+        {
+          "id": "subtotal_row",
+          "component": "Row",
+          "justify": "spaceBetween",
+          "children": [
+            "subtotal_label",
+            "subtotal_value"
+          ]
+        },
+        {
+          "id": "subtotal_label",
+          "component": "Text",
+          "text": "Subtotal"
+        },
+        {
+          "id": "subtotal_value",
+          "component": "Text",
+          "text": "$10.70"
+        },
+        {
+          "id": "tax_row",
+          "component": "Row",
+          "justify": "spaceBetween",
+          "children": [
+            "tax_label",
+            "tax_value"
+          ]
+        },
+        {
+          "id": "tax_label",
+          "component": "Text",
+          "text": "Tax"
+        },
+        {
+          "id": "tax_value",
+          "component": "Text",
+          "text": "$0.96"
+        },
+        {
+          "id": "total_row",
+          "component": "Row",
+          "justify": "spaceBetween",
+          "children": [
+            "total_label",
+            "total_value"
+          ]
+        },
+        {
+          "id": "total_label",
+          "component": "Text",
+          "text": "Total"
+        },
+        {
+          "id": "total_value",
+          "component": "Text",
+          "text": "$11.66"
+        },
+        {
+          "id": "actions_row",
+          "component": "Row",
+          "justify": "spaceBetween",
+          "children": [
+            "purchase_button",
+            "cart_button"
+          ]
+        },
+        {
+          "id": "purchase_button",
+          "component": "Button",
+          "variant": "primary",
+          "child": "purchase_text",
+          "action": {
+            "event": {
+              "name": "purchase_coffee",
+              "context": {
+                "orderId": {
+                  "@path": "orderId"
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "purchase_text",
+          "component": "Text",
+          "text": "Purchase"
+        },
+        {
+          "id": "cart_button",
+          "component": "Button",
+          "variant": "default",
+          "child": "cart_text",
+          "action": {
+            "event": {
+              "name": "add_to_cart",
+              "context": {
+                "orderId": {
+                  "@path": "orderId"
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "cart_text",
+          "component": "Text",
+          "text": "Add to cart"
+        }
+      ]
+    }
+  },
+  {
+    "version": "1.0",
+    "updateDataModel": {
+      "surfaceId": "main",
+      "path": "/",
+      "value": {
+        "orderId": "1042"
+      }
+    }
+  }
+]

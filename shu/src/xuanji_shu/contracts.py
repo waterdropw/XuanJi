@@ -92,7 +92,7 @@ class AgentRequest(BaseModel):
     agent_capabilities: list[str] = Field(
         default_factory=lambda: list(DEFAULT_AGENT_CAPABILITIES))
     allowed_tools: list[str] = []
-    ui_catalog: list[str] = ["TextPanel", "Column", "Text", "Button"]
+    ui_catalog: list[str] = ["TextPanel", "Column", "Text", "Button", "Scene3D"]
     # 多轮场景编辑轻路线：同一 session 上一轮已上屏的 scene_spec 基线
     # （可选）。枢侧/调用方显式传入时优先生效；未传入时 provider 用
     # 自己按 session 记住的上一轮已发布 spec 兑现同一语义。spec 原文

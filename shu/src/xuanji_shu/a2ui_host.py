@@ -13,6 +13,12 @@ A2UI wire 消息、上行动作：
   官方 catalog 组件的 action（如 Book Now 按钮）由页面捕获后转发给壳，
   壳映射为 ``a2ui:<name>`` 文本经既有 ``input.event`` 上行（与壳页 Button
   的 sendInput 同一语义：动作只是文本上报，状态变更仍只经 agent 裁决）。
+* **Scene3D 宿主组件（嵌套三层 iframe）**：渲染器 bundle 入口在官方 basic
+  catalog 之上注册 Scene3D 自定义组件（``xuanji-scene3d``，元素内嵌沙箱
+  iframe 加载受信 scene_spec 模板制品，src 限本枢制品路由）。scene 页的
+  ``xuanji-page-marker`` 由元素以本页身份中继给壳（壳只认 pageFrame
+  来源）；壳发给本页的 ``xuanji-page-visibility``（灭屏停绘/亮屏恢复）
+  由本页 CustomEvent 转入元素，再由元素转发给 scene iframe。
 
 安全边界：iframe 是 opaque origin（sandbox 无 allow-same-origin），页面
 只能 postMessage；下行载荷由页面侧 MessageProcessor 按 catalog schema
@@ -44,7 +50,8 @@ def validate_action_name(name: str) -> str:
     return name
 
 
-def host_page_html(renderer_import: str, probe_label: str | None = None) -> str:
+def host_page_html(renderer_import: str, probe_label: str | None = None,
+                   card_max_width: int | None = None) -> str:
     """A2UI 官方渲染器 host 页面。
 
     ``renderer_import`` 必须是渲染器制品的相对版本 URL（页面制品动态
@@ -53,6 +60,9 @@ def host_page_html(renderer_import: str, probe_label: str | None = None) -> str:
     每批消息渲染后页面跨 shadow DOM 找到含该标签的最深可点元素，把其
     viewport 矩形经白名单 marker ``XUANJI_A2UI_PICK`` 上报，e2e 据此把
     页面内坐标映射到屏幕触控坐标（与受信模板 ``XUANJI_CONTROL`` 同语义）。
+    ``card_max_width`` 是可选的居中卡片宽度（如官方画廊典型案例截图用）：
+    给 a2ui-surface 加最大宽度并居中，避免单卡载荷被拉伸到全屏；Scene3D
+    等全屏页面不传（保持 100% 宽度）。
     """
     if not re.match(r"^\.\./[a-z0-9-]+/v[1-9][0-9]*$", renderer_import):
         raise ValueError("renderer_import must be a relative versioned URL")
@@ -61,8 +71,14 @@ def host_page_html(renderer_import: str, probe_label: str | None = None) -> str:
         if not re.match(r"^[A-Za-z][A-Za-z0-9 .,-]{0,63}$", probe_label):
             raise ValueError("probe_label")
         label_js = json.dumps(probe_label)
-    return _HOST_TEMPLATE.replace("__RENDERER_IMPORT__", renderer_import).replace(
-        "__PROBE_LABEL__", label_js)
+    center_js = ""
+    if card_max_width is not None:
+        if not 120 <= card_max_width <= 4096:
+            raise ValueError("card_max_width")
+        center_js = ("body { display: grid; place-items: center; }\n"
+                     f"  a2ui-surface {{ width: 100%; max-width: {card_max_width}px; }}")
+    return (_HOST_TEMPLATE.replace("__RENDERER_IMPORT__", renderer_import).replace(
+        "__PROBE_LABEL__", label_js).replace("__CENTER_STYLE__", center_js))
 
 
 def renderer_import_url(version: int) -> str:
@@ -82,6 +98,7 @@ _HOST_TEMPLATE = """<!DOCTYPE html>
   html, body { margin: 0; height: 100%; background: #ffffff; color: #1c1b1f;
     overflow: hidden; font-family: sans-serif; }
   a2ui-surface { display: block; height: 100vh; overflow: auto; }
+  __CENTER_STYLE__
   #boot { padding: 4vmin; font-size: 3.6vmin; color: #666; }
 </style>
 </head>
@@ -162,6 +179,13 @@ try {
   addEventListener('message', (ev) => {
     if (ev.source !== window.parent || !ev.data) return;
     const data = ev.data;
+    // 页面可见性下行（灭屏停绘/亮屏恢复）：转发给 Scene3D 元素（监听该
+    // CustomEvent 后再 postMessage 给嵌套 scene iframe），本页自身无 rAF。
+    if (data.type === 'xuanji-page-visibility') {
+      window.dispatchEvent(new CustomEvent('xuanji-scene-visibility',
+        { detail: { visible: !!data.visible } }));
+      return;
+    }
     if (data.type !== 'xuanji-page-a2ui' || !Array.isArray(data.messages)) return;
     try {
       const errors = host.processMessagesWithErrors(data.messages);
@@ -201,6 +225,9 @@ try {
 } catch (e) {
   const msg = String(e && e.message || e).slice(0, 200);
   boot.textContent = 'A2UI 渲染器加载失败';
+  // 失败必留痕：console 在 guest 里不可见，marker 是唯一可达的诊断通道。
+  // e2e 可直接断言 XUANJI_A2UI_PAGE_ERROR，而不是「无 PAGE_READY 超时」盲猜。
+  emitMarker('XUANJI_A2UI_PAGE_ERROR:' + msg.slice(0, 80).replace(/[\\r\\n,]/g, ' '));
   console.log('A2UI_HOST_ERROR:' + msg);
 }
 </script>

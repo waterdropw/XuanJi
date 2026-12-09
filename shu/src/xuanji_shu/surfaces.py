@@ -32,6 +32,10 @@ class SurfaceManager:
 
     def __init__(self, store: Store) -> None:
         self._store = store
+        # 最近一批已推送且校验通过的 page.a2ui（按 device+surface 键）。
+        # 内存态：Cog 崩溃/页面重载后由壳页 PAGE_READY 触发同步重放；
+        # 枢重启意味着会话本身已丢失，由 agent 重新裁决，无需持久化。
+        self._page_a2ui: dict[tuple[str, str], dict[str, Any]] = {}
 
     def switch(
         self,
@@ -74,6 +78,9 @@ class SurfaceManager:
             expires_at=expires_at,
             event_kind="surface.switch",
         )
+        # 新视图/新会话使旧 a2ui 批失效（page_a2ui_sync 的 rev/session
+        # 校验本就会拒绝，这里主动清理避免残留）。
+        self._page_a2ui.pop((device_id, surface_id), None)
         message = candidate.model_copy(update={"view_rev": view["view_rev"]})
         wire = message.model_dump(exclude_none=True)
         wire["type"] = "surface.switch"
@@ -162,6 +169,8 @@ class SurfaceManager:
             reason=reason,
             event_kind="surface.blank",
         )
+        # 灭屏即释放页面：a2ui 批随之失效。
+        self._page_a2ui.pop((device_id, surface_id), None)
         return _blank_message(surface_id, view)
 
     def is_blank(self, device_id: str, surface_id: str) -> bool:
@@ -206,7 +215,7 @@ class SurfaceManager:
         size = len(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode())
         if size > MAX_A2UI_PUSH_BYTES:
             raise ValueError(f"a2ui messages exceed {MAX_A2UI_PUSH_BYTES} bytes")
-        return {
+        message = {
             "type": "page.a2ui",
             "surface_id": surface_id,
             "session_id": session_id,
@@ -214,6 +223,29 @@ class SurfaceManager:
             "messages": messages,
             "renderer": {"sdk": SDK_VERSIONS, "protocol": _A2UI_PROTOCOL_VERSION},
         }
+        # 记忆最近一批：页面重载（Cog 崩溃重启、WebKit 进程重建）后
+        # 壳页 PAGE_READY 触发 page_a2ui_sync 重放，SDK 直渲内容不丢。
+        self._page_a2ui[(device_id, surface_id)] = message
+        return message
+
+    def page_a2ui_sync(self, device_id: str, surface_id: str) -> dict | None:
+        """Return the last pushed page.a2ui if it still matches the live view.
+
+        页面（重）加载后的重放请求入口：仅当存在已推送批次，且其
+        session/view_rev 与当前视图完全一致、视图未灭屏时才返回。任何
+        不匹配（新 present、patch、blank、过期）都返回 ``None``——重放
+        永远不会把旧会话的内容投到新视图上。
+        """
+        stored = self._page_a2ui.get((device_id, surface_id))
+        if stored is None:
+            return None
+        view = self._store.get_surface_view(device_id, surface_id)
+        if view is None or view["ui"] is None or view["display"] == "off":
+            return None
+        if (view["session_id"] != stored["session_id"]
+                or view["view_rev"] != stored["view_rev"]):
+            return None
+        return stored
 
     def resync(
         self, device_id: str, surface_id: str, *, now: datetime | None = None

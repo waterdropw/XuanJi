@@ -1,0 +1,182 @@
+[
+  {
+    "version": "1.0",
+    "createSurface": {
+      "surfaceId": "main",
+      "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+    }
+  },
+  {
+    "version": "1.0",
+    "updateComponents": {
+      "surfaceId": "main",
+      "components": [
+        {
+          "id": "root",
+          "component": "Card",
+          "child": "flight_column"
+        },
+        {
+          "id": "flight_column",
+          "component": "Column",
+          "children": [
+            "flight_header",
+            "route_row",
+            "divider_route",
+            "details_row",
+            "checkin_button"
+          ]
+        },
+        {
+          "id": "flight_header",
+          "component": "Row",
+          "justify": "spaceBetween",
+          "align": "center",
+          "children": [
+            "flight_number",
+            "flight_date"
+          ]
+        },
+        {
+          "id": "flight_number",
+          "component": "Text",
+          "text": "OS 87"
+        },
+        {
+          "id": "flight_date",
+          "component": "Text",
+          "variant": "caption",
+          "text": "Mon, Dec 15"
+        },
+        {
+          "id": "route_row",
+          "component": "Row",
+          "justify": "spaceBetween",
+          "align": "center",
+          "children": [
+            "origin_city",
+            "route_arrow",
+            "destination_city"
+          ]
+        },
+        {
+          "id": "origin_city",
+          "component": "Text",
+          "text": "Vienna"
+        },
+        {
+          "id": "route_arrow",
+          "component": "Text",
+          "text": "→"
+        },
+        {
+          "id": "destination_city",
+          "component": "Text",
+          "text": "New York"
+        },
+        {
+          "id": "divider_route",
+          "component": "Divider"
+        },
+        {
+          "id": "details_row",
+          "component": "Row",
+          "justify": "spaceEvenly",
+          "children": [
+            "departs_col",
+            "status_col",
+            "arrives_col"
+          ]
+        },
+        {
+          "id": "departs_col",
+          "component": "Column",
+          "children": [
+            "departs_label",
+            "departs_value"
+          ]
+        },
+        {
+          "id": "departs_label",
+          "component": "Text",
+          "variant": "caption",
+          "text": "Departs"
+        },
+        {
+          "id": "departs_value",
+          "component": "Text",
+          "text": "10:15 AM"
+        },
+        {
+          "id": "status_col",
+          "component": "Column",
+          "children": [
+            "status_label",
+            "status_value"
+          ]
+        },
+        {
+          "id": "status_label",
+          "component": "Text",
+          "variant": "caption",
+          "text": "Status"
+        },
+        {
+          "id": "status_value",
+          "component": "Text",
+          "text": "On Time"
+        },
+        {
+          "id": "arrives_col",
+          "component": "Column",
+          "children": [
+            "arrives_label",
+            "arrives_value"
+          ]
+        },
+        {
+          "id": "arrives_label",
+          "component": "Text",
+          "variant": "caption",
+          "text": "Arrives"
+        },
+        {
+          "id": "arrives_value",
+          "component": "Text",
+          "text": "2:30 PM"
+        },
+        {
+          "id": "checkin_button",
+          "component": "Button",
+          "variant": "primary",
+          "child": "checkin_text",
+          "action": {
+            "event": {
+              "name": "flight_checkin",
+              "context": {
+                "flight": {
+                  "@path": "flight"
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "checkin_text",
+          "component": "Text",
+          "text": "Check In"
+        }
+      ]
+    }
+  },
+  {
+    "version": "1.0",
+    "updateDataModel": {
+      "surfaceId": "main",
+      "path": "/",
+      "value": {
+        "flight": "OS 87"
+      }
+    }
+  }
+]
