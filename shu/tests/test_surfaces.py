@@ -1,5 +1,7 @@
 """Tests for A2UI v1.0 surface snapshots and versioned surface display state."""
 
+import re
+
 from datetime import datetime, timezone
 
 import pytest
@@ -236,6 +238,63 @@ def test_build_snapshot_rejects_unknown_component():
         build_snapshot(unknown_component_surface("WebView"), "hello")
     with pytest.raises(ValueError):
         build_snapshot(unknown_component_surface("Iframe"), "hello")
+
+
+def test_scene3d_host_component_accepts_trusted_artifact_url():
+    """Scene3D 宿主组件（display-composition.md §3.2）：受信制品路由通过。"""
+    snapshot = build_snapshot(
+        {
+            "surfaceId": "main",
+            "catalogId": CATALOG_ID,
+            "components": [
+                {"id": "root", "component": {"type": "Scene3D",
+                    "src": "http://hub:8000/artifacts/scene-workbench/v3",
+                    "mode": "composed"}},
+            ],
+            "dataModel": {},
+        },
+        "工作台",
+    )
+    assert snapshot["components"][0]["component"]["type"] == "Scene3D"
+    assert snapshot["components"][0]["component"]["src"].endswith(
+        "/artifacts/scene-workbench/v3")
+
+
+def test_scene3d_rejects_non_artifact_and_non_composed_props():
+    """特权校验（§6）：src 必须是本枢制品路由；mode 只接受 composed。"""
+    def scene3d(**props):
+        base = {"src": "http://hub:8000/artifacts/scene-x/v1", "mode": "composed"}
+        base.update(props)
+        return {
+            "surfaceId": "main",
+            "catalogId": CATALOG_ID,
+            "components": [{"id": "root", "component": {"type": "Scene3D", **base}}],
+            "dataModel": {},
+        }
+
+    # 任意 URL / 非制品路径 / 模型生成页都拒绝——特权资源只走受信模板制品
+    with pytest.raises(ValueError):
+        build_snapshot(scene3d(src="http://evil.example.com/page.html"), "hi")
+    with pytest.raises(ValueError):
+        build_snapshot(scene3d(src="http://hub:8000/static/pool.html"), "hi")
+    with pytest.raises(ValueError):
+        build_snapshot(scene3d(src="http://hub:8000/artifacts/../secret"), "hi")
+    # mode 是组合预设钉死的：其它预设（如 video-wall）走 display composition
+    with pytest.raises(ValueError):
+        build_snapshot(scene3d(mode="fullscreen"), "hi")
+    # childless：3D 视口内不放 2D 组件
+    with pytest.raises(ValueError):
+        build_snapshot({
+            "surfaceId": "main",
+            "catalogId": CATALOG_ID,
+            "components": [
+                {"id": "root", "component": {"type": "Scene3D",
+                    "src": "http://hub:8000/artifacts/scene-x/v1", "mode": "composed",
+                    "children": ["t"]}},
+                {"id": "t", "component": {"type": "Text", "text": "in"}},
+            ],
+            "dataModel": {},
+        }, "hi")
 
 
 def test_build_snapshot_renders_message_and_normalizes_surface():
@@ -493,12 +552,23 @@ def test_host_page_html_locks_renderer_import_and_diag_channel():
     for token in ("XUANJI_PAGE_READY", "xuanji-page-a2ui", "xuanji-page-action",
                   "xuanji-page-marker", "processMessagesWithErrors"):
         assert token in html
+    # Scene3D 嵌套链路（宿主组件见 renderer bundle）：壳下发的灭屏/亮屏经
+    # CustomEvent 转入元素，元素再转发给嵌套 scene iframe。
+    for token in ("xuanji-page-visibility", "xuanji-scene-visibility"):
+        assert token in html
     # 交互探针：label 经 JSON 字面量烧进页面；非法 label/URL 拒绝。
     probed = host_page_html(renderer_import_url(1), probe_label="Book Now")
     assert '"Book Now"' in probed
     assert "XUANJI_A2UI_ERRORS:" in probed
     assert "XUANJI_A2UI_PICK:" in probed and "XUANJI_A2UI_PICK_MISS" in probed
     assert host_page_html(renderer_import_url(1)).count("__PROBE_LABEL__") == 0
+    # 模板是 Python 字符串：JS 正则里的 \r\n 必须写成 \\r\\n，否则 Python
+    # 会把转义解析成真实 CR/LF 写进页面——正则字面量跨行 = 整个 module
+    # 脚本语法错误 = 无 marker、无 renderer 请求的静默黑屏（曾踩坑）。
+    script = html.split('<script type="module">')[1].split('</script>')[0]
+    assert "\r" not in script, "页面脚本含裸 CR（Python 模板吞了 JS 转义）"
+    assert re.search(r"/\[[^/\]]*[\r\n]", script) is None, \
+        "JS 正则字面量内不得出现真实换行"
     with pytest.raises(ValueError):
         host_page_html("https://evil.example.com/renderer.mjs")
     with pytest.raises(ValueError):

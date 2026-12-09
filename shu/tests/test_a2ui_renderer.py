@@ -88,6 +88,39 @@ def test_build_script_requires_e2e_gate_and_docker_preference():
     assert "esbuild" in provenance()["build"]["tool"]
 
 
+def test_vendored_bundle_registers_scene3d_host_component():
+    """SDK 直渲页的 Scene3D 宿主组件随 bundle 发布（官方扩展面注册）。
+
+    上游自定义组件注册（仿 catalog-vegachart 先例）：元素 tagName
+    ``xuanji-scene3d``、catalog 组件名 Scene3D、经 basicCatalog.copyWith
+    追加派生 host catalog（不改官方包源码；withEntries 是替换语义且
+    functions 必填，不可用于追加）；src 校验限本枢制品路由。
+    """
+    text = (A2UI_DIR / "renderer.esm.min.js").read_text(errors="ignore")
+    assert "xuanji-scene3d" in text, "Scene3D 元素 tagName 缺失"
+    assert "Scene3D" in text, "catalog 组件名缺失"
+    assert "copyWith" in text, "必须用官方 catalog 扩展机制派生 host catalog"
+    assert "/artifacts/" in text, "src 制品路由校验缺失"
+
+
+def test_entry_uses_official_extension_surface():
+    """构建入口走上游自定义组件扩展面：spec 注解 schema + A2uiLitElement。"""
+    entry = (A2UI_DIR / "build" / "entry.js").read_text()
+    assert "basicCatalog.copyWith({" in entry
+    assert "A2uiLitElement" in entry, "元素必须继承 @a2ui/lit 官方基类"
+    assert "spec(" in entry, "schema 必须经官方 spec() 注解（catalog 文档可序列化）"
+    assert "sandbox=" in entry, "scene iframe 必须沙箱隔离（无 allow-same-origin）"
+
+
+def test_build_pins_zod_for_scene3d_schema():
+    """Scene3D schema 需要 zod：必须显式精确锁定（不得隐式依赖传递版本）。"""
+    manifest = json.loads((A2UI_DIR / "build" / "package.json").read_text())
+    zod = manifest["dependencies"]["zod"]
+    assert not zod.startswith(("^", "~")), f"zod 版本必须精确锁定（当前 {zod}）"
+    lock = json.loads((A2UI_DIR / "build" / "package-lock.json").read_text())
+    assert lock["packages"]["node_modules/zod"]["version"] == zod
+
+
 @pytest.mark.parametrize("package", ["web_core", "lit"])
 def test_vendored_bundle_carries_sdk_identity(package):
     """bundle 里保留上游包标识字符串（审计可追溯来源版本）。"""

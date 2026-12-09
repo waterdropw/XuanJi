@@ -1,0 +1,87 @@
+# 璇玑OS CI 冒烟：镜像构建 + QEMU 壳页渲染判定（M1 验收项闭环）
+#
+# 与 release-image.yml 的区别：本流水线验证"每次改动后镜像仍可构建、壳页
+# 仍可渲染上屏"，不发布制品。全量构建约 2.5-3 小时（GitHub 托管 4 核
+# runner），因此：
+#   * 路径过滤：只在本流水线关心的文件变化时触发（shu 宿主侧代码、文档
+#     不触发；壳页/内核/构建脚本变化才触发）
+#   * concurrency 打断同分支旧跑
+# 冒烟判定 scripts/smoke.sh：virgl 路径，壳页背景色持续轮询（最长 600s），
+# exit code 即判定结果。失败时上传 smoke-screen.png 与构建日志排查。
+
+name: ci-smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "buildroot-external/**"
+      - "docker/**"
+      - "scripts/**"
+      - "Makefile"
+      - ".github/workflows/ci-smoke.yml"
+  pull_request:
+    paths:
+      - "buildroot-external/**"
+      - "docker/**"
+      - "scripts/**"
+      - "Makefile"
+      - ".github/workflows/ci-smoke.yml"
+  schedule:
+    # 每日 03:00 UTC 每日回归（Buildroot 上游漂移早发现）
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: build + smoke (QEMU aarch64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Buildroot downloads
+        uses: actions/cache@v4
+        with:
+          path: buildroot/dl
+          key: br2-dl-v1
+          restore-keys: br2-dl-
+
+      - name: Build QEMU image
+        run: |
+          JOBS=4 OUTPUT_VOLUME=xuanji-output ./scripts/docker-build.sh '
+            make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external \
+                 BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=4 \
+                 xuanji_qemu_aarch64_defconfig &&
+            make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external \
+                 BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=4 -j4 all'
+
+      - name: Smoke test (virgl, shell page render)
+        id: smoke
+        run: ./scripts/docker-build.sh ./scripts/smoke.sh
+
+      - name: Upload smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-evidence-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            smoke-screen.png
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_id }}
+          if-no-files-found: ignore
+          path: |
+            build.log
+            build-tcg-rebuild.log

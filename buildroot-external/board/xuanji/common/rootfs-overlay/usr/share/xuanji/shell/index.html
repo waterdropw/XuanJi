@@ -31,9 +31,13 @@
     padding: 1.6vmin 4vmin; border: .3vmin solid rgba(232,228,216,.4); border-radius: 1.5vmin; }
   .ui-page { width: 84vmin; height: 56vmin; border: .25vmin solid rgba(232,228,216,.3);
     background: #fff; }
+  /* Scene3D 宿主组件：矩形 3D 视口，与 ui-page 同布局语义；嵌在 Row/Column
+     中时保持边框（区分视口与面板），作为业务树根时同 ui-page 铺满。 */
+  .ui-scene3d { width: 84vmin; height: 56vmin; border: .25vmin solid rgba(232,228,216,.3);
+    background: #000; }
   /* 生成页作为业务树根时铺满屏幕：页面自身承载完整视觉，不留壳层边框/留白。 */
   #surface.page-mode { padding: 0; gap: 0; }
-  #surface.page-mode .ui-page { width: 100%; height: 100%; border: none;
+  #surface.page-mode .ui-page, #surface.page-mode .ui-scene3d { width: 100%; height: 100%; border: none;
     background: #000; }
   #diagnostic-controls { position: fixed; right: 2vmin; bottom: 2vmin; z-index: 10; }
   /* 诊断自动化挂钩：只在 diagnostics=1 的调试/验收镜像创建；视觉透明但
@@ -75,11 +79,25 @@ var buttonNodes = Object.create(null);
 // 当前生成页 iframe（PageView）：诊断上报其内容盒，供 e2e 把页面内
 // 坐标（如模板上报的控件矩形）映射到屏幕坐标。
 var pageFrame = null;
+// 页面可见性下行（灭屏停绘/亮屏恢复）：资源生命周期基线——灭屏后页面
+// 不得继续渲染（rAF/GL 功耗与重建成本），页面销毁前也先通知停绘，
+// 避免"旧页面上屏最后动作"。iframe 跨源（sandbox 无 allow-same-origin），
+// 只能 postMessage 契约；页面侧监听约定见生成提示词与受信模板。
+function notifyPageVisibility(visible) {
+  if (!pageFrame || !pageFrame.contentWindow) return;
+  try {
+    pageFrame.contentWindow.postMessage(
+      { type: 'xuanji-page-visibility', visible: visible }, '*');
+  } catch (e) { /* 页面尚未加载完成时 target-origin 校验失败，可忽略 */ }
+  // 隐藏作为第二重保险：不依赖页面配合（如未实现约定的生成页），
+  // rAF 会因不可见被浏览器节流/停调
+  pageFrame.style.visibility = visible ? 'visible' : 'hidden';
+}
 // 生成页诊断标记（仅受信模板白名单语法）：iframe console 在 Cog/WPE
 // 下不落 /tmp/cog.log，故页面 postMessage 到壳，由壳写入诊断文件。
 var pageMarkers = [];
 var pageMarkerSeq = 0;
-var PAGE_MARKER_RE = /^XUANJI_(PAGE_READY|PICK:[a-z0-9-]{1,32}|PANEL:[a-z0-9-]{1,32}|PART:[a-z0-9-]{1,32}:-?\d+,-?\d+|EXPLODE:[01]|CONTROL:explode:-?\d+,-?\d+,\d+,\d+|A2UI_ERRORS:[0-9]+|A2UI_PICK:-?[0-9]+,-?[0-9]+,[0-9]+,[0-9]+|A2UI_PICK_MISS|A2UI_PUSH:[0-9]+|A2UI_ACTION:[A-Za-z][A-Za-z0-9_.]{0,47}|A2UI_ACTION_BAD:[A-Za-z0-9_ .,:{}"-]{0,60}|A2UI_(POINTERDOWN|POINTERUP|MOUSEDOWN|MOUSEUP|TOUCHSTART|CLICK|POINTERMOVE):-?\d+,-?\d+,[a-z0-9-]{1,12}|A2UI_PAGE_ERROR:.{1,80})$/;
+var PAGE_MARKER_RE = /^XUANJI_(PAGE_READY|PAGE_GL_LOST|PAGE_GL_RESTORED|PICK:[a-z0-9-]{1,32}|PANEL:[a-z0-9-]{1,32}|PART:[a-z0-9-]{1,32}:-?\d+,-?\d+|EXPLODE:[01]|CONTROL:explode:-?\d+,-?\d+,\d+,\d+|A2UI_ERRORS:[0-9]+|A2UI_PICK:-?[0-9]+,-?[0-9]+,[0-9]+,[0-9]+|A2UI_PICK_MISS|A2UI_PUSH:[0-9]+|A2UI_ACTION:[A-Za-z][A-Za-z0-9_.]{0,47}|A2UI_ACTION_BAD:[A-Za-z0-9_ .,:{}"-]{0,60}|A2UI_(POINTERDOWN|POINTERUP|MOUSEDOWN|MOUSEUP|TOUCHSTART|CLICK|POINTERMOVE):-?\d+,-?\d+,[a-z0-9-]{1,12}|A2UI_PAGE_ERROR:.{1,80})$/;
 // A2UI SDK 直渲页（官方渲染器制品）的通道约束：上行 action 名词法；下行
 // wire 消息体积上限（官方 payload 21 组件 ≈ 15KB，留 8 倍余量）。
 var A2UI_ACTION_RE = /^[A-Za-z][A-Za-z0-9_.]{0,47}$/;
@@ -92,10 +110,14 @@ var CATALOG = Object.freeze({
   Text: Object.freeze({ props: Object.freeze({ text: 1 }) }),
   Column: Object.freeze({ props: Object.freeze({}) }),
   Button: Object.freeze({ props: Object.freeze({ text: 1, action: 1 }) }),
-  PageView: Object.freeze({ props: Object.freeze({ src: 1 }), childless: true, required: Object.freeze(['src']) })
+  PageView: Object.freeze({ props: Object.freeze({ src: 1 }), childless: true, required: Object.freeze(['src']) }),
+  // 特权宿主组件（display-composition.md §3.2/§6）：矩形 3D 视口，src 只能
+  // 是枢制品路由（/artifacts/<id>/v<n>，枢侧 catalog pattern 同源校验），
+  // 指向受信 scene_spec 模板制品，绝不加载任意 URL/模型生成代码
+  Scene3D: Object.freeze({ props: Object.freeze({ src: 1, mode: 1 }), childless: true, required: Object.freeze(['src']) })
 });
 var EVENTS = Object.freeze({ 'counter.increment': 1 });
-var COMPONENTS = Object.freeze({ TextPanel: 'ui-panel', Column: 'ui-col', Text: 'ui-text', Button: 'ui-btn', PageView: 'ui-page' });
+var COMPONENTS = Object.freeze({ TextPanel: 'ui-panel', Column: 'ui-col', Text: 'ui-text', Button: 'ui-btn', PageView: 'ui-page', Scene3D: 'ui-scene3d' });
 var BINDING_RE = /^\$\.dataModel((?:\.[A-Za-z0-9_-]+)+)$/;
 var COMPONENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 function record(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
@@ -240,14 +262,16 @@ function buildSurface(payload, bounds) {
     if (own(built, id)) throw new Error('cycle');
     built[id] = 1;
     var entry = byId[id], c = entry.component, el;
-    if (c.type === 'PageView') {
-      // 生成页面容器：独立 iframe + sandbox（无 allow-same-origin，隔离壳页
-      // 来源）；故障/切换时随 replaceChildren 释放，控制通道不受影响。
+    if (c.type === 'PageView' || c.type === 'Scene3D') {
+      // 生成页面容器（PageView）/ 3D 宿主组件（Scene3D）：独立 iframe +
+      // sandbox（无 allow-same-origin，隔离壳页来源）；Scene3D 的 src 由枢
+      // 侧 catalog pattern 约束为本枢制品路由，指向受信 scene_spec 制品。
+      // 故障/切换时随 replaceChildren 释放，控制通道不受影响。
       el = document.createElement('iframe');
-      el.className = COMPONENTS.PageView;
+      el.className = COMPONENTS[c.type];
       el.src = resolveValue(c.src, payload.dataModel);
       el.setAttribute('sandbox', 'allow-scripts allow-pointer-lock');
-      el.setAttribute('title', 'xuanji-page');
+      el.setAttribute('title', c.type === 'Scene3D' ? 'xuanji-scene3d' : 'xuanji-page');
       pageFrame = el; pageRoot = true;
       return el;
     }
@@ -273,6 +297,8 @@ function buildSurface(payload, bounds) {
   return { el: rootEl, pageRoot: pageRoot };
 }
 function clearBusiness() {
+  // 页面销毁前先通知停绘：避免移除瞬间页面仍在请求 rAF/GL 提交
+  notifyPageVisibility(false);
   var surfaceEl = document.getElementById('surface');
   surfaceEl.replaceChildren();
   surfaceEl.style.display = 'none';
@@ -285,6 +311,9 @@ function setDisplay(display) {
   session.display = display;
   document.getElementById('blackout').style.display = display === 'off' ? 'block' : 'none';
   document.getElementById('diagnostic-controls').style.display = display === 'on' ? 'block' : 'none';
+  // 灭屏停绘 / 亮屏恢复（资源生命周期基线）：blackout 只是视觉遮挡，
+  // 页面渲染必须由页面自身停止（可见性消息），壳侧再叠 visibility 隐藏
+  if (changed) notifyPageVisibility(display === 'on');
   if (changed) {
     session.powerMode = 'unsupported';
     try {
@@ -357,6 +386,8 @@ function afterPaint() {
   }); });
 }
 function applySurface(payload, m) {
+  // switch 路径不经 clearBusiness：旧页面销毁前先通知停绘，再替换
+  notifyPageVisibility(false);
   pageFrame = null;
   var surfaceEl = document.getElementById('surface');
   // 根组件是 PageView 时进入全屏页面模式（无壳层边框/留白）。

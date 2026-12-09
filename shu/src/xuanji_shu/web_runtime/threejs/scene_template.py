@@ -1150,6 +1150,8 @@ try {
       emitMarker('XUANJI_PART:' + id + ':' + x + ',' + y);
     });
   }
+  let rafId = 0;
+  let pageHidden = false;
   function frame() {
     holo.rotation.set(pitch, yaw, 0);
     camera.position.set(0, 2.6, distance);
@@ -1159,8 +1161,34 @@ try {
       partsReported = true;
       reportParts();
     }
-    requestAnimationFrame(frame);
+    rafId = requestAnimationFrame(frame);
   }
+  // 资源生命周期（壳 index.html 的可见性下行契约）：灭屏/页面即将销毁时
+  // 停止渲染循环，亮屏恢复；不可见时 rAF 提交白耗 GPU/功耗，长期驻留
+  // 页面必须在灭屏后完全停绘，灭屏中不重建任何 GL 资源。
+  addEventListener('message', (ev) => {
+    const d = ev.data;
+    if (!d || d.type !== 'xuanji-page-visibility') return;
+    pageHidden = d.visible === false;
+    if (pageHidden) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    } else if (!rafId) {
+      frame();
+    }
+  });
+  // GL 上下文丢失（WebGL 驻留页面的预期故障）：立即停 rAF，恢复后重启；
+  // preventDefault 让 Three.js 走内建的资源重建路径，不自行清理场景。
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+    emitMarker('XUANJI_PAGE_GL_LOST');
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    emitMarker('XUANJI_PAGE_GL_RESTORED');
+    if (!pageHidden && !rafId) frame();
+  });
   resize();
   frame();
   boot.style.display = 'none';
@@ -1171,6 +1199,10 @@ try {
 } catch (e) {
   result.error = String(e && e.message || e).slice(0, 300);
   boot.textContent = '工作台失败：' + result.error;
+  // 失败必留痕：嵌套 iframe 的 console 不可达，无 marker 时 e2e 只能盲猜
+  // 「无 PAGE_READY 超时」。A2UI_PAGE_ERROR 在壳白名单内，元素中继原样
+  // 上行（截断 80 字符内以匹配白名单语法）。
+  emitMarker('XUANJI_PAGE_ERROR:' + result.error.slice(0, 80).replace(/[\\r\\n,]/g, ' '));
   console.log('WORKBENCH_ERROR:' + result.error);
 }
 </script>

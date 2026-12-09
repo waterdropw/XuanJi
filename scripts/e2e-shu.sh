@@ -24,9 +24,10 @@ THREE_ONLY="${SHU_THREE_ONLY:-0}"
 PAGE_GEN_ONLY="${SHU_PAGE_GEN_ONLY:-0}"
 WORKBENCH_GEN="${SHU_WORKBENCH_GEN:-0}"
 SINGLE_ONLY="${SHU_SINGLE_ONLY:-0}"
+A2UI_SDK_ONLY="${SHU_A2UI_SDK_ONLY:-0}"
 # three 视觉验证不经过模型；未显式要求时允许离线 Agent。
 # pagegen 默认需要真实模型（离线时走确定性 demo 页，需显式 SHU_AGENT_REQUIRED=0）。
-if [ "$THREE_ONLY" = "1" ] && [ -z "${SHU_AGENT_REQUIRED+x}" ]; then
+if { [ "$THREE_ONLY" = "1" ] || [ "$A2UI_SDK_ONLY" = "1" ]; } && [ -z "${SHU_AGENT_REQUIRED+x}" ]; then
     SHU_AGENT_REQUIRED=0
 fi
 # 本地模型凭据（不入库）：根目录 .env（KEY=VALUE 每行一条，# 为注释）。
@@ -61,6 +62,7 @@ if [ "$THREE_ONLY" = "1" ]; then E2E_PREFIX=three
 elif [ "$PAGE_GEN_ONLY" = "1" ]; then E2E_PREFIX=pagegen
 elif [ "$WORKBENCH_GEN" = "1" ]; then E2E_PREFIX=wbgen
 elif [ "$SINGLE_ONLY" = "1" ]; then E2E_PREFIX=single
+elif [ "$A2UI_SDK_ONLY" = "1" ]; then E2E_PREFIX=a2uisdk
 else E2E_PREFIX=dual; fi
 ARTIFACTS="${SHU_ARTIFACTS:-$(mktemp -d "$ROOT/output/e2e/${E2E_PREFIX}.XXXXXX")}"
 mkdir -p "$ARTIFACTS"
@@ -259,6 +261,7 @@ printf -v DRIVER_COMMAND '%q ' env \
     "SHU_PAGE_GEN_ONLY=$PAGE_GEN_ONLY" \
     "SHU_WORKBENCH_GEN=$WORKBENCH_GEN" \
     "SHU_SINGLE_ONLY=$SINGLE_ONLY" \
+    "SHU_A2UI_SDK_ONLY=$A2UI_SDK_ONLY" \
     "SHU_QEMU_GL=${SHU_QEMU_GL:-1}" \
     "SHU_GL_DISPLAY=${SHU_GL_DISPLAY:-auto}" \
     "SHU_XVFB_SCREEN=${SHU_XVFB_SCREEN:-1280x800x24}" \
@@ -334,7 +337,7 @@ if (( rc != 0 )); then
     exit "$rc"
 fi
 # 不再沿用单设备 display=off 终态断言；以驱动完整结构化报告为准。
-python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" "$THREE_ONLY" "$PAGE_GEN_ONLY" "$WORKBENCH_GEN" "$SINGLE_ONLY" <<'PY'
+python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" "$THREE_ONLY" "$PAGE_GEN_ONLY" "$WORKBENCH_GEN" "$SINGLE_ONLY" "$A2UI_SDK_ONLY" <<'PY'
 import hashlib
 import json
 import sys
@@ -436,6 +439,23 @@ if single_full_mode == "1":
         assert item["result"] == "passed" and item["consecutive_frames"] >= 3
     print(f"single-full PASS：单 QEMU 完整链路，A2UI 官方载荷 "
           f"{len(official)} 个全部可交互（末个 fixture：{official[-1]['fixture']}）")
+    raise SystemExit(0)
+a2uisdk_mode = sys.argv[7] if len(sys.argv) > 7 else "0"
+if a2uisdk_mode == "1":
+    # 单 QEMU：仅 A2UI SDK 直渲 + Scene3D 宿主组件链路。
+    assert len(report["devices"]) == 1
+    sdk = report["a2ui_sdk"]
+    assert sdk["render_errors"] == "0"
+    assert sdk["action"]
+    assert sdk["scene3d"]["dragged_screenshot"]
+    assert (Path(sys.argv[1]).parent / sdk["screenshot"]).is_file()
+    assert (Path(sys.argv[1]).parent / sdk["scene3d"]["dragged_screenshot"]).is_file()
+    assert report["raster_checks"]
+    for item in report["raster_checks"]:
+        assert item["result"] == "passed" and item["consecutive_frames"] >= 3
+    print(f"a2uisdk PASS：SDK 直渲 errors=0、Book Now 可交互、"
+          f"Scene3D 拖动 {sdk['scene3d']['screenshot']} -> "
+          f"{sdk['scene3d']['dragged_screenshot']}")
     raise SystemExit(0)
 assert len(report["devices"]) == 2
 assert len({device["device_id"] for device in report["devices"]}) == 2

@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import socket
+import traceback
 import sqlite3
 import subprocess
 import sys
@@ -46,6 +47,7 @@ AGENT_REQUIRED = os.environ.get("SHU_AGENT_REQUIRED", "1")
 THREE_ONLY = os.environ.get("SHU_THREE_ONLY", "0") == "1"
 # G1 acceptance: one QEMU, real-model page draft -> artifact -> PageView.
 PAGE_GEN_ONLY = os.environ.get("SHU_PAGE_GEN_ONLY", "0") == "1"
+A2UI_SDK_ONLY = os.environ.get("SHU_A2UI_SDK_ONLY", "0") == "1"
 # G2 acceptance: one QEMU, generate a workbench page and then modify it.
 WORKBENCH_GEN = os.environ.get("SHU_WORKBENCH_GEN", "0") == "1"
 # 单 QEMU 完整链路：一台设备跑尽链路主干（独立链路/resync/baseline/soak/
@@ -574,6 +576,44 @@ def source_module(relative_path, name):
     return module
 
 
+def load_scene_template_module():
+    """Load the trusted scene template (dependency-free) with package assets.
+
+    scene_template.py 经 ``importlib.resources.files(__package__)`` 读取同目录
+    的 template.json/spec 资产：合成包 spec 必须以真实 ``__init__.py`` 为
+    origin（见下），``__package__`` 才能像安装态一样解析到资产。
+    """
+    template_pkg = "e2e_xuanji_shu.web_runtime.threejs"
+    threejs_dir = (ROOT / "shu" / "src" / "xuanji_shu"
+                   / "web_runtime" / "threejs")
+    if template_pkg not in sys.modules:
+        # scene_template.py 经 importlib.resources.files(__package__) 读同目录
+        # 资产（template.json/spec）：wrap_spec 要求 __spec__ 有 file origin
+        # 且 submodule_search_locations 非 None。纯 types.ModuleType 会
+        # AttributeError；spec_from_loader(None) 无 origin 则 read_text
+        # ValueError。用真实 __init__.py（仅 stdlib，无依赖）构造 file-origin
+        # 包 spec，资源解析语义与安装态完全一致。
+        spec = importlib.util.spec_from_file_location(
+            template_pkg, str(threejs_dir / "__init__.py"),
+            submodule_search_locations=[str(threejs_dir)])
+        require(spec is not None and spec.loader is not None,
+                "cannot build synthetic package: threejs")
+        pkg = importlib.util.module_from_spec(spec)
+        pkg.__path__ = [str(threejs_dir)]
+        sys.modules[template_pkg] = pkg
+        spec.loader.exec_module(pkg)
+    path = threejs_dir / "scene_template.py"
+    require(path.is_file(), "missing source module: scene_template.py")
+    spec = importlib.util.spec_from_file_location(
+        f"{template_pkg}.scene_template", path)
+    require(spec is not None and spec.loader is not None,
+            "cannot load source module: scene_template.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[f"{template_pkg}.scene_template"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def source_package_module(relative_path, name, package="e2e_xuanji_shu"):
     """Load a shu package module (relative imports allowed) without installing shu.
 
@@ -617,6 +657,10 @@ A2UI_FIXTURES = [
     "restaurant_single_column_list_v1_0.json",
     "restaurant_two_column_list_v1_0.json",
 ]
+# A2UI 官方首页画廊（docs/assets/a2ui_gallery_examples.png）的典型组合：
+# Coffee Order 点单卡 / Flight Status 航班卡。纯本地组件（Card/Row/Column/
+# Divider/Text/Button），无外链图片依赖；SDK 直渲截图作为 Showcase 实拍。
+A2UI_GALLERY_FIXTURES = ["coffee_order_v1_0", "flight_status_v1_0"]
 
 
 def a2ui(components, data_model=None):
@@ -1469,7 +1513,12 @@ class Device:
                        if len(line.split()) >= 10 and line.split()[4] == "/"]
         require(len(root_mounts) == 1, f"expected one root mount: {mountinfo}")
         root_mount = root_mounts[0]
-        vda_dev = self.serial.run("cat /sys/class/block/vda/dev")
+        vda_dev_raw = self.serial.run("cat /sys/class/block/vda/dev")
+        # 串口输出可能混入内核日志行（如 memfd_create 告警），只取纯 major:minor 行。
+        vda_dev_lines = [ln.strip() for ln in vda_dev_raw.splitlines()
+                         if re.fullmatch(r"\d+:\d+", ln.strip())]
+        require(len(vda_dev_lines) == 1, f"unreadable vda dev: {vda_dev_raw!r}")
+        vda_dev = vda_dev_lines[0]
         require(root_mount[2] == vda_dev and "ro" in root_mount[5].split(","),
                 f"root must be read-only vda ({vda_dev}): {root_mount}")
         separator = root_mount.index("-")
@@ -2180,7 +2229,7 @@ def shared_checks(devices):
         start = tap_counter(source)
         # 对照实验证据：tap 壳页原生按钮后，顶层文档是否收到合成的 click。
         shell_clicks = wait_for("shell click synthesis evidence",
-                                lambda: device.page_markers_since(0),
+                                lambda: [item["marker"] for item in source.page_markers_since(0)],
                                 lambda ms: any(m.startswith("XUANJI_SHELL_CLICK:") for m in ms),
                                 timeout=8)
         REPORT["shell_click"] = [m for m in shell_clicks
@@ -2543,7 +2592,10 @@ def a2ui_sdk_case(devices):
     MessageProcessor 全量 schema 校验（不经枢侧 compat 转换）。渲染错误
     经白名单 marker ``XUANJI_A2UI_ERRORS`` 上报，Book Now 按钮位置经
     ``XUANJI_A2UI_PICK`` 上报后 QMP 真实触控，action 以 ``a2ui:`` 前缀
-    经既有 input.event 上行（壳 input_seq 前进证据）。
+    经既有 input.event 上行（壳 input_seq 前进证据）。最后一步把根组件
+    替换为 Scene3D 宿主组件（bundle 经上游扩展面注册的自定义组件）：受信
+    scene_spec 模板制品经元素内嵌沙箱 iframe 渲染，嵌套 marker 中继回壳、
+    指针拖动旋转视角、像素变化与稳定帧全链路验收。
     """
     print("=== official A2UI payloads rendered by the vendored SDK renderer ===",
           flush=True)
@@ -2572,6 +2624,15 @@ def a2ui_sdk_case(devices):
         "content": host_mod.host_page_html(
             f"../{a2ui_mod.RENDERER_ARTIFACT_ID}/v{renderer['version']}",
             probe_label="Book Now")})
+    # 画廊阶段专用页面：a2ui-surface 限宽居中（官方画廊是紧凑卡片，单卡
+    # 载荷被拉伸到全屏不好看）；booking/Scene3D 等全屏页面仍用全宽页。
+    card_page = http("POST", "/v1/artifacts", {
+        "artifact_id": "page-a2ui-host-card",
+        "content": host_mod.host_page_html(
+            f"../{a2ui_mod.RENDERER_ARTIFACT_ID}/v{renderer['version']}",
+            probe_label="Book Now", card_max_width=640)})
+    card_src = (f"http://10.0.2.2:8000/artifacts/{card_page['artifact_id']}"
+                f"/v{card_page['version']}")
     src = (f"http://10.0.2.2:8000/artifacts/{page['artifact_id']}"
            f"/v{page['version']}")
     cursor = device.guest().get("marker_seq", 0)
@@ -2624,6 +2685,138 @@ def a2ui_sdk_case(devices):
             f"SDK tap produced unexpected action {action_name!r}")
     wait_for("SDK Book Now tap reached the shell input channel",
              device.guest, lambda item: item["input_seq"] > seq_before)
+    # 动作上行必触发枢侧 agent decide：模型 provider 不可用时枢侧确定性
+    # 下发降级 notice（surface.switch，view_rev+1），落地时刻不定——与
+    # scene 截图天然竞态（曾致 rendered 的 view_rev 断言失败）。等 notice
+    # 落地成同步点，再重新 present SDK 直渲页收集 Scene3D 证据：此后无
+    # input、无 decide，view_rev 稳定可断言。
+    wait_for("SDK tap agent notice landed",
+             device.guest,
+             lambda item: item["view_rev"] > message["view_rev"], timeout=60)
+    # --- 官方画廊案例直渲（Showcase 实拍）：Coffee Order / Flight Status ---
+    # A2UI 官方首页画廊的典型组合，纯本地组件无外链依赖。notice 落地后
+    # 重新 present 直渲页（全新 MessageProcessor 实例，fixture 首条
+    # createSurface 重建 surface），逐个推入并截图；无 input、无 decide，
+    # view_rev 稳定可断言。
+    gallery_before = device.qmp.shot("a2ui-sdk-gallery-before")
+    gallery_message = device.present(
+        "A2UI SDK 画廊", session=f"s-a2ui-sdk-gallery-{device.name}",
+        ui=a2ui([{"id": "page",
+                  "component": {"type": "PageView", "src": card_src}}]))
+    # 第 2 次宿主页加载（booking 之后）；以此后的 marker 序列为画廊游标。
+    wait_for("SDK gallery-phase page ready",
+             lambda: [item["marker"] for item in device.page_markers_since(cursor)],
+             lambda ms: ms.count("XUANJI_PAGE_READY") >= 2)
+    gallery_cursor = device.guest()["marker_seq"]
+
+    def gallery_markers():
+        return [item["marker"] for item in device.page_markers_since(gallery_cursor)]
+
+    gallery_report = {}
+    gallery_prev = gallery_before
+    for index, label in enumerate(A2UI_GALLERY_FIXTURES):
+        messages = json.loads((ROOT / "shu" / "src" / "xuanji_shu" / "fixtures" / "a2ui"
+                               / f"{label}.json").read_text(encoding="utf-8"))
+        if index:
+            # 同一 host 实例内 surface main 已由首个 fixture 的 createSurface
+            # 建立；后续 fixture 再推 createSurface 会撞 INTEGRITY_ERROR。
+            messages = [m for m in messages if "createSurface" not in m]
+        errors_seen = len([m for m in gallery_markers()
+                           if m.startswith("XUANJI_A2UI_ERRORS:")])
+        push = http("POST", device.prefix + "/surfaces/main/a2ui", {
+            "session_id": gallery_message["session_id"],
+            "view_rev": gallery_message["view_rev"],
+            "messages": messages})
+        require(push["type"] == "page.a2ui",
+                f"{label}: gallery push was not relayed verbatim")
+        wait_for(f"SDK gallery {label} render evidence",
+                 lambda: [item["marker"] for item in device.page_markers_since(gallery_cursor)],
+                 lambda ms: len([m for m in ms if m.startswith("XUANJI_A2UI_ERRORS:")])
+                 > errors_seen)
+        err = [m for m in gallery_markers()
+               if m.startswith("XUANJI_A2UI_ERRORS:")][-1]
+        require(err == "XUANJI_A2UI_ERRORS:0",
+                f"{label} failed the SDK schema validation: {err}")
+        shot = device.rendered(gallery_message, f"a2ui-sdk-{label}",
+                               different=gallery_prev)
+        gallery_prev = shot
+        gallery_report[label] = shot["path"]
+        ok(f"official gallery payload rendered: {label} ({shot['path']})")
+    # scene 阶段像素基线：必须在 re-present 之前截——此时屏上是画廊
+    # 航班卡（非均匀，合法基线）；re-present 后的 host 页在推消息前是白屏
+    # 加载态，会被 shot 的非均匀像素判定拒绝。
+    scene_before = device.qmp.shot("a2ui-sdk-scene3d-before")
+    scene_message = device.present(
+        "A2UI SDK Scene3D", session=f"s-a2ui-sdk-scene-{device.name}",
+        ui=a2ui([{"id": "page",
+                  "component": {"type": "PageView", "src": src}}]))
+    # 重新加载的 host 页再次上报 PAGE_READY（第 3 次：booking/画廊/scene）；
+    # 以此后的 marker 序列为 scene 阶段游标，避免把宿主页自己的 ready 误判
+    # 为中继证据。
+    wait_for("SDK scene-phase page ready",
+             lambda: [item["marker"] for item in device.page_markers_since(cursor)],
+             lambda ms: ms.count("XUANJI_PAGE_READY") >= 3)
+    scene_cursor = device.guest()["marker_seq"]
+    # --- Scene3D 宿主组件（官方扩展面注册，嵌套三层 iframe）---
+    # 新直渲页内推送 updateComponents 把根替换为 Scene3D（官方 wire 语义：
+    # 字符串组件名 + 内联 props）。元素内嵌沙箱 iframe 加载受信 scene_spec
+    # 模板制品（默认 spec），scene 页 marker 经元素中继回壳（本阶段窗口内
+    # 出现 PAGE_READY 即「scene → host 页元素中继 → 壳」链路证据），指针
+    # 拖动旋转三维视角（嵌套 iframe 指针路径证据）。
+    scene = load_scene_template_module()
+    threejs = source_module(
+        "shu/src/xuanji_shu/web_runtime/threejs/__init__.py", "e2e_threejs_sdk")
+    engine3d = http("POST", "/v1/artifacts", {
+        "artifact_id": threejs.ENGINE_ARTIFACT_ID,
+        "content": threejs.engine_bytes().decode("utf-8"),
+        "content_type": threejs.ENGINE_CONTENT_TYPE})
+    scene_artifact = http("POST", "/v1/artifacts", {
+        "artifact_id": "scene-template-sdk",
+        "content": scene.build_scene_page_html(
+            f"../{threejs.ENGINE_ARTIFACT_ID}/v{engine3d['version']}", None)})
+    scene_src = (f"http://10.0.2.2:8000/artifacts/{scene_artifact['artifact_id']}"
+                 f"/v{scene_artifact['version']}")
+    # 新加载的 host 页是全新官方 MessageProcessor 实例：必须先推
+    # createSurface 建立 surface（fixture 首条即官方 createSurface），
+    # 否则 updateComponents 引用不存在的 surfaceId → ERRORS:1 静默失败。
+    create_surface = [m for m in official if "createSurface" in m]
+    require(create_surface, "official fixture lacks a createSurface message")
+    http("POST", device.prefix + "/surfaces/main/a2ui", {
+        "session_id": scene_message["session_id"],
+        "view_rev": scene_message["view_rev"],
+        "messages": create_surface})
+    wait_for("SDK scene-phase surface created",
+             lambda: [item["marker"] for item in device.page_markers_since(scene_cursor)],
+             lambda ms: "XUANJI_A2UI_ERRORS:0" in ms)
+    scene_push = http("POST", device.prefix + "/surfaces/main/a2ui", {
+        "session_id": scene_message["session_id"],
+        "view_rev": scene_message["view_rev"],
+        "messages": [{"version": "1.0", "updateComponents": {
+            "surfaceId": "main",
+            "components": [{"id": "root", "component": "Scene3D",
+                            "src": scene_src}]}}]})
+    require(scene_push["type"] == "page.a2ui",
+            "Scene3D updateComponents was not relayed verbatim")
+    # scene 页就绪：嵌套 scene iframe 的 PAGE_READY 经元素中继回壳——host 页
+    # 自身已发过一次，二次出现即「scene → host 页元素中继 → 壳」链路证据。
+    markers = wait_for(
+        "SDK Scene3D scene page ready (relayed marker)",
+        lambda: [item["marker"] for item in device.page_markers_since(scene_cursor)],
+        lambda ms: "XUANJI_PAGE_READY" in ms)
+    scene_err = [m for m in markers if m.startswith("XUANJI_A2UI_ERRORS:")][-1]
+    require(scene_err == "XUANJI_A2UI_ERRORS:0",
+            f"Scene3D updateComponents failed the SDK schema validation: {scene_err}")
+    scene_shot = device.rendered(scene_message, "a2ui-sdk-scene3d",
+                                 different=scene_before)
+    width, height = scene_shot["width"], scene_shot["height"]
+    dragged, drag_from, drag_to = drag_until_changed(
+        device, scene_shot, width, height, "a2ui-sdk-scene3d")
+    scene3d_evidence = {
+        "scene_artifact": scene_artifact, "src": scene_src,
+        "screenshot": scene_shot["path"], "dragged_screenshot": dragged["path"],
+        "drag": {"from": drag_from, "to": drag_to}}
+    ok("SDK Scene3D host component rendered the trusted scene template "
+       f"(marker relayed, drag rotated rig, {dragged['path']})")
     REPORT["a2ui_sdk"] = {
         "renderer": {"artifact": renderer, "sha256": digest,
                      "bytes": len(renderer_bytes),
@@ -2641,6 +2834,8 @@ def a2ui_sdk_case(devices):
         "input_seq_before": seq_before,
         "input_seq_after": device.guest()["input_seq"],
         "screenshot": shot["path"],
+        "gallery": gallery_report,
+        "scene3d": scene3d_evidence,
     }
     unchanged(peer, peer_view, peer_shot)
     ok("official A2UI payload rendered by the vendored SDK renderer "
@@ -2967,7 +3162,8 @@ def main():
                 wait_for("Shu health", lambda: http("GET", "/health"),
                          lambda state: state.get("status") == "ok", timeout=30)
                 require(not rows("SELECT device_id FROM devices"), "e2e requires its own fresh host DB")
-                single = THREE_ONLY or PAGE_GEN_ONLY or WORKBENCH_GEN or SINGLE_ONLY
+                single = (THREE_ONLY or PAGE_GEN_ONLY or WORKBENCH_GEN
+                          or SINGLE_ONLY or A2UI_SDK_ONLY)
                 devices = [Device(index, directory)
                            for index in range(1 if single else 2)]
                 require(AGENT_REQUIRED in {"0", "1"}, "SHU_AGENT_REQUIRED must be 0 or 1")
@@ -2988,6 +3184,9 @@ def main():
                 elif PAGE_GEN_ONLY:
                     # G1 gate: real model request -> published page -> WPE.
                     page_generation_case(devices[0])
+                elif A2UI_SDK_ONLY:
+                    # 单 QEMU：仅 A2UI SDK 直渲 + Scene3D 宿主组件链路。
+                    a2ui_sdk_case(devices)
                 elif WORKBENCH_GEN:
                     # G2 gate: generate a workbench, then modify it.
                     workbench_generation_case(devices[0])
@@ -3091,4 +3290,5 @@ if __name__ == "__main__":
         main()
     except BaseException as exc:
         print(f"!! FAIL: {type(exc).__name__}: {exc}", flush=True)
+        traceback.print_exc()
         sys.exit(1)

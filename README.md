@@ -34,17 +34,29 @@ XuanJi's shape is a **multi-screen presentation system platform spanning device,
 
 ## 🎨 Showcase
 
-Real captures from the **full QEMU pipeline** (rendered on-device by WPE WebKit):
+Real captures from the **full QEMU pipeline** (rendered on-device by WPE WebKit), grouped by payload origin:
 
-| Boot idle (trusted shell) | Assembled view | Exploded view |
+**① Official A2UI cases · rendered by the official renderer** — official v1.0 wire payloads are pushed verbatim into the vendored a2ui-project SDK renderer (full schema validation, zero degradation), without modifying official components:
+
+| Official booking card (official eval payload) | Official gallery · coffee order | Official gallery · flight status |
 |---|---|---|
-| ![Trusted shell boot idle screen](docs/images/boot-screen.jpg) | ![3D energy-core analysis workbench · assembled](docs/images/energy-core-1.jpg) | ![3D energy-core analysis workbench · exploded](docs/images/energy-core-2.jpg) |
+| ![A2UI official booking card](docs/images/a2ui-sdk-booking.jpg) | ![A2UI gallery · coffee order card](docs/images/a2ui-sdk-coffee-order.jpg) | ![A2UI gallery · flight status card](docs/images/a2ui-sdk-flight-status.jpg) |
 
-| Industrial-ops diagnosis workbench · assembled | Industrial-ops diagnosis workbench · exploded |
+*The booking card is the official eval payload (Book Now completes an action uplink closed loop via a real touch); the coffee-order and flight-status cards are typical cases from the official homepage gallery (pure local Card/Row/Column/Divider/Button composition, no external image dependencies).*
+
+**② Custom Scene3D · trusted template rendering** — the model emits scene_spec data only; rendering and interaction are entirely handled by trusted Three.js scene-template code (real-time WebGL on-device, not pixel streaming):
+
+| 3D energy-core analysis workbench · assembled | 3D energy-core analysis workbench · exploded |
 |---|---|
-| ![Industrial-ops diagnosis workbench · assembled](docs/images/industrial-ops-1.jpg) | ![Industrial-ops diagnosis workbench · exploded](docs/images/industrial-ops-2.jpg) |
+| ![3D energy-core analysis workbench · assembled](docs/images/energy-core-1.jpg) | ![3D energy-core analysis workbench · exploded](docs/images/energy-core-2.jpg) |
 
-*Boot idle: XuanJi seven-governor navigation · cloud ready; a 3D energy-core analysis workbench: drag to rotate · wheel to zoom · part picking · exploded view; an industrial-ops diagnosis workbench: racks/UPS/precision cooling/cable trays · anomaly-linked panels · exploded view*
+*Drag to rotate · wheel to zoom · part picking · exploded view: pointer events pass through the PageView sandbox and drive real WebGL re-rendering, with panels linked to 3D parts.*
+
+**③ Trusted shell · boot idle** — the fallback UI when the agent is unreachable; the screen stays usable:
+
+| Boot idle (XuanJi seven-governor navigation · cloud ready) |
+|---|
+| ![Trusted shell boot idle screen](docs/images/boot-screen.jpg) |
 
 **What it is not** (minimalism is a discipline, not a slogan):
 

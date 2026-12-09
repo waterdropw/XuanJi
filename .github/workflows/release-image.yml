@@ -1,7 +1,8 @@
 # 璇玑OS 镜像发布 CI
 #
-# 触发：推送 xuanji-v* tag（或手动 workflow_dispatch）。构建树莓派 4B 与
-# QEMU 两份镜像，压缩校验后附到 GitHub Release。
+# 触发：推送 v* tag（如 v0.1.0，或手动 workflow_dispatch）。构建树莓派 4B
+# 镜像，压缩校验后附到 GitHub Release（QEMU 镜像随仓库脚本自行构建，
+# 不进 Release）。
 #
 # 大文件分发约定（不进 git 仓库）：
 #   * GitHub Release asset 是独立存储，单文件上限 2GB，免费不限总量
@@ -17,7 +18,7 @@ name: release-image
 
 on:
   push:
-    tags: ["xuanji-v*"]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -51,6 +52,11 @@ jobs:
             mkdir -p /work/release &&
             cp /output/images/sdcard.img /work/release/ &&
             cp /output/build/linux-*/.config /work/release/kernel.config'
+
+      # 容器内以 root 执行 mkdir/cp：release/ 及产物全是 root 属主，
+      # 宿主 runner 用户无写权限，xz/sha256sum 会 Permission denied。
+      - name: Fix release ownership
+        run: sudo chown -R "$(id -u):$(id -g)" release
 
       - name: Compress and checksum
         run: |
@@ -86,61 +92,3 @@ jobs:
             release/SHA256SUMS
             release/kernel.config
           body_path: release-notes-rpi4.md
-
-  build-qemu:
-    name: QEMU aarch64 image
-    runs-on: ubuntu-latest
-    timeout-minutes: 300
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache Buildroot downloads
-        uses: actions/cache@v4
-        with:
-          path: buildroot/dl
-          key: br2-dl-v1
-          restore-keys: br2-dl-
-
-      - name: Build QEMU image
-        run: |
-          JOBS=4 OUTPUT_VOLUME=xuanji-output ./scripts/docker-build.sh '
-            make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external \
-                 BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=4 \
-                 xuanji_qemu_aarch64_defconfig &&
-            make -C buildroot O=/output BR2_EXTERNAL=/work/buildroot-external \
-                 BR2_DL_DIR=/work/buildroot/dl BR2_JLEVEL=4 -j4 all &&
-            mkdir -p /work/release &&
-            cp /output/images/Image /output/images/rootfs.ext2 /work/release/'
-
-      - name: Compress and checksum
-        run: |
-          cd release
-          tar -cf - Image rootfs.ext2 | xz -9 -T0 > xuanji-qemu-image.tar.xz
-          sha256sum xuanji-qemu-image.tar.xz > SHA256SUMS
-
-      - name: Collect provenance
-        run: |
-          BUILDROOT_VER=$(grep -oP 'BUILDROOT_VERSION\s*:?=\s*\K[0-9.]+' Makefile | head -1)
-          KERNEL_VER=$(grep -oP 'CUSTOM_VERSION_VALUE="\K[0-9.]+' \
-            buildroot-external/configs/xuanji_qemu_aarch64_defconfig)
-          {
-            echo "### 构建信息（QEMU aarch64 virt）"
-            echo ""
-            echo "| 项 | 值 |"
-            echo "|---|---|"
-            echo "| 源码提交 | \`$GITHUB_SHA\` |"
-            echo "| Buildroot | $BUILDROOT_VER |"
-            echo "| 内核 | $KERNEL_VER |"
-            echo ""
-            echo "运行：解包后 \`./scripts/run-qemu.sh <镜像目录>\`（QEMU 6.2+，TCG 即可引导）"
-            echo "校验：\`sha256sum -c SHA256SUMS\`"
-          } > release-notes-qemu.md
-
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          fail_on_unmatched_files: true
-          files: |
-            release/xuanji-qemu-image.tar.xz
-            release/SHA256SUMS
-          body_path: release-notes-qemu.md

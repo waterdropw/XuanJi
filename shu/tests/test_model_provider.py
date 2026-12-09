@@ -511,7 +511,7 @@ async def test_requests_omit_empty_optionals(provider_factory):
         "session_id": "s1",
         "run_id": "r1",
         "text": "你好",
-        "ui_catalog": ["TextPanel", "Column", "Text", "Button"],
+        "ui_catalog": ["TextPanel", "Column", "Text", "Button", "Scene3D"],
     }
     await provider.aclose()
 
@@ -974,7 +974,7 @@ async def test_provider_system_prompt_override_reaches_payload(provider_factory)
         system = next(
             m["content"] for m in payload["messages"] if m["role"] == "system"
         )
-    assert system == "CUSTOM TextPanel, Column, Text, Button PROMPT {braces}"
+    assert system == "CUSTOM TextPanel, Column, Text, Button, Scene3D PROMPT {braces}"
     await provider.aclose()
 
 

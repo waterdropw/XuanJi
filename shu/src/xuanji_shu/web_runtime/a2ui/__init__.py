@@ -7,6 +7,12 @@
   等函数），esbuild 打包为自包含单 ESM（``renderer.esm.min.js``，sha256 见
   ``RENDERER_SHA256``）。v1.0 协议语义由 web_core message-processor 原生
   支持（``compareSemVer >= 1.0``）。
+* **Scene3D 宿主组件（SDK 直渲页扩展）**：构建入口在官方 basic catalog 之上
+  经 ``basicCatalog.withEntries()`` 派生 host catalog（catalogId/函数集不变），
+  注册 Scene3D 自定义组件（仿官方 Video 组件形态：``spec()`` 注解 zod schema、
+  元素继承 ``@a2ui/lit`` 的 ``A2uiLitElement``，tagName ``xuanji-scene3d``）。
+  这是对上游自定义组件扩展面的正式使用，不改官方包源码；catalog 指纹仍
+  锚定上游 basic catalog 18 组件（Scene3D 是页级扩展，不进指纹）。
 * **更新部署流程（已固化为枢的一部分）**：``scripts/build-a2ui-renderer.sh``
   ——版本由 ``build/package-lock.json`` 锁定（npm ci 拒绝漂移），构建位置
   优先 docker（``xuanji-build`` 镜像，可复现 sha256；宿主机构建会显式警告），
@@ -47,12 +53,12 @@ BASIC_CATALOG_COMPONENTS = frozenset({
     "Slider", "Tabs", "Text", "TextField", "Video",
 })
 
-RENDERER_SHA256 = "e2c12a317f46cff759d308de26f01f7920603fda47fd07edf9213a16c2321b60"
+RENDERER_SHA256 = "23ec740d2af0b6402a327ac253416164589852b051448714c182b1dc122cd2cb"
 
 # 制品源码版本锚（升级 = 改 lockfile 版本 + 重跑构建 + e2e 门禁）：
 # package-lock.json 是依赖树的单一事实源，哈希被修改即视为版本变更。
 RENDERER_LOCKFILE_SHA256 = (
-    "019db5023ed97b77eea1a4b9ee9ea6144ebc9999d6d753b5c3ef68091153b0bc"
+    "a771bcdf64e82b0ff22d255d9f338c3fc8bb1f708ee16a37a854a87412ad53cc"
 )
 
 _RENDERER_PATH = Path(__file__).resolve().parent / "renderer.esm.min.js"
