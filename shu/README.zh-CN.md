@@ -49,6 +49,11 @@ Agent 工作进程通过环境变量选择外部模型（`XUANJI_` 前缀优先�
 - `WS /ws/v2`：端侧唯一通道。设备 `device.hello` 注册并接收
   `surface.switch / surface.patch / surface.blank / surface.ack` 回执；
   断线重连后 `device.hello` 会重放当前完整 Snapshot（不重放 patch 历史）。
+- 设备能力协商：`device.hello.capabilities` 声明设备可消费的下行为白名单
+  （`page.view` / `page.a2ui` / `webgl` / `touch`）。枢只向 agent 宣告与设备
+  能力取交集后的产物集；缺 `page.view` 的设备产出页面制品时降级为专用提示
+  而非笼统服务错误。未上报或空列表视为全能力（旧设备不降级）。
+  见协议 §12.5。
 - `POST /v1/surfaces/{surface_id}/blank`：管理入口，灭屏。body：
   `{"wake_mask": ["network"], "reason": "idle"}`。返回/推送 `surface.blank`。
 - `POST /v1/surfaces/{surface_id}/present`：管理入口，边云主动投递。body：

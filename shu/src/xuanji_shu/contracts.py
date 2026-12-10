@@ -28,6 +28,28 @@ DECISION_PRODUCTS = {
 # 能力集里不宣告；扩展能力通过协商逐项加入，不改协议形态。
 DEFAULT_AGENT_CAPABILITIES = ["ui_intent", "action_request", "artifact_request"]
 
+# ---------------------------------------------------------------------------
+# 设备能力词汇表（v1 首发，session-surface-protocol §12.5）。
+#
+# 设备在 device.hello.capabilities 上报可消费的下行为白名单；枢在构造
+# AgentRequest 时取「设备能力 ∩ 枢可消费产物集」宣告，消费侧再做硬
+# 校验。兼容规则：
+#   * hello 未带 capabilities 或为空列表 → 视为全能力（旧设备不降级）
+#   * 未知词汇清洗丢弃（前向兼容）
+#   * role 为 control/status 的管理连接不参与产物消费，不影响能力集
+DEVICE_CAPABILITIES = {
+    "page.view": "PageView 组件（可加载 HTML 制品页）",
+    "page.a2ui": "A2UI SDK 直渲 wire 消息通道（page.a2ui）",
+    "webgl": "WebGL 渲染可用（three.js/Scene3D 生成可上屏）",
+    "touch": "触控输入",
+}
+
+# 决策产物 → 设备必备能力：产物宣告超出设备能力时，枢在请求侧剔除
+# 该产物（agent 返回超集产物将被拒为 capability_unavailable）。
+PRODUCT_DEVICE_REQUIREMENTS = {
+    "artifact_request": "page.view",
+}
+
 # 结构化降级错误码：枢按 code 分类展示降级 UI 与指标，不再从异常
 # 文本猜测原因。
 AGENT_ERROR_CODES = {
@@ -91,6 +113,11 @@ class AgentRequest(BaseModel):
     # 获得基线档）；显式传空列表表示该调用方不消费任何决策产物。
     agent_capabilities: list[str] = Field(
         default_factory=lambda: list(DEFAULT_AGENT_CAPABILITIES))
+    # 设备能力白名单（device.hello 上报，枢取交集后透传）：生成侧据此
+    # 选择可用产物与页面形态（如无 webgl 不生成 3D 场景）；枢侧消费
+    # 校验仍以 agent_capabilities 为准（device_capabilities 只是生成
+    # 提示，不承担约束语义）。
+    device_capabilities: list[str] = []
     allowed_tools: list[str] = []
     ui_catalog: list[str] = ["TextPanel", "Column", "Text", "Button", "Scene3D"]
     # 多轮场景编辑轻路线：同一 session 上一轮已上屏的 scene_spec 基线

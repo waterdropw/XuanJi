@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from xuanji_shu.agent_runtime import AgentUnavailable
 from xuanji_shu.app import create_app
 from xuanji_shu.contracts import AgentDecision, AgentRequest
+from xuanji_shu.orchestrator import AGENT_ERROR_UI_TEXT, PAGE_UNAVAILABLE_UI_TEXT
 from xuanji_shu.store import Store
 from xuanji_shu.surfaces import SurfaceManager
 
@@ -890,3 +891,72 @@ def test_silent_connection_is_swept_as_half_open():
         finally:
             with suppress(Exception):
                 ws_cm.__exit__(None, None, None)
+
+
+# -- device capability negotiation (§12.5) -------------------------------------
+
+
+def test_negotiation_prunes_artifact_product_without_page_view():
+    """无 page.view 的设备：请求侧剔除 artifact_request，agent 超集产物
+    被拒为 capability_unavailable 时降级为页面能力专用提示。"""
+    agent = FakeAgentClient(error=AgentUnavailable(
+        "decision used artifact_request", code="capability_unavailable"))
+    client = TestClient(create_app(database_path=":memory:", agent_client=agent))
+    with client.websocket_connect("/ws/v1") as ws:
+        ws.send_json({**PANEL_HELLO, "capabilities": ["touch"]})
+        assert ws.receive_json()["type"] == "device.ready"
+        ws.send_json(panel_input())
+        message = ws.receive_json()
+    assert agent.requests[0].agent_capabilities == ["ui_intent", "action_request"]
+    assert agent.requests[0].device_capabilities == ["touch"]
+    notice = surface_components(message["ui"])["notice"]
+    assert notice["text"] == PAGE_UNAVAILABLE_UI_TEXT
+
+
+def test_negotiation_keeps_artifact_product_with_page_view():
+    """有 page.view 的设备：完整产物集照常宣告，能力错误仍是通用服务提示。"""
+    agent = FakeAgentClient(error=AgentUnavailable(
+        "model gateway down", code="unreachable"))
+    client = TestClient(create_app(database_path=":memory:", agent_client=agent))
+    with client.websocket_connect("/ws/v1") as ws:
+        ws.send_json({**PANEL_HELLO,
+                      "capabilities": ["touch", "page.view", "webgl"]})
+        assert ws.receive_json()["type"] == "device.ready"
+        ws.send_json(panel_input())
+        message = ws.receive_json()
+    assert agent.requests[0].agent_capabilities == [
+        "ui_intent", "action_request", "artifact_request"]
+    assert agent.requests[0].device_capabilities == sorted(
+        ["touch", "page.view", "webgl"])
+    notice = surface_components(message["ui"])["notice"]
+    assert notice["text"] == AGENT_ERROR_UI_TEXT
+
+
+def test_negotiation_defaults_to_full_products_for_legacy_hello():
+    """旧设备 hello 未带 capabilities：按全能力语义，生成链路不降级。"""
+    agent = FakeAgentClient()
+    client = TestClient(create_app(database_path=":memory:", agent_client=agent))
+    with client.websocket_connect("/ws/v1") as ws:
+        ws.send_json(PANEL_HELLO)
+        assert ws.receive_json()["type"] == "device.ready"
+        ws.send_json(panel_input())
+        assert ws.receive_json()["type"] == "surface.switch"
+    assert agent.requests[0].agent_capabilities == [
+        "ui_intent", "action_request", "artifact_request"]
+    # hello 未上报：存储侧补为全能力（§12.5 兼容规则）
+    assert agent.requests[0].device_capabilities == [
+        "page.a2ui", "page.view", "touch", "webgl"]
+
+
+def test_negotiation_cleans_unknown_capabilities():
+    """未知能力词汇清洗丢弃：不透传给生成侧；清洗后仍缺 page.view 时
+    artifact_request 同步被剔除。"""
+    agent = FakeAgentClient()
+    client = TestClient(create_app(database_path=":memory:", agent_client=agent))
+    with client.websocket_connect("/ws/v1") as ws:
+        ws.send_json({**PANEL_HELLO, "capabilities": ["touch", "warp.drive"]})
+        assert ws.receive_json()["type"] == "device.ready"
+        ws.send_json(panel_input())
+        assert ws.receive_json()["type"] == "surface.switch"
+    assert agent.requests[0].device_capabilities == ["touch"]
+    assert agent.requests[0].agent_capabilities == ["ui_intent", "action_request"]

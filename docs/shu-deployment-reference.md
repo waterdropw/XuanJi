@@ -6,7 +6,7 @@
 >
 > 2026-12-04 展示路线补充：**以科幻式实时交互工作空间为最终体验目标，下一步优先验证模型生成 Web 场景、枢托管与调度、WPE + WebGL 渲染的上限**，不以逐项增加自定义组件为主线，不以视频模拟三维交互。当前 UI 闭环与默认部署保持不变；新增路线为待实施规划，具体内容见 §3.4 和[阶段路线图](roadmap.md)。
 
-相关文档：[Session 与 Surface 协议演进设计](session-surface-protocol.md) · [UI 协议与 Agent 交互参考](ui-protocol.md) · [边云节点规划](edge-cloud-planning.md) · [内存模型与基线优化](memory-optimization.md)
+相关文档：Session 与 Surface 协议演进设计 · UI 协议与 Agent 交互参考 · [边云节点规划](edge-cloud-planning.md) · 内存模型与基线优化
 
 ## 1. 目标与边界
 
@@ -203,11 +203,11 @@ Profile。
 
 **实时数据（待实现，G3）**：生成页面当前为一次性静态制品，实时采集数据进入
 页面的链路尚未实现。拟议的宿主中继、`page.subscribe` / `page.data` 契约、
-订阅生命周期与安全边界见[页面实时数据链路（草案）](page-data-feed.md)。
+订阅生命周期与安全边界见页面实时数据链路（草案）。
 
 **显示组合（草案）**：A2UI 2D、`Scene3D` 宿主组件与 `VideoWall`/overlay 显示级
 合成的分层、判断规则和 agent 组合生成边界见
-[显示组合架构（草案）](display-composition.md)。
+显示组合架构（草案）。
 
 ## 4. Shu Core 模块职责
 
@@ -276,7 +276,7 @@ action_request        请求调用的业务动作及参数
 run_status            完成、等待确认、失败或需要继续
 ```
 
-`presentation_request` 和 `action_request` 都是请求，不是已执行命令。Shu Core 负责最终目标选择、权限检查；UI 授信锚点为预装 catalog 的 JSON Schema 校验（逐项裁决见[显示组合架构 §8](display-composition.md)）。§3.4 的生成式 Web 路线新增页面展示契约，不把 surface 组件树等同于任意 HTML/JavaScript，也不放开动作权限。
+`presentation_request` 和 `action_request` 都是请求，不是已执行命令。Shu Core 负责最终目标选择、权限检查；UI 授信锚点为预装 catalog 的 JSON Schema 校验（逐项裁决见显示组合架构 §8）。§3.4 的生成式 Web 路线新增页面展示契约，不把 surface 组件树等同于任意 HTML/JavaScript，也不放开动作权限。
 
 ### AgentRuntime 接口语义
 
@@ -364,7 +364,7 @@ TXT:
   instance=<枢实例>
 ```
 
-端侧原生启动链路执行 DHCP → DNS-SD 发现 → `/ws/v1` 注册。端侧使用仅监听 loopback 的 BusyBox httpd 托管预装壳页面，Cog 通过 `http://127.0.0.1:<port>/?ws=...` 加载并复用现有 query 传参；**不使用 WPE 下已验证不可靠的 `file://...?ws=` 路径**。发现逻辑不进入 Web 页面 JavaScript。端侧身份持久化、多实例选择和异常恢复见[Session/Surface 协议 §12.1](session-surface-protocol.md#121-服务发现自动注册与就绪)。
+端侧原生启动链路执行 DHCP → DNS-SD 发现 → `/ws/v1` 注册。端侧使用仅监听 loopback 的 BusyBox httpd 托管预装壳页面，Cog 通过 `http://127.0.0.1:<port>/?ws=...` 加载并复用现有 query 传参；**不使用 WPE 下已验证不可靠的 `file://...?ws=` 路径**。发现逻辑不进入 Web 页面 JavaScript。端侧身份持久化、多实例选择和异常恢复见Session/Surface 协议 §12.1。
 
 监听边界：
 

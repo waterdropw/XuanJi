@@ -60,6 +60,22 @@ var PARAMS = new URLSearchParams(location.search);
 var WS_URL = PARAMS.get('ws') || 'ws://10.0.2.2:8000/ws/v1';
 var DEVICE_ID = PARAMS.get('device') || 'panel-1';
 var BOOT_ID = PARAMS.get('boot') || 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+// 能力协商（session-surface-protocol §12.5）：设备在 hello 上报可消费的
+// 下行为白名单。page.view/page.a2ui 随壳页自带（A2UI SDK vendored）；
+// webgl 按真实探测结果上报，无 GL 环境由枢降级为非页面生成。
+var SHELL_CAPABILITIES = (function () {
+  var caps = ['touch', 'page.view', 'page.a2ui'];
+  try {
+    var canvas = document.createElement('canvas');
+    var gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (gl) {
+      caps.push('webgl');
+      var lose = gl.getExtension('WEBGL_lose_context');
+      if (lose) lose.loseContext();
+    }
+  } catch (e) { /* 探测失败即不宣告 webgl。 */ }
+  return caps;
+})();
 var SEQ_KEY = 'xuanji:last_input_seq:' + JSON.stringify([DEVICE_ID, BOOT_ID]);
 var RESYNC_TIMEOUT_MS = 3000; // PING 周期与 PONG 超时由 Worker 线程持有（见 workerMain）。
 var MAX_RESYNC_ATTEMPTS = 3, DIAGNOSTIC_TIMEOUT_MS = 3000;
@@ -534,7 +550,7 @@ function loseConnection() {
   if (bus) { try { bus.postMessage({ type: 'reconnect' }); } catch (e) { /* 总线不可用。 */ } }
 }
 // 心跳与 WS 生命周期整体搬进 Worker 线程：主线程卡死不再饿死心跳。
-function workerMain(wsUrl, deviceId, bootId, initialSeq) {
+function workerMain(wsUrl, deviceId, bootId, initialSeq, capabilities) {
   var PING_INTERVAL_MS = 5000, PONG_TIMEOUT_MS = 15000;
   var ws = null, retryS = 1, reconnectTimer = null, pingTimer = null;
   var lastPongAt = 0, hbSeq = 0, pending = new Map(), lastSeq = initialSeq || 0;
@@ -568,7 +584,8 @@ function workerMain(wsUrl, deviceId, bootId, initialSeq) {
       retryS = 1; lastPongAt = performance.now();
       pingTimer = setInterval(ping, PING_INTERVAL_MS);
       send({ type: 'device.hello', device_id: deviceId, boot_id: bootId, role: 'kiosk',
-        protocol_ver: 1, surfaces: ['main'], input_sources: ['touch'], capabilities: ['touch'],
+        protocol_ver: 1, surfaces: ['main'], input_sources: ['touch'],
+        capabilities: capabilities || [],
         last_input_seq: lastSeq });
       ping();
       self.postMessage({ type: 'open' });
@@ -613,7 +630,8 @@ function makeBus() {
   if (bus) return;
   var src = '(' + workerMain.toString() + ')(' + JSON.stringify(WS_URL) + ',' +
     JSON.stringify(DEVICE_ID) + ',' + JSON.stringify(BOOT_ID) + ',' +
-    String(Number(session.inputSeq) || 0) + ');';
+    String(Number(session.inputSeq) || 0) + ',' +
+    JSON.stringify(SHELL_CAPABILITIES) + ');';
   try {
     bus = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
   } catch (e) { setTimeout(makeBus, 2000); return; } // 无 Worker 环境：定时重试。

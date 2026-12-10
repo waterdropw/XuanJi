@@ -8,7 +8,7 @@
 >
 > 2026-12-04 presentation roadmap addendum: **Take the sci-fi style real-time interactive workspace as the ultimate experience goal; next, prioritize validating the upper bounds of model-generated Web scenes, Shu hosting and scheduling, and WPE + WebGL rendering**, rather than incrementally adding custom components as the main line, and without simulating 3D interaction with video. The current UI loop and default deployment remain unchanged; the new roadmap is pending planning; see §3.4 and the [Phase Roadmap](roadmap.md) for details.
 
-Related documents: [Session and Surface Protocol Evolution Design](session-surface-protocol.md) · [UI Protocol and Agent Interaction Reference](ui-protocol.md) · [Edge-Cloud Node Planning](edge-cloud-planning.md) · [Memory Model and Baseline Optimization](memory-optimization.md)
+Related documents: Session and Surface Protocol Evolution Design · UI Protocol and Agent Interaction Reference · [Edge-Cloud Node Planning](edge-cloud-planning.md) · Memory Model and Baseline Optimization
 
 ## 1. Goals and Boundaries
 
@@ -208,11 +208,11 @@ aware of the Profile.
 
 **Real-time data (to be implemented, G3)**: generated pages are currently one-shot static artifacts; the pipeline for real-time collected data entering
 pages is not yet implemented. The proposed host relay, `page.subscribe` / `page.data` contracts,
-subscription lifecycle, and security boundary are described in [Page Real-Time Data Feed (Draft)](page-data-feed.md).
+subscription lifecycle, and security boundary are described in Page Real-Time Data Feed (Draft).
 
 **Display composition (draft)**: the layering, decision rules, and agent-composition generation boundaries of A2UI 2D, `Scene3D` host components, and `VideoWall`/overlay display-level
 composition are described in
-[Display Composition Architecture (Draft)](display-composition.md).
+Display Composition Architecture (Draft).
 
 ## 4. Shu Core Module Responsibilities
 
@@ -281,7 +281,7 @@ action_request        Requested business action and parameters
 run_status            Completed, awaiting confirmation, failed, or needs continuation
 ```
 
-`presentation_request` and `action_request` are requests, not executed commands. Shu Core owns the final target selection and permission checks; the UI trusted anchor is JSON Schema validation against the pre-installed catalog (item-by-item rulings in [Display Composition Architecture §8](display-composition.md)). The generative Web roadmap in §3.4 adds page presentation contracts; it does not equate the surface component tree with arbitrary HTML/JavaScript, nor relax action permissions.
+`presentation_request` and `action_request` are requests, not executed commands. Shu Core owns the final target selection and permission checks; the UI trusted anchor is JSON Schema validation against the pre-installed catalog (item-by-item rulings in Display Composition Architecture §8). The generative Web roadmap in §3.4 adds page presentation contracts; it does not equate the surface component tree with arbitrary HTML/JavaScript, nor relax action permissions.
 
 ### AgentRuntime Interface Semantics
 
@@ -369,7 +369,7 @@ TXT:
   instance=<shu instance>
 ```
 
-On the device side, the native startup chain executes DHCP → DNS-SD discovery → `/ws/v1` registration. The device side uses a loopback-only BusyBox httpd to host the pre-installed shell page; Cog loads via `http://127.0.0.1:<port>/?ws=...` and reuses the existing query parameter passing; **the `file://...?ws=` path, already verified unreliable under WPE, is not used**. Discovery logic does not enter Web page JavaScript. Device-side identity persistence, multi-instance selection, and exception recovery are described in [Session/Surface Protocol §12.1](session-surface-protocol.md#121-service-discovery-automatic-registration-and-readiness).
+On the device side, the native startup chain executes DHCP → DNS-SD discovery → `/ws/v1` registration. The device side uses a loopback-only BusyBox httpd to host the pre-installed shell page; Cog loads via `http://127.0.0.1:<port>/?ws=...` and reuses the existing query parameter passing; **the `file://...?ws=` path, already verified unreliable under WPE, is not used**. Discovery logic does not enter Web page JavaScript. Device-side identity persistence, multi-instance selection, and exception recovery are described in Session/Surface Protocol §12.1.
 
 Listening boundaries:
 

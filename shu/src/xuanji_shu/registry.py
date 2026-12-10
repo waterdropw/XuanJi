@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from xuanji_shu.contracts import DeviceHello
+from xuanji_shu.contracts import DEVICE_CAPABILITIES, DeviceHello
 from xuanji_shu.store import Store
 
 UNASSIGNED_LOCATION = "unassigned"
@@ -23,6 +23,15 @@ class DeviceRegistry:
         self._store = store
 
     def register(self, hello: DeviceHello, connection_id: str | None) -> dict:
+        # 能力协商：未知词汇清洗丢弃（前向兼容）；未上报/空列表视为全能力
+        # （旧设备不降级，session-surface-protocol §12.5 兼容规则）。
+        if hello.capabilities:
+            capabilities = [
+                item for item in dict.fromkeys(hello.capabilities)
+                if item in DEVICE_CAPABILITIES
+            ]
+        else:
+            capabilities = list(DEVICE_CAPABILITIES)
         self._store.upsert_device(
             device_id=hello.device_id,
             boot_id=hello.boot_id,
@@ -31,6 +40,7 @@ class DeviceRegistry:
             location_ref=hello.location_ref,
             location_rev=hello.location_rev,
             surfaces=hello.surfaces,
+            capabilities=capabilities,
         )
         ready = {
             "type": "device.ready",

@@ -3,7 +3,7 @@
 > 目标：用 Buildroot 从零合成一个只包含"渲染 + 音视频 + 网络"的单用途镜像。
 > WPE WebKit 在此栈中的角色：一个**直接运行在 DRM/KMS 之上的 Web 渲染与媒体播放引擎**，而非传统浏览器。
 
-相关文档：[命名与定位](naming.md) · [产品形态与场景](product-scenarios.md) · [开发调试指南](development.md) · [边云节点规划](edge-cloud-planning.md) · [内存模型与基线优化](memory-optimization.md)
+相关文档：[命名与定位](naming.md) · [产品形态与场景](product-scenarios.md) · [开发调试指南](development.md) · [边云节点规划](edge-cloud-planning.md) · 内存模型与基线优化
 
 ## 🧱 软件栈全景：四层，从硬件到协议
 

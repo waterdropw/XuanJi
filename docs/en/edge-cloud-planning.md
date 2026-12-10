@@ -297,7 +297,7 @@ Built in three layers; scripts go into `scripts/bench/`, with a unified Makefile
 
 ### ② End-to-End SLO Benchmarks (Aligned with Architecture Doc Commitments)
 
-> The following are **design targets (not yet measured)**: none becomes an acceptance commitment before real measurements pass, aligned with the measurement philosophy of session-surface-protocol.md §15 — plant measurement points first, then set commitments. The "tap response / command dispatch" rows below are already instrumented and measured in the M2 e2e loop; the rest are verified item by item at the benchmark system's pace.
+> The following are **design targets (not yet measured)**: none becomes an acceptance commitment before real measurements pass, aligned with the measurement philosophy of .md §15 — plant measurement points first, then set commitments. The "tap response / command dispatch" rows below are already instrumented and measured in the M2 e2e loop; the rest are verified item by item at the benchmark system's pace.
 
 | Metric | Pass bar |
 |---|---|

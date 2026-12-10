@@ -107,7 +107,7 @@ G0_PAGE=workbench G0_WORKBENCH_QUERY='style=schematic&sel=pylon-a&explode=1' \
 
 The page implementation lives in `shu/src/xuanji_shu/web_runtime/threejs/scene_template.py` (trusted runtime + `scene_spec` validation) and `workbench.py` (reference page with a built-in default spec): central assembly, part picking/highlighting, exploded view, spatial annotations, particles, plus property/curve/timeline panels linked to selection; two visual organizations (holographic console / blueprint schematic); the page itself handles drag rotation and wheel/pinch zoom, and stays idle when at rest. Automation contract: keys `1-6` select parts, `E` toggles explode, `R` resets; g0 capture prefers QMP `send-key` (virtio-keyboard), falling back to the pointer when the keyboard is unavailable (click the bottom-right button to explode, click the canvas to pick).
 
-G2 workbench closed loop (trusted scene template + data-driven `scene_spec`, see [Scene Template Contract](scene-templates.md)):
+G2 workbench closed loop (trusted scene template + data-driven `scene_spec`, see Scene Template Contract):
 
 ```bash
 # Offline reproducible (no model needed; default spec + expand/anomaly variants)
@@ -144,7 +144,7 @@ Note that `SHU_ARTIFACT_BASE_URL` must be an address reachable by the guest (e2e
 
 ### Generation Lab (No QEMU)
 
-The full workbench lives in [Generation Lab](generation-lab.md): profile browsing, prompt lint, sandbox preview, run history and QEMU tasks; the "Spec Editor" allows visual `scene_spec` editing of default/example/draft specs with direct page output. By default it binds only to loopback, all `/api/*` requests require the Lab token embedded in the page, and generated pages render inside a sandboxed iframe without same-origin.
+The full workbench lives in Generation Lab: profile browsing, prompt lint, sandbox preview, run history and QEMU tasks; the "Spec Editor" allows visual `scene_spec` editing of default/example/draft specs with direct page output. By default it binds only to loopback, all `/api/*` requests require the Lab token embedded in the page, and generated pages render inside a sandboxed iframe without same-origin.
 
 ```bash
 # Recommended entry point

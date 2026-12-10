@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS devices (
     location_ref  TEXT,
     location_rev  INTEGER NOT NULL DEFAULT 0,
     connection_id TEXT,
+    capabilities  TEXT NOT NULL DEFAULT '[]',
     boots_seen    INTEGER NOT NULL DEFAULT 1,
     last_seen     TEXT NOT NULL,
     created_at    TEXT NOT NULL
@@ -133,10 +134,21 @@ class Store:
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(surface_views)")
             }
+            device_columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(devices)")
+            }
             with self.transaction():
                 if "expires_at" not in columns:
                     self._conn.execute(
                         "ALTER TABLE surface_views ADD COLUMN expires_at TEXT"
+                    )
+                if "capabilities" not in device_columns:
+                    # pre-capabilities databases: v1 设备能力协商新增列，
+                    # 旧库存量设备按「未上报 = 全能力」兼容语义处理。
+                    self._conn.execute(
+                        "ALTER TABLE devices ADD COLUMN capabilities TEXT "
+                        "NOT NULL DEFAULT '[]'"
                     )
                 if "device_id" not in columns:
                     self._migrate_surface_views()
@@ -260,28 +272,39 @@ class Store:
         location_ref: str | None = None,
         location_rev: int = 0,
         surfaces: Iterable[str] = (),
+        capabilities: Iterable[str] | None = None,
     ) -> None:
-        """Insert or refresh a device; a repeated ``device_id`` never duplicates a row."""
+        """Insert or refresh a device; a repeated ``device_id`` never duplicates a row.
+
+        ``capabilities=None``（旧调用方/未上报）保持既有值不动；显式传列表
+        （可为空列表）则整体覆盖——hello 是能力的唯一真源。
+        """
         now = _utcnow()
+        caps_json = (
+            None if capabilities is None
+            else json.dumps(sorted(set(capabilities)), separators=(",", ":"))
+        )
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO devices (device_id, boot_id, role, location_ref,
-                                     location_rev, connection_id, boots_seen,
-                                     last_seen, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                                     location_rev, connection_id, capabilities,
+                                     boots_seen, last_seen, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, '[]'), 1, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     boot_id       = excluded.boot_id,
                     role          = excluded.role,
                     location_ref  = excluded.location_ref,
                     location_rev  = excluded.location_rev,
                     connection_id = excluded.connection_id,
+                    capabilities  = COALESCE(excluded.capabilities,
+                                             devices.capabilities),
                     boots_seen    = devices.boots_seen
                                    + (excluded.boot_id != devices.boot_id),
                     last_seen     = excluded.last_seen
                 """,
                 (device_id, boot_id, role, location_ref, location_rev,
-                 connection_id, now, now),
+                 connection_id, caps_json, now, now),
             )
             self._sync_surfaces(device_id, surfaces)
             self._record_event(
@@ -292,17 +315,37 @@ class Store:
             self._commit()
 
     def get_device(self, device_id: str) -> dict | None:
+        device = self._get_device_row(device_id)
+        if device is not None:
+            device["capabilities"] = self._parse_capabilities(device["capabilities"])
+        return device
+
+    def list_devices(self) -> list[dict]:
+        with self._lock:
+            rows = [dict(row) for row in self._conn.execute(
+                "SELECT * FROM devices ORDER BY device_id"
+            )]
+        for device in rows:
+            device["capabilities"] = self._parse_capabilities(device["capabilities"])
+        return rows
+
+    @staticmethod
+    def _parse_capabilities(raw: str | None) -> list[str]:
+        """解析 capabilities JSON；损坏/缺失按未上报（空）处理。"""
+        if not raw:
+            return []
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return []
+        return value if isinstance(value, list) else []
+
+    def _get_device_row(self, device_id: str) -> dict | None:
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM devices WHERE device_id = ?", (device_id,)
             ).fetchone()
         return dict(row) if row else None
-
-    def list_devices(self) -> list[dict]:
-        with self._lock:
-            return [dict(row) for row in self._conn.execute(
-                "SELECT * FROM devices ORDER BY device_id"
-            )]
 
     def count_devices(self) -> int:
         with self._lock:

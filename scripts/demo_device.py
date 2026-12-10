@@ -120,6 +120,9 @@ def run_once(url: str, device_id: str, boot_id: str) -> None:
         "boot_id": boot_id,
         "role": "control",
         "surfaces": ["main"],
+        # 能力协商（§12.5）：虚拟设备与真机壳页同能力集（制品页镜像渲染
+        # 与 SDK 直渲链路均可用）。
+        "capabilities": ["touch", "page.view", "page.a2ui", "webgl"],
     })
     ping_seq = 0
     last_ping = time.monotonic()

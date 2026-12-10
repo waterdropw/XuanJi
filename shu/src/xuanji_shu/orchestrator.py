@@ -23,6 +23,7 @@ from .agent_runtime import AgentUnavailable
 from .artifacts import ArtifactStore
 from .contracts import (
     DEFAULT_AGENT_CAPABILITIES,
+    PRODUCT_DEVICE_REQUIREMENTS,
     AgentDecision,
     AgentRequest,
     DeviceHello,
@@ -213,6 +214,19 @@ class Orchestrator:
         session_id = self._session_for(event)
         initial_view = self._store.get_surface_view(event.device_id, event.surface_id)
         initial_rev = initial_view["view_rev"] if initial_view else 0
+        # 能力协商（§12.5）：枢只宣告「枢可消费 ∩ 设备可消费」的产物集。
+        # 设备无 page.view 时 artifact_request 被剔除，agent 返回超集产物
+        # 将被 agent 侧拒为 capability_unavailable，枢降级为专用提示页；
+        # 消费侧 _artifact_switch 仍保留双保险校验（防旧 agent 直发）。
+        device = self._store.get_device(event.device_id)
+        device_capabilities = (
+            device["capabilities"] if device is not None else []
+        )
+        agent_capabilities = [
+            product for product in DEFAULT_AGENT_CAPABILITIES
+            if product not in PRODUCT_DEVICE_REQUIREMENTS
+            or PRODUCT_DEVICE_REQUIREMENTS[product] in device_capabilities
+        ]
         request = AgentRequest(
             session_id=session_id,
             run_id=uuid.uuid4().hex,
@@ -223,7 +237,9 @@ class Orchestrator:
             allowed_tools=["page.render"],
             # 能力协商：枢宣告可消费的决策产物集合；决策超出该集合时被
             # agent 侧拒为 capability_unavailable
-            agent_capabilities=DEFAULT_AGENT_CAPABILITIES,
+            agent_capabilities=agent_capabilities,
+            # 设备能力白名单：生成侧据此选择页面形态（如无 webgl 不生成 3D）
+            device_capabilities=device_capabilities,
         )
         start = time.monotonic()
         try:
@@ -246,6 +262,11 @@ class Orchestrator:
                 "agent decision failed with %s (code=%s); showing the error UI",
                 type(exc).__name__, exc.code,
             )
+            if (exc.code == "capability_unavailable"
+                    and "artifact_request" not in agent_capabilities):
+                # 设备不支持 PageView 制品页：模型生成了页面也上不了屏，
+                # 降级为页面能力专用提示而不是笼统的服务错误。
+                return [self._notice(event, session_id, PAGE_UNAVAILABLE_UI_TEXT)]
             return [self._notice(event, session_id, AGENT_ERROR_UI_TEXT)]
         if not self._result_current(event, connection_id, initial_rev):
             return [self._rejection(event, "superseded_result")]
@@ -257,6 +278,16 @@ class Orchestrator:
                     self._notice(event, session_id, UNSUPPORTED_ACTION_UI_TEXT)
                 ]
             if decision.artifact_request is not None:
+                if "artifact_request" not in agent_capabilities:
+                    # 消费侧双保险：未经协商的旧 agent 直接返回页面制品
+                    # （本次请求未宣告 artifact_request）也降级为页面
+                    # 能力提示，不上屏一个设备渲染不出来的制品页。
+                    logger.warning(
+                        "decision returned artifact_request without "
+                        "negotiated capability; showing the page notice"
+                    )
+                    return [self._notice(event, session_id,
+                                         PAGE_UNAVAILABLE_UI_TEXT)]
                 return [
                     self._artifact_switch(event, session_id, decision)
                 ]

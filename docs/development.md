@@ -105,7 +105,7 @@ G0_PAGE=workbench G0_WORKBENCH_QUERY='style=schematic&sel=pylon-a&explode=1' \
 
 页面实现位于 `shu/src/xuanji_shu/web_runtime/threejs/scene_template.py`（受信运行时 + `scene_spec` 校验）与 `workbench.py`（内置默认 spec 的参考页）：中心装置、部件拾取/高亮、爆炸视图、空间标注、粒子，以及与选择联动的属性/曲线/时间线面板；两种视觉组织（全息控制台 / 蓝图示意）；页面自身完成拖动旋转与滚轮/双指缩放，空闲静止。自动化契约：键盘 `1-6` 选部件、`E` 切换爆炸、`R` 复位；g0 采集优先经 QMP `send-key`（virtio-keyboard）驱动，键盘不通时退回指针（点右下角按钮爆炸、点画布拾取）。
 
-G2 工作台闭环（受信场景模板 + 数据型 `scene_spec`，详见 [场景模板契约](scene-templates.md)）：
+G2 工作台闭环（受信场景模板 + 数据型 `scene_spec`，详见 场景模板契约）：
 
 ```bash
 # 离线可复现（无需模型；默认 spec + 展开/异常变体）
@@ -144,7 +144,7 @@ SHU_PAGE_GEN_ONLY=1 make e2e-shu
 
 ### 生成工作台（Generation Lab，不跑 QEMU）
 
-完整工作台见 [Generation Lab](generation-lab.md)：Profile 浏览、prompt lint、
+完整工作台见 Generation Lab：Profile 浏览、prompt lint、
 沙箱预览、运行历史与 QEMU 任务；「Spec 编辑器」可对 default/示例/草稿做
 `scene_spec` 可视化编辑并直出页面。默认只绑定 loopback，所有 `/api/*` 请求
 需要页面内嵌的 Lab token；生成页在无 same-origin 的 sandbox iframe 中渲染。

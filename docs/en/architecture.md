@@ -5,7 +5,7 @@
 > Goal: use Buildroot to synthesize from scratch a single-purpose image containing only "rendering + audio/video + networking".
 > The role of WPE WebKit in this stack: a **web rendering and media playback engine running directly on top of DRM/KMS**, not a traditional browser.
 
-Related docs: [Naming and Positioning](naming.md) · [Product Form and Scenarios](product-scenarios.md) · [Development and Debugging Guide](development.md) · [Edge–Cloud Node Planning](edge-cloud-planning.md) · [Memory Model and Baseline Optimization](memory-optimization.md)
+Related docs: [Naming and Positioning](naming.md) · [Product Form and Scenarios](product-scenarios.md) · [Development and Debugging Guide](development.md) · [Edge–Cloud Node Planning](edge-cloud-planning.md) · Memory Model and Baseline Optimization
 
 ## 🧱 Software Stack Overview: Four Layers, from Hardware to Protocol
 

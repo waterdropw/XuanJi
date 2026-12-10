@@ -1,6 +1,8 @@
 """Tests for the SQLite device registry and session store."""
 
-from xuanji_shu.contracts import DeviceHello
+import sqlite3
+
+from xuanji_shu.contracts import DEVICE_CAPABILITIES, DeviceHello
 from xuanji_shu.registry import DeviceRegistry
 from xuanji_shu.store import Store
 
@@ -150,3 +152,68 @@ def test_ready_display_policy_reflects_stored_view(tmp_path):
     )
     ready = registry.register(make_hello(boot_id="b2"), "c2")
     assert ready["display_policy"] == "on"
+
+
+# -- capabilities: device.hello 上报的设备能力协商（§12.5） -------------------
+
+
+def test_hello_capabilities_are_cleaned_and_persisted(tmp_path):
+    """未知词汇清洗丢弃、重复去重后按上报值整体覆盖存储。"""
+    store = Store(tmp_path / "shu.db")
+    registry = DeviceRegistry(store)
+    registry.register(
+        make_hello(capabilities=["touch", "bogus.cap", "page.view", "touch"]), "c1"
+    )
+    assert store.get_device("panel-1")["capabilities"] == ["page.view", "touch"]
+
+
+def test_hello_without_capabilities_defaults_to_full_set(tmp_path):
+    """未上报/空列表 = 全能力：旧设备升级枢侧不发生能力降级。"""
+    store = Store(tmp_path / "shu.db")
+    registry = DeviceRegistry(store)
+    registry.register(make_hello(), "c1")
+    assert store.get_device("panel-1")["capabilities"] == sorted(DEVICE_CAPABILITIES)
+
+
+def test_capabilities_survive_reboot_and_re_registration(tmp_path):
+    """重启重连（新 boot_id）携带新能力：以最新 hello 为准覆盖。"""
+    store = Store(tmp_path / "shu.db")
+    registry = DeviceRegistry(store)
+    registry.register(make_hello(capabilities=["touch", "page.view"]), "c1")
+    registry.register(make_hello(boot_id="b2", capabilities=["touch"]), "c2")
+    device = store.get_device("panel-1")
+    assert device["capabilities"] == ["touch"]
+    assert device["boot_id"] == "b2"
+
+
+def test_pre_capabilities_database_is_migrated(tmp_path):
+    """旧库（无 capabilities 列）自动迁移：存量设备按未上报语义可用。"""
+    db_path = tmp_path / "shu.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE devices (
+            device_id     TEXT PRIMARY KEY,
+            boot_id       TEXT NOT NULL,
+            role          TEXT NOT NULL,
+            location_ref  TEXT,
+            location_rev  INTEGER NOT NULL DEFAULT 0,
+            connection_id TEXT,
+            boots_seen    INTEGER NOT NULL DEFAULT 1,
+            last_seen     TEXT NOT NULL,
+            created_at    TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO devices VALUES ('panel-1', 'b0', 'control', NULL, 0, NULL,"
+        " 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+    )
+    conn.commit()
+    conn.close()
+    store = Store(db_path)
+    device = store.get_device("panel-1")
+    assert device is not None
+    assert device["capabilities"] == []
+    DeviceRegistry(store).register(make_hello(capabilities=["touch"]), "c1")
+    assert store.get_device("panel-1")["capabilities"] == ["touch"]

@@ -39,6 +39,7 @@ Note: `XUANJI_ANTHROPIC_DISABLE_THINKING=true` is **only for compatibility gatew
 
 - `GET /health`: liveness probe; returns the device count.
 - `WS /ws/v2`: the only device-side channel. The device registers via `device.hello` and receives `surface.switch / surface.patch / surface.blank / surface.ack` receipts; after a reconnect, `device.hello` replays the current full Snapshot (patch history is not replayed).
+- Device capability negotiation: `device.hello.capabilities` declares the device's consumable-behavior whitelist (`page.view` / `page.a2ui` / `webgl` / `touch`). The Shu side announces to the agent only the product set intersected with the device's capabilities; page artifacts produced for devices without `page.view` are downgraded to a dedicated notice instead of a generic error. Unreported or empty capabilities mean the full set (legacy devices never degrade). See protocol §12.5.
 - `POST /v1/surfaces/{surface_id}/blank`: administrative endpoint, screen off. Body:
   `{"wake_mask": ["network"], "reason": "idle"}`. Returns/pushes `surface.blank`.
 - `POST /v1/surfaces/{surface_id}/present`: administrative endpoint, edge-cloud proactive delivery. Body:

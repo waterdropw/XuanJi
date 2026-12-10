@@ -159,7 +159,8 @@ test('page script syntax and CGI executable syntax', () => {
 test('hello uses identity/boot baseline and no business storage', () => {
   const h = harness(); h.ready();
   assert.deepEqual(h.messages('device.hello')[0], { type: 'device.hello', device_id: 'panel-a', boot_id: 'boot-a',
-    role: 'kiosk', protocol_ver: 1, surfaces: ['main'], input_sources: ['touch'], capabilities: ['touch'], last_input_seq: 0 });
+    role: 'kiosk', protocol_ver: 1, surfaces: ['main'], input_sources: ['touch'],
+    capabilities: ['touch', 'page.view', 'page.a2ui'], last_input_seq: 0 });
   h.c.sendInput('test');
   assert.equal(h.storage.size, 1);
   assert.equal([...h.storage.keys()][0], 'xuanji:last_input_seq:["panel-a","boot-a"]');
