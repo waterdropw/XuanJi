@@ -30,11 +30,12 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, WebSocket
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
@@ -257,6 +258,18 @@ class ArtifactPublishRequest(BaseModel):
     artifact_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")
     content: str = Field(min_length=1)
     content_type: str = Field(default="text/html; charset=utf-8", max_length=128)
+
+
+class DemoInputRequest(BaseModel):
+    """demo 触发输入（SHU_DEMO=1）：从浏览器代替端侧触控发起一次 input。"""
+
+    device_id: str | None = Field(default=None, min_length=1)
+    surface_id: str = Field(default="main", min_length=1)
+    text: str = Field(min_length=1)
+
+
+# demo viewer 页面（同源静态资源；SHU_DEMO=1 时经 /demo 提供）。
+_DEMO_VIEWER_PATH = Path(__file__).with_name("demo_viewer.html")
 
 
 def create_app(
@@ -767,6 +780,62 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         policy.mark_activity(body.device_id, body.surface_id)
         return result
+
+    # ------------------------------------------------------------------
+    # demo（SHU_DEMO=1 门控）：浏览器体验链路。/demo 提供 viewer 页（与枢
+    # 同源，可直接轮询管理端点）；/v1/demo/input 合成一次端侧输入事件，
+    # 复用与真实触控完全相同的 decide→制品→switch 管线，并把回复推回
+    # 设备连接。仅限本地体验，生产环境不注册这两个路由。
+    # ------------------------------------------------------------------
+    demo_enabled = os.environ.get("SHU_DEMO", "0") == "1"
+    if demo_enabled:
+        @app.get("/demo", response_class=HTMLResponse)
+        async def demo_viewer() -> HTMLResponse:
+            try:
+                html = _DEMO_VIEWER_PATH.read_text(encoding="utf-8")
+            except OSError:
+                raise HTTPException(status_code=500, detail="demo viewer asset missing")
+            return HTMLResponse(html)
+
+        @app.post("/v1/demo/input")
+        async def demo_input(body: DemoInputRequest) -> dict:
+            if body.device_id is not None:
+                device = store.get_device(body.device_id)
+                if device is None:
+                    raise HTTPException(status_code=404, detail="device not found")
+            else:
+                online = [d for d in store.list_devices() if online_socket(d) is not None]
+                if not online:
+                    raise HTTPException(status_code=503, detail="no online device")
+                device = store.get_device(choose_device([d["device_id"] for d in online]))
+            websocket = online_socket(device)
+            if websocket is None:
+                raise HTTPException(status_code=503, detail="device not online")
+            if body.surface_id not in store.list_surfaces(device["device_id"]):
+                raise HTTPException(status_code=404, detail="device surface not found")
+            # 水位之上取下一个序号：与端侧重放/去重语义共存，注入事件
+            # 不会被 accept_input 判为 stale_input_seq。
+            seq = store.input_watermark(device["device_id"], device["boot_id"]) + 1
+            event = InputEvent(
+                event_id=uuid4().hex,
+                input_seq=seq,
+                device_id=device["device_id"],
+                boot_id=device["boot_id"],
+                surface_id=body.surface_id,
+                text=body.text,
+            )
+            policy.mark_activity(device["device_id"], body.surface_id)
+            replies = await orchestrator.handle_input(
+                event, connection_id=device["connection_id"]
+            )
+            for reply in replies:
+                await pusher.send(websocket, reply)
+            return {
+                "device_id": device["device_id"],
+                "surface_id": body.surface_id,
+                "input_seq": seq,
+                "replies": [reply.get("type") for reply in replies],
+            }
 
     @app.websocket("/ws/v1")
     async def ws_v1(websocket: WebSocket) -> None:

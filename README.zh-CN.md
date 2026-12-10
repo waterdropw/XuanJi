@@ -23,6 +23,8 @@
 
 ## ✨ 这是什么
 
+![可信壳页开机待机界面](docs/images/boot-screen.jpg)
+
 璇玑（XuanJi）的形态是**端边云协同的多屏展示系统平台**（宸与生成工具链仍在迭代，成熟度见下方各条）：
 
 - **璇玑OS** —— Buildroot 从零合成的单用途最小操作系统（渲染 + 音视频 + 网络），WPE WebKit 直跑 DRM/KMS（QEMU 冒烟点亮，rpi4 镜像已产出待真机验收）
@@ -51,12 +53,6 @@
 | ![三维能量核心分析工作台 · 装配视图](docs/images/energy-core-1.jpg) | ![三维能量核心分析工作台 · 爆炸视图](docs/images/energy-core-2.jpg) |
 
 *拖动旋转 · 滚轮缩放 · 部件拾取 · 爆炸视图：指针事件穿透 PageView 沙箱驱动真实 WebGL 重绘，面板与三维部件联动。*
-
-**③ 可信壳页 · 开机待机** —— Agent 不可达时的兜底界面，屏幕照常可用：
-
-| 开机待机（璇玑七政导航 · 云端已就绪） |
-|---|
-| ![可信壳页开机待机界面](docs/images/boot-screen.jpg) |
 
 **不做什么**（极简是纪律，不是口号）：
 
@@ -115,7 +111,7 @@
 
 ## 🚀 快速开始
 
-> 当前状态：**M1 已完成，M2 进行中**——Buildroot 2026.08.2 全量构建通过（WPE 2.50.5 / Cog 0.18.5 / Mesa 26.1.8 / wpebackend-fdo 1.16.1），QEMU 冒烟验证点亮（`make smoke`）；树莓派 4B 目标镜像可产出（`make build-rpi4` → `sdcard.img`），真机验收进行中；璇玑枢全链路 e2e（原生发现/启动 → 注册 → 云端下发/触控闭环/重放/灭屏，5/5）已打通（`make e2e-shu`，协议见 docs/session-surface-protocol.md）。
+> 当前状态：**M1–M2 端边云闭环已打通，生成式 Web 已验证至 G2**——Buildroot 2026.08.2 全量构建通过（WPE 2.50.5 / Cog 0.18.5 / Mesa 26.1.8 / wpebackend-fdo 1.16.1），QEMU 冒烟验证点亮（`make smoke`）；树莓派 4B 目标镜像可产出（`make build-rpi4` → `sdcard.img`），真机验收进行中；璇玑枢全链路 e2e（原生发现/启动 → 注册 → 云端下发/触控闭环/重放/灭屏，5/5）已打通（`make e2e-shu`，协议见 docs/session-surface-protocol.md）；生成式 Web 链路已验证至 G2（virgl 上的 WebGL 探测、真实模型页面生成与上屏、3D 工作台生成/修改闭环、A2UI v1.0 2D 组合；详见 docs/roadmap.md）。
 
 ```bash
 # 克隆仓库
@@ -132,6 +128,30 @@ make run        # 等价于 ./scripts/run-qemu.sh
 ```
 
 构建完成后，宿主机浏览器打开 `http://localhost:9222` 即可调试端上页面（远程 inspector 已通过 hostfwd 映射）。
+
+### 一键 Demo（浏览器体验）
+
+体验完整链路最快的方式——在浏览器中输入需求，观察 LLM 生成 A2UI 页面并实时镜像上屏。默认模式无需 Docker 或 QEMU：
+
+```bash
+uv sync --locked --project shu
+make demo          # 纯浏览器模式：璇玑枢 + Agent + 标准库虚拟设备 shim
+```
+
+打开 `http://127.0.0.1:8000/demo`，输入需求（例如“生成一张咖啡点单卡”），生成的页面制品由璇玑枢托管——浏览器 viewer 的 iframe 与（设备模式下的）端侧 PageView 同时渲染，加载完全相同的字节。
+
+![一键 Demo 生成的咖啡点单卡](docs/images/xuanji-demo-coffee.jpg)
+
+如需运行真实设备模式（启动基于容器的 QEMU 设备，使用已验收的 GL/virgl 路径；需要 Docker，首次运行需完成 Buildroot 全量构建）：
+
+```bash
+make demo-device   # 等价于 SHU_WITH_DEVICE=1 make demo
+```
+
+注意事项：
+- 生成功能需要真实模型凭据：将其写入根目录 `.env` 文件（每行一个 KEY=VALUE）或导出为环境变量；未配置凭据时仍可浏览，生成时会显示错误页。
+- Demo 枢纽路由仅在 `SHU_DEMO=1` 时启用，生产环境永不注册。
+- `SHU_DB=<path>` 可持久化 Demo 数据库（默认 `output/demo/shu.db`）；按 Ctrl-C 会停止并清理全部组件。
 
 **开发调试三层策略**：
 
@@ -163,7 +183,7 @@ make run        # 等价于 ./scripts/run-qemu.sh
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| QEMU virt (aarch64) | ✅ 已验证 | 开发调试主力，virtio-gpu + swrast 软渲染，冒烟测试通过 |
+| QEMU virt (aarch64) | ✅ 已验证 | 开发调试主力，virtio-gpu + virgl GPU 路径（WebGL2 已验证；通过 `SHU_QEMU_GL=0` 保留软渲染协议回归） |
 | Raspberry Pi 4B（BCM2711 / v3d） | 🚧 镜像已产出 | `xuanji_rpi4_defconfig` → `sdcard.img`（FAT32 boot + 只读 ext4），v3d 硬加速，待真机烧录验收 |
 
 **最优候选 Top 5**（完整 30 款评估见[硬件选型与适配评估](docs/hardware-compat.md)）：
@@ -195,7 +215,8 @@ make run        # 等价于 ./scripts/run-qemu.sh
 详见[阶段路线图](docs/roadmap.md)（M1 QEMU 点亮 → M2 端边云闭环 → M3 真机移植 → M4 多屏 Demo）。
 
 - [x] M1：Buildroot defconfig（QEMU）+ WPE/Cog 全屏点亮（2026.08.2 构建通过，冒烟验证 OK）
-- [ ] M2：端边云最小闭环（壳页面 SPA + WebSocket + 乐观 UI，璇玑宸 mock 已通，待验收测量）
+- [x] M2：端边云最小闭环（壳页面 SPA + WebSocket + 乐观 UI；双 QEMU e2e 5/5；真机测量推迟至 M3）
+- [x] 生成式 Web G0–G2（virgl 上的 WebGL 探测、真实模型页面生成闭环、3D 工作台生成/修改、A2UI v1.0 2D 组合——详见 docs/roadmap.md；G3 多屏/运行时加固待做）
 - [ ] M3：真机移植（树莓派 4B 镜像已产出，待烧录验收；后续扩展 RK3566/RK3588）
 - [ ] M4：璇玑枢 MVP + 多屏一态 Demo + OTA
 

@@ -8,7 +8,7 @@ BUILDROOT_DIR     := buildroot
 BR2_EXTERNAL      := $(abspath buildroot-external)
 JOBS              := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 
-.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run shu-dev agent-run agent-dev test-offline model-contract-test e2e-shu e2e-single e2e-dual e2e-regression a2ui-renderer-build g0-probe g0-probe-qemu prompt-lab
+.PHONY: buildroot xuanji_qemu_aarch64_defconfig xuanji_rpi4_defconfig build build-rpi4 run smoke menuconfig linux-menuconfig clean distclean docker docker-run docker-shell shu-test shu-run shu-dev agent-run agent-dev test-offline model-contract-test e2e-shu e2e-single e2e-dual e2e-regression a2ui-renderer-build g0-probe g0-probe-qemu prompt-lab demo demo-device
 
 buildroot:
 	@[ -d $(BUILDROOT_DIR)/.git ] || git clone --depth 1 --branch $(BUILDROOT_VERSION) \
@@ -36,6 +36,14 @@ build-rpi4:
 
 run: build
 	./scripts/run-qemu.sh
+
+# 开箱 demo：默认纯浏览器（虚拟设备 shim，无需 Docker/QEMU）；
+# SHU_WITH_DEVICE=1 make demo 走真机形态（容器内 GL/virgl QEMU）。
+demo:
+	./scripts/demo.sh
+
+demo-device:
+	SHU_WITH_DEVICE=1 ./scripts/demo.sh
 
 # Docker 全量构建（macOS/Linux 双平台通用；Linux 本机可不用，见上方 build/run）
 docker:

@@ -23,6 +23,8 @@ A multi-screen terminal system platform driven by agent-generated interfaces, sp
 
 ## ✨ What Is XuanJi
 
+![Trusted shell boot idle screen](docs/images/boot-screen.jpg)
+
 XuanJi's shape is a **multi-screen presentation system platform spanning device, edge, and cloud** — XuanJi OS on the device, XuanJi Shu at the edge, XuanJi Chen in the cloud, plus a generative-Web toolchain (Chen and the toolchain are still iterating; maturity noted per item):
 
 - **XuanJi OS** — a single-purpose minimal operating system composed from scratch with Buildroot (rendering + audio/video + networking); WPE WebKit runs directly on DRM/KMS (smoke-tested in QEMU; the rpi4 image is produced, on-device acceptance pending)
@@ -51,12 +53,6 @@ Real captures from the **full QEMU pipeline** (rendered on-device by WPE WebKit)
 | ![3D energy-core analysis workbench · assembled](docs/images/energy-core-1.jpg) | ![3D energy-core analysis workbench · exploded](docs/images/energy-core-2.jpg) |
 
 *Drag to rotate · wheel to zoom · part picking · exploded view: pointer events pass through the PageView sandbox and drive real WebGL re-rendering, with panels linked to 3D parts.*
-
-**③ Trusted shell · boot idle** — the fallback UI when the agent is unreachable; the screen stays usable:
-
-| Boot idle (XuanJi seven-governor navigation · cloud ready) |
-|---|
-| ![Trusted shell boot idle screen](docs/images/boot-screen.jpg) |
 
 **What it is not** (minimalism is a discipline, not a slogan):
 
@@ -132,6 +128,30 @@ make run        # equivalent to ./scripts/run-qemu.sh
 ```
 
 After the build completes, open `http://localhost:9222` in a host browser to debug on-device pages (the remote inspector is forwarded via hostfwd).
+
+### One-Command Demo (browser experience)
+
+The fastest way to see the full pipeline — type a request in the browser, watch the LLM generate an A2UI page and mirror it live. No Docker or QEMU required for the default form:
+
+```bash
+uv sync --locked --project shu
+make demo          # browser-only form: Shu hub + agent + a stdlib virtual-device shim
+```
+
+Open `http://127.0.0.1:8000/demo`, type a request (e.g. "generate a coffee order card"), and the generated page artifact is served by the hub — rendered simultaneously by the viewer's iframe and (in device form) by the on-device PageView, both loading the exact same bytes.
+
+![Coffee order card generated in the one-command demo](docs/images/xuanji-demo-coffee.jpg)
+
+To run the real device form (starts a containerized QEMU device on the acceptance-validated GL/virgl path; requires Docker and, on first run, a full Buildroot build):
+
+```bash
+make demo-device   # = SHU_WITH_DEVICE=1 make demo
+```
+
+Notes:
+- Generation requires real model credentials: put them in a root `.env` file (KEY=VALUE lines) or export them; without credentials the browse path works and generation shows the error page.
+- The demo hub routes are gated behind `SHU_DEMO=1` and are never registered in production.
+- `SHU_DB=<path>` keeps the demo database persistent across runs (default `output/demo/shu.db`); Ctrl-C tears everything down.
 
 **Three-layer development & debugging strategy**:
 
