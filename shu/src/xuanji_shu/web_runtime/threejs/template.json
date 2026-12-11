@@ -1,6 +1,6 @@
 {
   "name": "assembly-workbench",
-  "version": 1,
+  "version": 2,
   "schema": "scene_spec.schema.json",
   "default_spec": "default_spec.json",
   "examples": {

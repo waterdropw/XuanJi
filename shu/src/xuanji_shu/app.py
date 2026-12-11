@@ -52,6 +52,8 @@ from .surfaces import SurfaceManager
 DEFAULT_AGENT_URL = "http://127.0.0.1:8001"
 IDLE_TICK_SECONDS = 1
 SWEEP_TICK_SECONDS = 10
+COUNTER_TICK_SECONDS = 1
+COUNTER_INGEST_MIN_INTERVAL_S = 0.1  # per-key ≤10 Hz（page-data-feed 预算）
 MAX_PENDING_INPUTS = 8
 DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 75  # ≈ 3 × 20s 设备心跳周期
 DEFAULT_DB_VACUUM_INTERVAL_SECONDS = 3600  # 1 hour
@@ -334,6 +336,7 @@ def create_app(
     )
     policy = IdlePowerPolicy(surfaces, idle_seconds=idle_seconds)
     pusher = SurfacePusher()
+    _counter_ingest_seen: dict[str, float] = {}
     orchestrator.set_pusher(pusher.push, on_activity=policy.mark_activity)
     choose_device = selector if selector is not None else select_random_device
     # 连接活性表：connection_id -> (websocket, 最近一次入站单调时刻)。
@@ -397,6 +400,14 @@ def create_app(
                 published = mdns_publisher.start()
             except Exception as exc:
                 logger.error("mDNS publication failed with %s", type(exc).__name__)
+        # 离线确定性数据源（page-data-feed Slice A）：枢侧定时推进共享
+        # 计数并经既有 updateDataModel 路径推给订阅者；仅在显式启用时
+        # 运行（demo/验收用），生产环境无此源。无订阅者不写库。
+        test_feed_task = None
+        if os.environ.get("SHU_TEST_FEED", "").strip() == "1":
+            test_feed_task = asyncio.create_task(
+                _run_counter_ticks(store, orchestrator, "demo", COUNTER_TICK_SECONDS)
+            )
         try:
             yield
         finally:
@@ -414,6 +425,8 @@ def create_app(
                 tasks_to_cancel.append(maintenance_task)
             if artifact_task is not None:
                 tasks_to_cancel.append(artifact_task)
+            if test_feed_task is not None:
+                tasks_to_cancel.append(test_feed_task)
             for task in tasks_to_cancel:
                 task.cancel()
             for task in tasks_to_cancel:
@@ -769,6 +782,26 @@ def create_app(
             raise HTTPException(status_code=404, detail="counter not found")
         return state
 
+    @app.post("/v1/shared/counters/{key}/increment")
+    async def ingest_counter(key: str) -> dict:
+        """External ingest source tick (page-data-feed Slice B).
+
+        采集/模拟源推进计数：复用 ``ingest_counter`` 同一域事务与
+        updateDataModel 下发路径；per-key 限频 ≤10 Hz（草案预算），
+        超频 429 而不排队——latest-wins 语义下丢源 tick 优于积压。
+        """
+        if store.get_counter(key) is None:
+            raise HTTPException(status_code=404, detail="counter not found")
+        now = time.monotonic()
+        last = _counter_ingest_seen.get(key)
+        if last is not None and now - last < COUNTER_INGEST_MIN_INTERVAL_S:
+            raise HTTPException(status_code=429, detail="ingest rate limit")
+        _counter_ingest_seen[key] = now
+        state = await orchestrator.ingest_counter(key)
+        if state is None:
+            raise HTTPException(status_code=404, detail="counter not found")
+        return state
+
     @app.post("/v1/shared/counters/{key}/subscribe")
     async def subscribe_counter(key: str, body: CounterSubscribeRequest) -> dict:
         require_surface(body.device_id, body.surface_id)
@@ -897,6 +930,28 @@ def create_app(
             metrics.inc("xuanji_ws_connections_closed_total")
 
     return app
+
+
+async def _run_counter_ticks(
+    store: Store, orchestrator: Orchestrator, key: str, interval_seconds: float
+) -> None:
+    """Advance the shared counter every tick as the offline deterministic feed.
+
+    同 idle policy 的调度纪律：单次失败不杀调度器；无订阅者时跳过
+    （不空转写库、不推送）。
+    """
+    while True:
+        try:
+            if store.counter_subscribers(key):
+                await orchestrator.ingest_counter(key)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "counter tick failed with %s; retrying next tick",
+                type(exc).__name__,
+            )
+        await asyncio.sleep(interval_seconds)
 
 
 async def _run_idle_policy(

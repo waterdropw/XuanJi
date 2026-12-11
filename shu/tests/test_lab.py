@@ -194,7 +194,7 @@ def test_spec_render_publishes_a_scene_page(tmp_path):
         f"/artifacts/{artifact['artifact_id']}/v{artifact['version']}")
     assert page.status_code == 200
     assert "Spec Editor Preview" in page.text
-    assert "xuanji-scene-template:assembly-workbench:1" in page.text
+    assert "xuanji-scene-template:assembly-workbench:2" in page.text
     assert page.headers["access-control-allow-origin"] == "*"
     engine = client.get("/artifacts/threejs-engine/v1")
     assert engine.status_code == 200

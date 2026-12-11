@@ -45,7 +45,7 @@ from ..model_provider import (
     AnthropicProvider,
     OpenAICompatibleProvider,
 )
-from ..web_runtime import threejs
+from ..web_runtime import a2ui, threejs
 from ..web_runtime.threejs import scene_template
 from .lint import lint_system_prompt
 from .runs import RunStore
@@ -491,8 +491,16 @@ class PromptLabServer:
             content_type=threejs.ENGINE_CONTENT_TYPE,
         )
         engine_import = f"../{engine['artifact_id']}/v{engine['version']}"
+        renderer = self.artifact_store.publish(
+            a2ui.RENDERER_ARTIFACT_ID,
+            a2ui.renderer_bytes().decode("utf-8"),
+            content_type=a2ui.RENDERER_CONTENT_TYPE,
+        )
+        renderer_import = (f"../{renderer['artifact_id']}"
+                           f"/v{renderer['version']}")
         try:
-            html = scene_template.build_scene_page_html(engine_import, normalized)
+            html = scene_template.build_scene_page_html(
+                engine_import, renderer_import, normalized)
             meta = self.artifact_store.publish(
                 "spec-" + (name or "preview"), html)
         except ValueError as exc:

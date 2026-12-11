@@ -18,7 +18,9 @@
 * ``?debug=1``                  状态栏回显最近一次指针/按键事件（采集排查）；
 * ``?spin=0``                   兼容既有采集约定（本页本就静止）。
 
-页面只允许一个外部资源：``engine_url`` 指向锁定引擎制品的精确版本 URL。
+页面只允许两个外部资源：``engine_url`` / ``renderer_url`` 分别指向锁定
+three.js 引擎与 A2UI 渲染器制品的精确版本 URL（场景结构以内嵌编译 wire
+经页面侧官方 MessageProcessor 校验后投影，页面本身不消费 spec）。
 """
 
 from __future__ import annotations
@@ -28,8 +30,10 @@ from . import scene_template
 WORKBENCH_ARTIFACT_ID = "threejs-workbench"
 
 
-def workbench_page_html(engine_url: str) -> str:
+def workbench_page_html(engine_url: str, renderer_url: str) -> str:
     if not engine_url.startswith(("http://", "https://")):
         raise ValueError("engine_url must be an http(s) URL")
-    return scene_template.build_scene_page_html(engine_url,
+    if not renderer_url.startswith(("http://", "https://")):
+        raise ValueError("renderer_url must be an http(s) URL")
+    return scene_template.build_scene_page_html(engine_url, renderer_url,
                                                 scene_template.DEFAULT_SPEC)

@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from .artifact_publisher import ArtifactPublishError, ArtifactPublisher
-from .web_runtime import threejs
+from .web_runtime import a2ui, threejs
 
 
 async def publish_engine_ref(publisher: ArtifactPublisher) -> dict[str, Any] | None:
@@ -31,6 +31,27 @@ async def publish_engine_ref(publisher: ArtifactPublisher) -> dict[str, Any] | N
     return {
         "name": "three.js",
         "revision": threejs.ENGINE_REVISION,
+        "import": f"../{ref['artifact_id']}/v{ref['version']}",
+    }
+
+
+async def publish_renderer_ref(publisher: ArtifactPublisher) -> dict[str, Any] | None:
+    """Publish the vendored A2UI renderer and return its import reference.
+
+    3D 场景页（Slice C 协议统一路线）在页面内动态 ``import()`` 锁定的官方
+    渲染器制品（与 three.js 引擎制品同模式：独立版本化制品 + 相对版本
+    URL）。``None`` 表示发布失败；调用方与引擎不可用同语义降级。
+    """
+    try:
+        ref = await publisher.publish(
+            a2ui.RENDERER_ARTIFACT_ID,
+            a2ui.renderer_bytes().decode("utf-8"),
+            content_type=a2ui.RENDERER_CONTENT_TYPE,
+        )
+    except ArtifactPublishError:
+        return None
+    return {
+        "name": "a2ui-renderer",
         "import": f"../{ref['artifact_id']}/v{ref['version']}",
     }
 

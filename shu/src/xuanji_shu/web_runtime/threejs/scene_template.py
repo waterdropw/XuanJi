@@ -29,6 +29,8 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+from .. import a2ui
+
 
 def _load_json(name: str) -> Any:
     """Load one data asset shipped next to this module."""
@@ -94,6 +96,9 @@ if not isinstance(SPEC_SCHEMA, dict) or not isinstance(DEFAULT_SPEC, dict):
     raise RuntimeError("scene template assets must be JSON objects")
 MAX_SPEC_BYTES = 256 * 1024
 MAX_PAGE_BYTES = 512 * 1024
+# 编译后的 wire 批次上限：与枢/壳的 page.a2ui 载荷上限同值（内嵌首屏
+# 批次与运行期推送同纪律）。
+MAX_WIRE_BYTES = 131072
 
 
 def example_names() -> list[str]:
@@ -118,6 +123,14 @@ def load_example(name: str) -> dict[str, Any]:
 
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 _PART_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+# 数据绑定（Slice C 协议统一路线）：``<feed>.<field>``，feed 本身是
+# ``<ns>.<name>`` 两段（与页面实时数据链路的 feed 命名一致），整体三段点分
+# 小写词法。绑定只是 dataModel 键路径的声明，不含代码/URL 语义；本地校验
+# 仍是安全边界。``value``/``status`` 在有绑定时保留为首帧回退值。
+_BINDING_RE = re.compile(
+    r"^[a-z0-9][a-z0-9-]{0,31}\.[a-z0-9][a-z0-9-]{0,31}"
+    r"\.[a-z0-9][a-z0-9-]{0,31}$")
+MAX_FEEDS = 8
 _GEOMETRY_TYPES = (
     "box", "cylinder", "cone", "sphere", "icosahedron", "torus", "tube",
 )
@@ -175,6 +188,12 @@ def _check_vec3(value: Any, where: str, low: float, high: float) -> list[float]:
         _fail(f"{where} must be an array of 3 numbers")
     return [float(_check_num(item, f"{where}[{index}]", low, high))
             for index, item in enumerate(value)]
+
+
+def _check_binding(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not _BINDING_RE.fullmatch(value):
+        _fail(f"{where} must be '<feed>.<field>' (e.g. energy.core.output)")
+    return value
 
 
 def _check_hex(value: Any, where: str) -> str:
@@ -324,8 +343,13 @@ def _validate_panels(panels: Any, part_ids: set[str]) -> dict[str, Any]:
             _fail(f"{where} does not match any part id")
         if not isinstance(panel, dict):
             _fail(f"{where} must be an object")
-        _check_keys(panel, {"status", "metrics", "telemetrySeed"}, where)
+        _check_keys(panel, {"status", "metrics", "telemetrySeed",
+                            "statusSource"}, where)
         status = _check_str(panel.get("status"), f"{where}.status", 60)
+        status_source = None
+        if panel.get("statusSource") is not None:
+            status_source = _check_binding(panel["statusSource"],
+                                           f"{where}.statusSource")
         metrics = panel.get("metrics")
         if not isinstance(metrics, list) or len(metrics) > 6:
             _fail(f"{where}.metrics must be an array of at most 6 items")
@@ -334,15 +358,21 @@ def _validate_panels(panels: Any, part_ids: set[str]) -> dict[str, Any]:
             mwhere = f"{where}.metrics[{index}]"
             if not isinstance(metric, dict):
                 _fail(f"{mwhere} must be an object")
-            _check_keys(metric, {"label", "value", "unit"}, mwhere)
-            clean_metrics.append({
+            _check_keys(metric, {"label", "value", "unit", "source"}, mwhere)
+            entry = {
                 "label": _check_str(metric.get("label"),
                                     f"{mwhere}.label", 20),
                 "value": _check_num(metric.get("value"),
                                     f"{mwhere}.value", -1e9, 1e9),
                 "unit": _check_str(metric.get("unit"), f"{mwhere}.unit", 10),
-            })
+            }
+            if metric.get("source") is not None:
+                entry["source"] = _check_binding(metric["source"],
+                                                 f"{mwhere}.source")
+            clean_metrics.append(entry)
         clean = {"status": status, "metrics": clean_metrics}
+        if status_source is not None:
+            clean["statusSource"] = status_source
         if panel.get("telemetrySeed") is not None:
             clean["telemetrySeed"] = _check_num(
                 panel["telemetrySeed"], f"{where}.telemetrySeed", 0, 1e9, True)
@@ -428,6 +458,29 @@ def _validate_decorations(decorations: Any) -> dict[str, Any]:
     return out
 
 
+def scene_spec_feeds(spec: dict[str, Any]) -> list[str]:
+    """Spec 引用的唯一 feed 列表（绑定去掉末段 field），字典序。"""
+    feeds: set[str] = set()
+    panels = spec.get("panels") if isinstance(spec, dict) else None
+    parts = panels.get("parts") if isinstance(panels, dict) else None
+    if not isinstance(parts, dict):
+        return []
+    for panel in parts.values():
+        if not isinstance(panel, dict):
+            continue
+        source = panel.get("statusSource")
+        if isinstance(source, str):
+            feeds.add(source.rsplit(".", 1)[0])
+        metrics = panel.get("metrics")
+        if isinstance(metrics, list):
+            for metric in metrics:
+                if isinstance(metric, dict):
+                    source = metric.get("source")
+                    if isinstance(source, str):
+                        feeds.add(source.rsplit(".", 1)[0])
+    return sorted(feeds)
+
+
 def validate_scene_spec(spec: Any) -> dict[str, Any]:
     """Return a normalized, data-only spec or raise ``ValueError``."""
     if not isinstance(spec, dict):
@@ -467,6 +520,9 @@ def validate_scene_spec(spec: Any) -> dict[str, Any]:
         "explode": {"factor": float(factor)},
         "decorations": _validate_decorations(spec.get("decorations")),
     }
+    feeds = scene_spec_feeds(clean)
+    if len(feeds) > MAX_FEEDS:
+        _fail(f"scene spec references {len(feeds)} feeds; max is {MAX_FEEDS}")
     encoded = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
     if len(encoded.encode("utf-8")) > MAX_SPEC_BYTES:
         _fail(f"scene spec exceeds {MAX_SPEC_BYTES} bytes")
@@ -519,15 +575,86 @@ def _json_for_script(value: Any) -> str:
             .replace(" ", "\\u2029"))
 
 
-def build_scene_page_html(engine_import: str, spec: Any | None = None) -> str:
-    """Build the trusted page artifact (runtime + data-only spec)."""
-    engine = _safe_engine_import(engine_import)
+def scene_wire_messages(spec: Any | None = None) -> list[dict[str, Any]]:
+    """编译 scene_spec → A2UI v1.0 wire 消息批次（Slice C 枢侧编译器）。
+
+    协议统一路线：不引入新消息族。场景静态结构编译为官方
+    ``createSurface`` + ``updateComponents``（SceneMeta3D/Part3D/Panel3D
+    惰性组件），页面侧官方 MessageProcessor 按 host catalog schema 严格
+    校验后，由 three.js 同步层查受信绑定表投影。动态状态（feed 值）不进
+    本批次——运行期经 ``page.a2ui`` 的 ``updateDataModel`` 增量下发，
+    首帧回退值（metrics.value/status）随 Panel3D props 内嵌。
+
+    组件树节点 id 必须是 UAX #31 标识符（官方校验拒绝连字符），而 spec
+    部件 id 允许连字符——节点 id 用序号合成（``part0``/``panel0``…），
+    部件身份以 ``Part3D.partId`` / ``Panel3D.partId`` props 承载，页面
+    同步层只认 props。
+    """
     normalized = validate_scene_spec(DEFAULT_SPEC if spec is None else spec)
+    meta: dict[str, Any] = {
+        "id": "meta",
+        "component": "SceneMeta3D",
+        "title": normalized["title"],
+        "style": normalized["style"],
+        "selected": normalized["selected"],
+        "initiallyExploded": normalized["initiallyExploded"],
+        "explodeFactor": normalized["explode"]["factor"],
+    }
+    timeline = normalized["panels"]["timeline"]
+    if timeline:
+        meta["timeline"] = timeline
+    if normalized["decorations"]:
+        meta["decorations"] = normalized["decorations"]
+    components: list[dict[str, Any]] = [meta]
+    children = ["meta"]
+    for index, part in enumerate(normalized["parts"]):
+        node = f"part{index}"
+        children.append(node)
+        components.append({"id": node, "component": "Part3D",
+                           "partId": part["id"],
+                           **{key: value for key, value in part.items()
+                              if key != "id"}})
+    for index, (part_id, panel) in enumerate(
+            sorted(normalized["panels"]["parts"].items())):
+        node = f"panel{index}"
+        children.append(node)
+        components.append({"id": node, "component": "Panel3D",
+                           "partId": part_id, **panel})
+    components.insert(0, {"id": "root", "component": "Column",
+                          "children": children})
+    messages = [
+        {"version": a2ui.PROTOCOL_VERSION,
+         "createSurface": {"surfaceId": "main",
+                           "catalogId": a2ui.CATALOG_ID}},
+        {"version": a2ui.PROTOCOL_VERSION,
+         "updateComponents": {"surfaceId": "main",
+                              "components": components}},
+    ]
+    encoded = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) > MAX_WIRE_BYTES:
+        _fail(f"compiled scene wire exceeds {MAX_WIRE_BYTES} bytes")
+    return messages
+
+
+def build_scene_page_html(engine_import: str, renderer_import: str,
+                          spec: Any | None = None) -> str:
+    """构建受信 3D 页面制品（协议统一：场景结构以内嵌编译 wire 为唯一源）。
+
+    ``spec`` 经完整校验后由 :func:`scene_wire_messages` 编译为官方 A2UI
+    wire 消息批次嵌入页面——页面不再消费 scene_spec，唯一数据源是 wire
+    批次（官方 MessageProcessor 按 host catalog schema 校验后投影）。
+    运行期状态增量经 ``page.a2ui`` 下行走同一投影路径。``renderer_import``
+    是 A2UI 渲染器制品（``a2ui-renderer``）的版本 URL，与引擎制品同模式。
+    """
+    engine = _safe_engine_import(engine_import)
+    renderer = _safe_engine_import(renderer_import)
+    wire = scene_wire_messages(spec)
     html = (_PAGE
             .replace("__TEMPLATE_META__",
                      f"{TEMPLATE_NAME}:{TEMPLATE_VERSION}")
             .replace("__ENGINE_URL__", engine)
-            .replace("__SCENE_SPEC__", _json_for_script(normalized)))
+            .replace("__RENDERER_URL__", renderer)
+            .replace("__SCENE_WIRE__", _json_for_script(wire)))
     if len(html.encode("utf-8")) > MAX_PAGE_BYTES:
         raise ValueError(f"scene page exceeds {MAX_PAGE_BYTES} bytes")
     return html
@@ -602,6 +729,9 @@ _PAGE = """<!DOCTYPE html>
   #boot { position: fixed; inset: 0; display: flex; align-items: center;
     justify-content: center; z-index: 9; background: var(--bg); color: var(--dim);
     font-size: 2vmin; letter-spacing: .2em; }
+  /* A2UI 宿主面（createHost 上树）：3D 页只用其 MessageProcessor 做 schema
+    校验，视觉全部由本页同步层承担，宿主面不参与布局。 */
+  a2ui-surface { display: none !important; }
 </style>
 </head>
 <body data-style="console">
@@ -616,19 +746,26 @@ _PAGE = """<!DOCTYPE html>
 <button id="explode">展开核心结构</button>
 <script type="module">
 'use strict';
-const SPEC = __SCENE_SPEC__;
+// 协议统一路线（Slice C）：页面不再消费 scene_spec。唯一数据源是编译后的
+// A2UI wire 消息批次（createSurface + updateComponents，SceneMeta3D/
+// Part3D/Panel3D 惰性组件由官方 MessageProcessor 按 host catalog schema
+// 严格校验——内容对不对在消息边界把关），three.js 同步层从已接受的批次
+// 查受信绑定表投影到网格与面板；运行期状态经 page.a2ui 的 updateDataModel
+// 增量下发，逐帧脉动/自转仍留在本地模拟（状态走协议、帧率走本地）。
+const WIRE = __SCENE_WIRE__;
 const params = new URLSearchParams(location.search);
-const STYLE = params.get('style') === 'schematic' ? 'schematic'
-  : (params.get('style') === 'console' ? 'console'
-  : (SPEC.style === 'schematic' ? 'schematic' : 'console'));
-document.body.dataset.style = STYLE;
+// ?style= 覆盖优先（e2e/对照实验）；否则以 SceneMeta3D.style 为准。
+const STYLE_OVERRIDE = params.get('style') === 'schematic' ? 'schematic'
+  : (params.get('style') === 'console' ? 'console' : null);
+let style = STYLE_OVERRIDE || 'console';
+document.body.dataset.style = style;
 const boot = document.getElementById('boot');
 const statusEl = document.getElementById('status');
 const propBody = document.getElementById('prop-body');
 const timelineEl = document.getElementById('timeline');
 const explodeBtn = document.getElementById('explode');
-const result = { engine: null, style: STYLE, selected: null, exploded: false,
-                 picks: 0, error: null, template: SPEC ? '__TEMPLATE_META__' : null };
+const result = { engine: null, style: style, selected: null, exploded: false,
+                 picks: 0, error: null, template: '__TEMPLATE_META__' };
 window.__WORKBENCH = result;
 // 诊断标记：console 之外再 postMessage 给壳（Cog/WPE 下 iframe console
 // 不落 /tmp/cog.log；壳只接受固定语法的短标记）。顶层参考页无副作用。
@@ -642,11 +779,22 @@ function emitMarker(marker) {
 }
 try {
   const THREE = await import('__ENGINE_URL__');
-  result.engine = 'three.js r' + THREE.REVISION;
-  const PALETTE = {
-    console: { a: 0x4ef0ff, b: 0xffb066, c: 0x8f7bff, bg: 0x04080f },
-    schematic: { a: 0xffb454, b: 0x8fd6ff, c: 0xff6d5a, bg: 0x0a0d12 },
-  }[STYLE];
+  const A2UI = await import('__RENDERER_URL__');
+  result.engine = 'three.js r' + THREE.REVISION + ' · a2ui '
+    + (A2UI.SDK_VERSIONS && A2UI.SDK_VERSIONS['@a2ui/web_core'] || '?');
+  // 风格调色板：meta.style 可在场景启动前切换，故为函数而非常量。
+  function pal() {
+    return style === 'schematic'
+      ? { a: 0xffb454, b: 0x8fd6ff, bg: 0x0a0d12 }
+      : { a: 0x4ef0ff, b: 0xffb066, bg: 0x04080f };
+  }
+  // -- 协议同步层状态：结构 = wire 组件树，状态 = wire dataModel -----------
+  let META = null;                 // SceneMeta3D props（标题/风格/时间线/装饰）
+  const PART_PROPS = new Map();    // partId -> Part3D props
+  const PANEL_PROPS = new Map();   // partId -> Panel3D props
+  let DATA = {};                   // dataModel 镜像（feeds 绑定值投影）
+  let sceneStarted = false;
+  let host = null;                 // 官方 MessageProcessor 宿主（尾部创建）
 
   const canvas = document.getElementById('gl');
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
@@ -655,8 +803,8 @@ try {
   renderer.toneMappingExposure = 1.05;
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(PALETTE.bg);
-  scene.fog = new THREE.FogExp2(PALETTE.bg, 0.028);
+  scene.background = new THREE.Color(pal().bg);
+  scene.fog = new THREE.FogExp2(pal().bg, 0.028);
   const camera = new THREE.PerspectiveCamera(46, 1, 0.1, 120);
   let distance = 7.4;
   camera.position.set(0, 2.6, distance);
@@ -666,7 +814,7 @@ try {
   const key = new THREE.DirectionalLight(0xdff4ff, 1.5);
   key.position.set(5, 7, 6);
   scene.add(key);
-  const rim = new THREE.DirectionalLight(PALETTE.b, 0.8);
+  const rim = new THREE.DirectionalLight(pal().b, 0.8);
   rim.position.set(-6, 3, -5);
   scene.add(rim);
 
@@ -688,9 +836,9 @@ try {
       g.clearRect(0, 0, 256, 64);
       g.fillStyle = 'rgba(4,10,16,.72)';
       g.fillRect(0, 0, 256, 64);
-      g.strokeStyle = STYLE === 'schematic' ? '#ffb454' : '#4ef0ff';
+      g.strokeStyle = style === 'schematic' ? '#ffb454' : '#4ef0ff';
       g.lineWidth = 2; g.strokeRect(1, 1, 254, 62);
-      g.fillStyle = STYLE === 'schematic' ? '#ffe8c4' : '#d7f4ff';
+      g.fillStyle = style === 'schematic' ? '#ffe8c4' : '#d7f4ff';
       g.font = '600 26px "WenQuanYi Zen Hei", sans-serif';
       g.textAlign = 'center'; g.textBaseline = 'middle';
       g.fillText(text, 128, 33);
@@ -733,7 +881,7 @@ try {
 
   function makeMaterial(p) {
     const wireframe = p.wireframe !== undefined
-      ? p.wireframe : STYLE === 'schematic';
+      ? p.wireframe : style === 'schematic';
     if (p.unlit) {
       return new THREE.MeshBasicMaterial({
         color: p.color,
@@ -770,13 +918,13 @@ try {
                         specPart.rotation[2]);
     }
     const outline = new THREE.Mesh(mesh.geometry, new THREE.MeshBasicMaterial({
-      color: PALETTE.a, wireframe: true, transparent: true, opacity: 0.9,
+      color: pal().a, wireframe: true, transparent: true, opacity: 0.9,
       blending: THREE.AdditiveBlending, depthWrite: false,
     }));
     outline.scale.setScalar(1.05);
     outline.visible = false;
     mesh.add(outline);
-    mesh.userData.part = specPart.id;
+    mesh.userData.part = specPart.partId;
     holo.add(mesh);
     const rawOffset = specPart.labelOffset !== undefined
       ? specPart.labelOffset : 0.55;
@@ -792,7 +940,7 @@ try {
                           specPart.explode[2])
       : null;
     const material = mesh.material;
-    parts.set(specPart.id, {
+    parts.set(specPart.partId, {
       mesh, outline, label: null, base: mesh.position.clone(), dir, offset,
       explode, fixed: !!specPart.fixed,
       baseEmissive: material.emissive ? material.emissive.clone() : null,
@@ -805,15 +953,14 @@ try {
     sprite.scale.set(0.98, 0.25, 1);
     sprite.position.copy(mesh.position).add(offset);
     holo.add(sprite);
-    parts.get(specPart.id).label = sprite;
+    parts.get(specPart.partId).label = sprite;
   }
 
-  SPEC.parts.forEach(addPart);
-
   // 自动取景：按部件包围球适配相机距离（参考能量场景保持原 7.4；机房等
-  // 广域装配体自动拉远，避免边缘被裁切）。包围球与旋转无关。
+  // 广域装配体自动拉远，避免边缘被裁切）。包围球与旋转无关。由
+  // ensureSceneStarted 在首批 wire 投影后调用。
   let homeDistance = distance;
-  (function fitCameraToParts() {
+  function fitCameraToParts() {
     if (!pickables.length) return;
     const bounds = new THREE.Box3();
     pickables.forEach((mesh) => bounds.expandByObject(mesh));
@@ -825,14 +972,15 @@ try {
     const fit = sphere.radius / Math.sin(Math.min(vHalf, hHalf)) + 0.8;
     distance = Math.max(3.4, Math.min(24, Math.max(distance, fit)));
     homeDistance = distance;
-  })();
+  }
 
-  // -- 装饰（可选，全部数据驱动） ------------------------------------------
-  const deco = SPEC.decorations || {};
+  // -- 装饰（可选，数据驱动；由 ensureSceneStarted 在 meta 投影后建） ------
+  function buildDecorations() {
+    const deco = (META && META.decorations) || {};
   if (deco.grid !== false) {
     const grid = new THREE.GridHelper(9, 18,
-      STYLE === 'schematic' ? 0x4a3520 : 0x0e3944,
-      STYLE === 'schematic' ? 0x2a1e12 : 0x0a2530);
+      style === 'schematic' ? 0x4a3520 : 0x0e3944,
+      style === 'schematic' ? 0x2a1e12 : 0x0a2530);
     grid.material.transparent = true;
     grid.material.opacity = 0.5;
     holo.add(grid);
@@ -842,7 +990,7 @@ try {
     const shell = new THREE.Mesh(
       new THREE.SphereGeometry(shellDeco.radius, 28, 20),
       new THREE.MeshBasicMaterial({
-        color: shellDeco.color !== undefined ? shellDeco.color : PALETTE.a,
+        color: shellDeco.color !== undefined ? shellDeco.color : pal().a,
         wireframe: true, transparent: true,
         opacity: shellDeco.opacity !== undefined ? shellDeco.opacity : 0.2,
       }));
@@ -854,7 +1002,7 @@ try {
       new THREE.RingGeometry(ring.radius, ring.radius
                              + (ring.tube !== undefined ? ring.tube : 0.02), 128),
       new THREE.MeshBasicMaterial({
-        color: ring.color !== undefined ? ring.color : PALETTE.a,
+        color: ring.color !== undefined ? ring.color : pal().a,
         transparent: true,
         opacity: ring.opacity !== undefined ? ring.opacity : 0.2,
         side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
@@ -878,18 +1026,18 @@ try {
     pgeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     holo.add(new THREE.Points(pgeo, new THREE.PointsMaterial({
       color: deco.particles.color !== undefined
-        ? deco.particles.color : PALETTE.b,
+        ? deco.particles.color : pal().b,
       size: 0.022, transparent: true, opacity: 0.7,
       blending: THREE.AdditiveBlending, depthWrite: false,
       sizeAttenuation: true,
     })));
   }
+  }
 
-  // -- 联动面板 --------------------------------------------------------------
-  const PANEL_INFO = (SPEC.panels && SPEC.panels.parts) || {};
-  const timelineEvents = (SPEC.panels && SPEC.panels.timeline) || [];
+  // -- 联动面板（Panel3D props 投影 + 本地逐帧模拟） -------------------------
   const chartCv = document.getElementById('chart-cv');
   const chartCtx = chartCv.getContext('2d');
+  let timelineEvents = (META && META.timeline) || [];
 
   function defaultPanel(partId) {
     let hash = 0;
@@ -906,7 +1054,7 @@ try {
   }
 
   function drawChart(partId, colorHex) {
-    const info = PANEL_INFO[partId] || defaultPanel(partId);
+    const info = PANEL_PROPS.get(partId) || defaultPanel(partId);
     const w = chartCv.width, h = chartCv.height;
     chartCtx.clearRect(0, 0, w, h);
     chartCtx.strokeStyle = 'rgba(120,200,220,.18)';
@@ -930,7 +1078,8 @@ try {
   }
 
   function renderPanels(partId) {
-    const info = PANEL_INFO[partId] || defaultPanel(partId);
+    const panel = PANEL_PROPS.get(partId);
+    const info = panel || defaultPanel(partId);
     propBody.textContent = '';
     function line(label, value, className) {
       const row = document.createElement('div');
@@ -946,12 +1095,19 @@ try {
       propBody.appendChild(row);
       return row;
     }
-    line('状态 ', info.status);
+    // 绑定优先、seed 兜底：live 值随 updateDataModel 投影（≤10Hz
+    // latest-wins），逐帧脉动/曲线仍由本地模拟生成。
+    const liveStatus = panel && panel.statusSource
+      ? resolveBinding(panel.statusSource) : undefined;
+    line('状态 ', typeof liveStatus === 'string' ? liveStatus : info.status);
     line('部件 ', partId);
     info.metrics.forEach((metric) => {
-      line(metric.label + ' ', metric.value + ' ' + metric.unit);
+      const live = metric.source !== undefined
+        ? resolveBinding(metric.source) : undefined;
+      const value = typeof live === 'number' ? live : metric.value;
+      line(metric.label + ' ', value + ' ' + metric.unit);
     });
-    drawChart(partId, STYLE === 'schematic' ? 0xFFB454 : 0x4EF0FF);
+    drawChart(partId, style === 'schematic' ? 0xFFB454 : 0x4EF0FF);
     timelineEl.textContent = '';
     timelineEvents.forEach((event, index) => {
       const el = document.createElement('div');
@@ -971,7 +1127,7 @@ try {
       const material = part.mesh.material;
       if (material.emissive) {
         if (id === partId) {
-          material.emissive.setHex(PALETTE.a);
+          material.emissive.setHex(pal().a);
           material.emissiveIntensity = 1.6;
         } else if (part.baseEmissive) {
           material.emissive.copy(part.baseEmissive);
@@ -985,9 +1141,8 @@ try {
 
   // -- 爆炸视图 --------------------------------------------------------------
   let exploded = params.has('explode')
-    ? params.get('explode') === '1' : !!SPEC.initiallyExploded;
-  const explodeFactor = SPEC.explode && SPEC.explode.factor !== undefined
-    ? SPEC.explode.factor : 1.35;
+    ? params.get('explode') === '1' : false;
+  let explodeFactor = 1.35;
   function applyExplode() {
     const factor = exploded ? explodeFactor : 0;
     parts.forEach((part) => {
@@ -1085,11 +1240,11 @@ try {
   });
 
   // 键盘采集契约（自动化/桌面调试同用）：1-6 选中部件，E 切换爆炸，R 复位
-  const SELECT_KEYS = SPEC.parts.slice(0, 6).map((part) => part.id);
-  const initialPart = params.get('sel') && parts.has(params.get('sel'))
-    ? params.get('sel')
-    : (parts.has(SPEC.selected) ? SPEC.selected : SPEC.parts[0].id);
+  // （部件清单由首批 wire 投影后在 ensureSceneStarted 里填充）
+  let SELECT_KEYS = [];
+  let initialPart = null;
   window.addEventListener('keydown', (e) => {
+    if (!sceneStarted) return;
     const index = SELECT_KEYS[parseInt(e.key, 10) - 1];
     if (index && parts.has(index)) {
       selectPart(index);
@@ -1116,10 +1271,6 @@ try {
   }
 
   const titleText = document.getElementById('title-text');
-  if (titleText && SPEC.title) titleText.textContent = SPEC.title;
-
-  selectPart(initialPart);
-  applyExplode();
 
   function resize() {
     renderer.setSize(window.innerWidth, window.innerHeight, false);
@@ -1168,12 +1319,18 @@ try {
   // 页面必须在灭屏后完全停绘，灭屏中不重建任何 GL 资源。
   addEventListener('message', (ev) => {
     const d = ev.data;
+    if (d && d.type === 'xuanji-page-a2ui') {
+      // 运行期下行（C-4）：updateDataModel 状态增量，与首屏批次同路径
+      // （同一 MessageProcessor 校验、同一同步层投影）。
+      if (Array.isArray(d.messages)) applyWire(d.messages);
+      return;
+    }
     if (!d || d.type !== 'xuanji-page-visibility') return;
     pageHidden = d.visible === false;
     if (pageHidden) {
       cancelAnimationFrame(rafId);
       rafId = 0;
-    } else if (!rafId) {
+    } else if (sceneStarted && !rafId) {
       frame();
     }
   });
@@ -1187,12 +1344,122 @@ try {
   });
   canvas.addEventListener('webglcontextrestored', () => {
     emitMarker('XUANJI_PAGE_GL_RESTORED');
-    if (!pageHidden && !rafId) frame();
+    if (sceneStarted && !pageHidden && !rafId) frame();
   });
+
+  // -- 协议同步层（C-2）：wire 批次 → three.js/DOM 投影 ---------------------
+  // 绑定 ``<feed>.<field>`` → dataModel 指针 ``/feeds/<feed>/<field>``：
+  // DATA.feeds 即指针树的镜像，逐段下钻取值。
+  function resolveBinding(binding) {
+    let node = DATA && DATA.feeds;
+    for (const seg of String(binding).split('.')) {
+      if (!node || typeof node !== 'object') return undefined;
+      node = node[seg];
+    }
+    return typeof node === 'number' || typeof node === 'string'
+      ? node : undefined;
+  }
+  function applyTree(components) {
+    if (!Array.isArray(components)) return;
+    for (const props of components) {
+      if (!props || typeof props !== 'object') continue;
+      if (props.component === 'SceneMeta3D') {
+        META = props;
+      } else if (props.component === 'Part3D'
+                 && typeof props.partId === 'string'
+                 && !PART_PROPS.has(props.partId)) {
+        // 幂等：重放/重复批次不重复建 mesh；部件身份只认 partId props
+        // （wire 节点 id 是 UAX #31 序号合成，与部件标识无关）。
+        PART_PROPS.set(props.partId, props);
+        addPart(props);
+      } else if (props.component === 'Panel3D'
+                 && typeof props.partId === 'string') {
+        PANEL_PROPS.set(props.partId, props);
+      }
+      // 其余组件（root Column 等）：结构占位，不参与 3D 投影。
+    }
+  }
+  function applyDataModel(path, value) {
+    if (!path || path === '/') {
+      DATA = (value && typeof value === 'object' && !Array.isArray(value))
+        ? value : {};
+    } else {
+      const segs = String(path).replace(/^\//, '').split('/')
+        .map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'));
+      let node = DATA;
+      for (let i = 0; i < segs.length - 1; i++) {
+        if (!node || typeof node !== 'object') return;
+        if (typeof node[segs[i]] !== 'object' || node[segs[i]] === null) {
+          node[segs[i]] = {};
+        }
+        node = node[segs[i]];
+      }
+      if (node && typeof node === 'object') {
+        node[segs[segs.length - 1]] = value;
+      }
+    }
+    // latest-wins：任何 dataModel 更新立即重投影当前选中面板。
+    if (sceneStarted && result.selected) renderPanels(result.selected);
+  }
+  function ensureSceneStarted() {
+    if (sceneStarted || !PART_PROPS.size) return;
+    sceneStarted = true;
+    if (META) {
+      if (!STYLE_OVERRIDE && META.style && META.style !== style) {
+        style = META.style === 'schematic' ? 'schematic' : 'console';
+        document.body.dataset.style = style;
+        result.style = style;
+        scene.background = new THREE.Color(pal().bg);
+        scene.fog.color = new THREE.Color(pal().bg);
+      }
+      if (META.title && titleText) titleText.textContent = META.title;
+      if (Array.isArray(META.timeline) && META.timeline.length) {
+        timelineEvents = META.timeline;
+      }
+      if (META.explodeFactor !== undefined) explodeFactor = META.explodeFactor;
+      if (!params.has('explode') && META.initiallyExploded) exploded = true;
+    }
+    buildDecorations();
+    fitCameraToParts();
+    SELECT_KEYS = [...PART_PROPS.keys()].slice(0, 6);
+    const requested = params.get('sel');
+    initialPart = requested && PART_PROPS.has(requested) ? requested
+      : (META && META.selected && PART_PROPS.has(META.selected)
+         ? META.selected : [...PART_PROPS.keys()][0]);
+    selectPart(initialPart);
+    applyExplode();
+    resize();
+    frame();
+    boot.style.display = 'none';
+    statusEl.textContent = result.engine + '\\n风格 ' + style + ' · 本地交互';
+  }
+  function applyWire(messages) {
+    if (!host) return;
+    const errors = host.processMessagesWithErrors(messages);
+    // 渲染错误必留痕：A2UI_ERRORS 在壳白名单内，e2e 据此区分「schema
+    // 校验拒绝」与「投影异常」。
+    emitMarker('XUANJI_A2UI_ERRORS:' + errors.length);
+    if (errors.length) return;
+    for (const msg of messages) {
+      if (!msg || typeof msg !== 'object') continue;
+      if (msg.updateComponents) {
+        applyTree(msg.updateComponents.components);
+      }
+      if (msg.updateDataModel) {
+        applyDataModel(msg.updateDataModel.path, msg.updateDataModel.value);
+      }
+    }
+    ensureSceneStarted();
+  }
+  // 官方 MessageProcessor（host catalog 含 3D 数据组件 schema）：内嵌
+  // 首屏批次与运行期 page.a2ui 下行走同一校验/投影路径。
+  host = A2UI.createHost({ onAction: () => {} });
+  applyWire(WIRE);
+
   resize();
-  frame();
-  boot.style.display = 'none';
-  statusEl.textContent = result.engine + '\\n风格 ' + STYLE + ' · 本地交互';
+  if (!sceneStarted) {
+    statusEl.textContent = result.engine + '\\n等待场景数据…';
+  }
   console.log('WORKBENCH_READY');
   emitMarker('XUANJI_PAGE_READY');
   reportControl();
@@ -1213,7 +1480,9 @@ try {
 
 __all__ = [
     "TEMPLATE_NAME", "TEMPLATE_VERSION", "TEMPLATE_ENGINE",
-    "SPEC_SCHEMA", "DEFAULT_SPEC",
-    "TEMPLATES", "validate_scene_spec", "template_envelope",
+    "SPEC_SCHEMA", "DEFAULT_SPEC", "MAX_FEEDS",
+    "TEMPLATES", "validate_scene_spec", "scene_spec_feeds",
+    "template_envelope",
+    "scene_wire_messages",
     "build_scene_page_html", "example_names", "load_example",
 ]

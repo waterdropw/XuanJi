@@ -456,6 +456,22 @@ class Orchestrator:
             for device_id, surface_id, message in deliveries:
                 await self._push(device_id, surface_id, message)
 
+    async def ingest_counter(self, key: str) -> dict | None:
+        """Ingest source tick: increment and deliver to live subscribers.
+
+        page-data-feed Slice B ingest 的最小域路径：采集/模拟源经同一
+        事务递增计数；有活跃订阅者时经既有 updateDataModel 路径下发，
+        无订阅者只写库不推送（latest-wins 状态保留）。计数不存在时
+        返回 ``None``（端点负责 404）。
+        """
+        with self._store.transaction():
+            state = self._store.increment_counter(key)
+            if state is None:
+                return None
+            deliveries = self._counter_views(state)
+        await self._deliver(deliveries)
+        return state
+
     async def subscribe_counter(self, key: str, device_id: str, surface_id: str, session_id: str) -> dict:
         with self._store.transaction():
             state = self._store.get_counter(key)

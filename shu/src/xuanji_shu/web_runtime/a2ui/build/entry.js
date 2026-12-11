@@ -7,10 +7,17 @@
 // Scene3D 宿主组件（display-composition.md §3.2/§6）：官方 catalog 之上的
 // 自定义组件注册，完全遵循上游扩展机制（仿官方 catalog-vegachart 先例与
 // basic catalog 的 Video 组件形态）——schema 经 spec() 注解的 zod 定义、
-// 元素继承 @a2ui/lit 的 A2uiLitElement、经 basicCatalog.withEntries() 派生
+// 元素继承 @a2ui/lit 的 A2uiLitElement、经 basicCatalog.copyWith() 派生
 // 派生 catalog（id/protocolVersion/函数集不变，现有 createSurface 消息
 // 引用的 basic catalogId 原样可用）。注册不修改官方包源码，bundle 升级
 // = 改版本号重跑构建，Scene3D 实现随入口文件一起重新编译。
+//
+// 3D 场景数据组件（Slice C 协议统一路线，page-architecture-mechanisms.md
+// §6）：SceneMeta3D/Part3D/Panel3D 三个惰性组件（render nothing，
+// display:none）作为 catalog schema 校验载体——枢侧编译器把 scene_spec
+// 编译成 wire 消息（结构走 updateComponents、状态走 updateDataModel），
+// MessageProcessor 按 schema 严格校验后，页面 three.js 同步层从已接受的
+// 批次投影（查受信绑定表 → 面板文本/材质），不依赖 Lit 内部机制。
 import { MessageProcessor, spec } from '@a2ui/web_core';
 import { DynamicStringSchema } from '@a2ui/web_core/v1_0';
 import { registerUniversalElement } from '@a2ui/web_core/universal';
@@ -167,27 +174,185 @@ export const Scene3dImplementation = {
   element: XuanjiScene3dElement,
 };
 
+// ---- 3D 场景数据组件（Slice C 协议统一路线）-----------------------------
+//
+// schema 与 scene_spec 规范化形状一一镜像（validate_scene_spec 是枢纽侧
+// 安全边界，这里只是消费层的内容校验）；绑定字符串保持 spec 原格式
+// `<feed>.<field>`（feed 本身 `<ns>.<name>` 两段），页面同步层换算成
+// dataModel 指针 `/feeds/<feed>/<field>` 后投影。
+const BINDING_RE = /^[a-z0-9][a-z0-9-]{0,31}\.[a-z0-9][a-z0-9-]{0,31}\.[a-z0-9][a-z0-9-]{0,31}$/;
+const Vec3 = z.array(z.number()).min(3).max(3);
+const GEOMETRY_TYPES = ['box', 'cylinder', 'cone', 'sphere', 'icosahedron',
+  'torus', 'tube'];
+
+// 惰性元素基类：组件只承担 schema 校验与组件树占位，渲染为空。
+class XuanjiInertElement extends A2uiLitElement {
+  /** @nocollapse */
+  static styles = css `:host { display: none; }`;
+  render() { return nothing; }
+}
+
+class XuanjiSceneMetaElement extends XuanjiInertElement {
+  /** @nocollapse */ static tagName = 'xuanji-scene-meta';
+}
+class XuanjiPart3dElement extends XuanjiInertElement {
+  /** @nocollapse */ static tagName = 'xuanji-part3d';
+}
+class XuanjiPanel3dElement extends XuanjiInertElement {
+  /** @nocollapse */ static tagName = 'xuanji-panel3d';
+}
+
+/** SceneMeta3D：标题/风格/初始选中/爆炸因子/时间线/装饰（每场景一条）。 */
+export const SceneMeta3dApi = {
+  name: 'SceneMeta3D',
+  schema: spec(z
+    .object({
+      'title': z.string().max(80),
+      'style': z.enum(['console', 'schematic']),
+      'selected': z.string().max(32).optional(),
+      'initiallyExploded': z.boolean().optional(),
+      'explodeFactor': z.number().min(0).max(5).optional(),
+      'timeline': z.array(z.object({
+        'tag': z.string().max(12),
+        'text': z.string().max(60),
+      }).strict()).max(12).optional(),
+      'decorations': z.object({
+        'grid': z.boolean().optional(),
+        'shell': z.object({
+          'radius': z.number().min(0.1).max(20),
+          'color': z.string().regex(/^#[0-9a-f]{6}$/).optional(),
+          'opacity': z.number().min(0).max(1).optional(),
+          'y': z.number().optional(),
+        }).strict().optional(),
+        'groundRings': z.array(z.object({
+          'radius': z.number().min(0.1).max(50),
+          'tube': z.number().min(0).max(2).optional(),
+          'color': z.string().regex(/^#[0-9a-f]{6}$/).optional(),
+          'opacity': z.number().min(0).max(1).optional(),
+        }).strict()).max(8).optional(),
+        'particles': z.object({
+          'count': z.number().int().min(0).max(2000),
+          'color': z.string().regex(/^#[0-9a-f]{6}$/).optional(),
+        }).strict().optional(),
+      }).strict().optional(),
+    })
+    .strict(), { mixins: [] }),
+};
+
 /**
- * host catalog：basic catalog v1 + Scene3D 宿主组件（copyWith 追加语义：
- * components 传入全量列表，故带原 basic 条目；catalogId/函数集/主题不变，
- * 现有 `createSurface {catalogId: <basic>}` 消息无需改动即可解析 Scene3D）。
+ * Part3D：可拾取部件（几何/位姿/材质，静态结构，无绑定）。
+ *
+ * 注意：wire 组件条目的 `id` 字段被框架消费为组件树节点 ID，不进 props
+ * 校验——部件标识用 partId（与 Panel3D.partId 同名约定），编译器从 spec
+ * part.id 映射而来。
+ */
+export const Part3dApi = {
+  name: 'Part3D',
+  schema: spec(z
+    .object({
+      'partId': z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/),
+      'label': z.string().max(40),
+      'geometry': z.object({
+        'type': z.enum(GEOMETRY_TYPES),
+        'width': z.number().optional(),
+        'height': z.number().optional(),
+        'depth': z.number().optional(),
+        'radius': z.number().optional(),
+        'radiusTop': z.number().optional(),
+        'radiusBottom': z.number().optional(),
+        'radialSegments': z.number().int().optional(),
+        'widthSegments': z.number().int().optional(),
+        'heightSegments': z.number().int().optional(),
+        'tubularSegments': z.number().int().optional(),
+        'tube': z.number().min(0.001).max(2).optional(),
+        'detail': z.number().int().optional(),
+        'segments': z.number().int().optional(),
+        'points': z.array(Vec3).min(2).max(16).optional(),
+      }).strict(),
+      'position': Vec3,
+      'rotation': Vec3.optional(),
+      'color': z.string().regex(/^#[0-9a-f]{6}$/),
+      'emissive': z.string().regex(/^#[0-9a-f]{6}$/).optional(),
+      'emissiveIntensity': z.number().min(0).max(10).optional(),
+      'metalness': z.number().min(0).max(1).optional(),
+      'roughness': z.number().min(0).max(1).optional(),
+      'opacity': z.number().min(0).max(1).optional(),
+      'wireframe': z.boolean().optional(),
+      'unlit': z.boolean().optional(),
+      'additive': z.boolean().optional(),
+      'fixed': z.boolean().optional(),
+      'explode': Vec3.optional(),
+      'labelOffset': z.union([z.number().min(0).max(5), Vec3]).optional(),
+    })
+    .strict(), { mixins: [] }),
+};
+
+/** Panel3D：部件面板（status/metrics 首帧回退值 + 可选数据绑定）。 */
+export const Panel3dApi = {
+  name: 'Panel3D',
+  schema: spec(z
+    .object({
+      'partId': z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/),
+      'status': z.string().max(60),
+      'statusSource': z.string().regex(BINDING_RE).optional(),
+      'metrics': z.array(z.object({
+        'label': z.string().max(20),
+        'value': z.number().min(-1e9).max(1e9),
+        'unit': z.string().max(10),
+        'source': z.string().regex(BINDING_RE).optional(),
+      }).strict()).max(6),
+      'telemetrySeed': z.number().int().min(0).max(1e9).optional(),
+    })
+    .strict(), { mixins: [] }),
+};
+
+export const SceneMeta3dImplementation = {
+  ...SceneMeta3dApi,
+  tagName: XuanjiSceneMetaElement.tagName,
+  element: XuanjiSceneMetaElement,
+};
+export const Part3dImplementation = {
+  ...Part3dApi,
+  tagName: XuanjiPart3dElement.tagName,
+  element: XuanjiPart3dElement,
+};
+export const Panel3dImplementation = {
+  ...Panel3dApi,
+  tagName: XuanjiPanel3dElement.tagName,
+  element: XuanjiPanel3dElement,
+};
+
+/**
+ * host catalog：basic catalog v1 + Scene3D 宿主组件 + 3D 场景数据组件
+ * （copyWith 追加语义：components 传入全量列表，故带原 basic 条目；
+ * catalogId/函数集/主题不变，现有 `createSurface {catalogId: <basic>}`
+ * 消息无需改动即可解析全部扩展组件）。
  *
  * 注意不能用 withEntries：它是替换语义且 functions 为必填——传单条
  * Scene3D 会丢掉全部 basic 组件，缺省 functions 则在 rebuild 内直接
  * TypeError（模块求值期抛出 → 动态 import 静默失败 → 页面无 PAGE_READY）。
  */
 export const hostCatalog = basicCatalog.copyWith({
-  components: [...basicCatalog.components.values(), Scene3dImplementation],
+  components: [
+    ...basicCatalog.components.values(),
+    Scene3dImplementation,
+    SceneMeta3dImplementation,
+    Part3dImplementation,
+    Panel3dImplementation,
+  ],
 });
 
 // 注册自定义元素（官方扩展面 API，幂等：已注册同 tag 时跳过）。catalog
-// 入册只让 MessageProcessor 能解析 Scene3D；customElements 注册才让
+// 入册只让 MessageProcessor 能解析对应组件；customElements 注册才让
 // a2ui-surface 真正渲染出该组件。
 registerUniversalElement(Scene3dImplementation);
+registerUniversalElement(SceneMeta3dImplementation);
+registerUniversalElement(Part3dImplementation);
+registerUniversalElement(Panel3dImplementation);
 
 export { MessageProcessor, A2uiSurface, basicCatalog };
 
 // 升级门禁所需的结构化版本信息（build 脚本经 info bundle 提取写 provenance）。
-export const SDK_VERSIONS = { web_core: '0.17.0', lit: '0.17.0' };
+export const SDK_VERSIONS = { '@a2ui/web_core': '0.17.0', '@a2ui/lit': '0.17.0' };
 export const PROTOCOL_VERSION_MIN = '1.0';
 export const BASIC_COMPONENT_NAMES = [...basicCatalog.components.keys()];

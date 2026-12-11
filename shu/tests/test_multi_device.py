@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import time
 from contextlib import ExitStack
 
 import pytest
@@ -351,6 +352,74 @@ async def test_concurrent_shared_inputs_are_atomic_and_reconnect_seed_never_regr
     assert store.input_watermark("panel-1", "b1") == 5
     assert (await orch.handle_input(event(seq=2, text="counter.increment"), connection_id="new"))[0]["reason"] == "stale_input_seq"
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_ingest_counter_server_side_source_uses_existing_domain_path():
+    """离线确定性源 / ingest（page-data-feed Slice A+B）：枢侧推进计数，
+    复用 counter.increment 的同一域事务与 updateDataModel 下发路径。
+    无订阅者时只写库不推送（latest-wins 状态保留）。"""
+    store = Store()
+    orch = Orchestrator(store, FakeAgentClient())
+    hello = DeviceHello.model_validate(PANEL_HELLO)
+    orch.register(hello, "a")
+    orch.register(hello.model_copy(update={"device_id": "panel-2"}), "b")
+    store.create_counter("demo")
+    # 无订阅者：只写库，无推送
+    state = await orch.ingest_counter("demo")
+    assert state["value"] == 1
+    await orch.subscribe_counter("demo", "panel-1", "main", "session")
+    await orch.subscribe_counter("demo", "panel-2", "main", "session")
+    state = await orch.ingest_counter("demo")
+    assert state["value"] == 2
+    for device_id in ("panel-1", "panel-2"):
+        view = store.get_surface_view(device_id, "main")["ui"]
+        assert view["dataModel"]["counter"]["value"] == 2
+    # 未知 key：静默返回 None（端点负责 404）
+    assert await orch.ingest_counter("missing") is None
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_counter_subscription_survives_reconnect_and_offline_restart():
+    """订阅生命周期（page-data-feed §5 复用路线注记）：订阅绑定活跃
+    session 而非连接，断线重连直接恢复（offline restart 语义）；推送
+    侧由 _counter_views 视图校验兼住不串场。断开取消由 session 生命周期
+    承担（session 关闭/重 present 时清除）。"""
+    store = Store()
+    orch = Orchestrator(store, FakeAgentClient())
+    hello = DeviceHello.model_validate(PANEL_HELLO)
+    orch.register(hello, "a")
+    store.create_counter("demo")
+    await orch.subscribe_counter("demo", "panel-1", "main", "session")
+    # 重连：新连接注册后订阅仍在，input 增量继续生效
+    orch.register(hello, "new")
+    orch.unbind("a")
+    await orch.handle_input(event(seq=1, event_id="e1", text="counter.increment"), connection_id="new")
+    assert store.get_counter("demo")["value"] == 1
+    view = store.get_surface_view("panel-1", "main")["ui"]
+    assert view["dataModel"]["counter"]["value"] == 1
+    store.close()
+
+
+def test_counter_ingest_endpoint_rate_limited():
+    """ingest 端点（page-data-feed Slice B）：推进计数、404 未知 key、
+    per-key ≤10 Hz 限频（429，不排队）。"""
+    with TestClient(create_app(agent_client=FakeAgentClient())) as client, ExitStack() as stack:
+        connect(client, stack, "panel-1")
+        client.post("/v1/shared/counters/demo")
+        r1 = client.post("/v1/shared/counters/demo/increment")
+        assert r1.status_code == 200 and r1.json()["value"] == 1
+        # 同一 key 立即重推：限频 429
+        assert client.post("/v1/shared/counters/demo/increment").status_code == 429
+        time.sleep(0.12)
+        assert client.post("/v1/shared/counters/demo/increment").json()["value"] == 2
+        # 未知 key：404
+        assert client.post("/v1/shared/counters/missing/increment").status_code == 404
+        # 限频状态按 key 独立：missing 404 不影响其它 key
+        client.post("/v1/shared/counters/other")
+        time.sleep(0.12)
+        assert client.post("/v1/shared/counters/other/increment").status_code == 200
 
 
 @pytest.mark.asyncio

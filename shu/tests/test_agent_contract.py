@@ -190,6 +190,37 @@ class TestClientCodeAttribution:
             await client.aclose()
 
     @pytest.mark.asyncio
+    async def test_http_503_passthrough_agent_error_code(self):
+        # worker 的 AgentUnavailable.code 经 503 body 的 agent_error 原样
+        # 透传：枢侧按真实原因（如 capability_unavailable）分类降级，而
+        # 不是统统归为 unreachable。
+        import httpx
+        body = {"detail": "decision uses products outside the negotiated "
+                         "capabilities: artifact_request",
+                "agent_error": "capability_unavailable"}
+        client = self._client(lambda request: httpx.Response(503, json=body))
+        try:
+            with pytest.raises(AgentUnavailable) as excinfo:
+                await client.decide(_request())
+            assert excinfo.value.code == "capability_unavailable"
+        finally:
+            await client.aclose()
+
+    @pytest.mark.asyncio
+    async def test_http_503_unknown_agent_error_falls_back(self):
+        # body 里带未知码（前向兼容）或非 dict body：仍然归为 unreachable。
+        import httpx
+        for body in ({"agent_error": "future_code"}, ["not-a-dict"]):
+            client = self._client(
+                lambda request, body=body: httpx.Response(503, json=body))
+            try:
+                with pytest.raises(AgentUnavailable) as excinfo:
+                    await client.decide(_request())
+                assert excinfo.value.code == "unreachable"
+            finally:
+                await client.aclose()
+
+    @pytest.mark.asyncio
     async def test_session_mismatch_maps_to_contract_mismatch(self):
         import httpx
         payload = _decision(session_id="other").model_dump()

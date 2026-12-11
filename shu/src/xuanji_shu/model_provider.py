@@ -46,7 +46,7 @@ from . import profiles
 from .agent_runtime import AgentUnavailable
 from .artifact_publisher import ArtifactPublishError, ArtifactPublisher
 from .contracts import AgentDecision, AgentRequest, ArtifactRef, ArtifactRequest
-from .page_assets import page_artifact_id, publish_engine_ref
+from .page_assets import page_artifact_id, publish_engine_ref, publish_renderer_ref
 from .provenance import ProvenanceLog, contract_record
 from .ui import CATALOG_ID, MAX_PROP_CHARS, build_snapshot, validate_surface
 from .web_runtime.threejs import scene_template
@@ -379,6 +379,7 @@ class _ModelProvider:
             if publish_base_url else None
         )
         self._engine_ref: dict[str, Any] | None = None
+        self._renderer_ref: dict[str, Any] | None = None
         self._engine_failed = False
         # 多轮场景编辑轻路线：同一 session 上一轮成功发布的 scene_spec
         # （normalize 后的）。worker 常驻，同 session 下一轮请求注入
@@ -429,6 +430,24 @@ class _ModelProvider:
                 return None
             self._engine_ref = ref
         return self._engine_ref
+
+    async def _renderer_import(self) -> dict[str, Any] | None:
+        """发布锁定的 A2UI 渲染器制品并返回页面 import 引用（3D 页必需）。
+
+        与引擎制品同模式：独立版本化制品 + 相对版本 URL；发布失败关闭
+        本次渲染器能力（scene_spec 路径降级为纯文本，引擎不可用同语义）。
+        """
+        if self._publisher is None or self._engine_failed:
+            return None
+        if self._renderer_ref is None:
+            ref = await publish_renderer_ref(self._publisher)
+            if ref is None:
+                logger.error(
+                    "renderer artifact publish failed; 3D import disabled")
+                self._engine_failed = True
+                return None
+            self._renderer_ref = ref
+        return self._renderer_ref
 
     async def _page_envelope(
         self, request: AgentRequest,
@@ -690,10 +709,14 @@ class _ModelProvider:
         if self._engine_ref is None:
             logger.info("scene spec dropped: locked engine unavailable")
             return decision, "engine_unavailable"
+        renderer = await self._renderer_import()
+        if renderer is None:
+            logger.info("scene spec dropped: renderer unavailable")
+            return decision, "renderer_unavailable"
         try:
             normalized = scene_template.validate_scene_spec(spec)
             html = scene_template.build_scene_page_html(
-                self._engine_ref["import"], normalized)
+                self._engine_ref["import"], renderer["import"], normalized)
         except ValueError as exc:
             logger.info("scene spec dropped: %s", str(exc)[:160])
             return decision, "invalid_spec"

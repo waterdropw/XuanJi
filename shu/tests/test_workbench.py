@@ -9,7 +9,8 @@ from xuanji_shu.web_runtime.threejs import workbench
 
 def test_workbench_page_embeds_locked_engine_and_interactions():
     url = "http://10.0.2.2:8000/artifacts/threejs-engine/v1"
-    html = workbench.workbench_page_html(url)
+    renderer_url = "http://10.0.2.2:8000/artifacts/a2ui-renderer/v1"
+    html = workbench.workbench_page_html(url, renderer_url)
     assert f"await import('{url}')" in html
     # 交互契约：拾取/高亮、爆炸视图、拖动旋转、滚轮/双指缩放
     assert "Raycaster" in html and "pick(" in html
@@ -30,6 +31,8 @@ def test_workbench_page_embeds_locked_engine_and_interactions():
 
 def test_workbench_page_rejects_non_http_engine_url():
     with pytest.raises(ValueError):
-        workbench.workbench_page_html("file:///etc/passwd")
+        workbench.workbench_page_html("file:///etc/passwd",
+                                      "http://10.0.2.2:8000/a2ui/v1")
     with pytest.raises(ValueError):
-        workbench.workbench_page_html("javascript:alert(1)")
+        workbench.workbench_page_html("javascript:alert(1)",
+                                      "http://10.0.2.2:8000/a2ui/v1")

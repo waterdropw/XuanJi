@@ -362,11 +362,13 @@
     "parts": {
       "core": {
         "status": "主反应腔运行中",
+        "statusSource": "energy.core.status",
         "metrics": [
           {
             "label": "输出能量",
             "value": 96.4,
-            "unit": "%"
+            "unit": "%",
+            "source": "energy.core.output"
           },
           {
             "label": "约束场强度",

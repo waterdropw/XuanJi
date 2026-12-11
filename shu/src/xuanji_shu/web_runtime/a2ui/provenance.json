@@ -11,10 +11,10 @@
     "commit_ref": "main @ 2026-12-08",
     "npm_registry": "https://registry.npmjs.org"
   },
-    "built_at": "2026-12-09",
+  "built_at": "2026-12-09",
   "lockfile": {
     "path": "shu/src/xuanji_shu/web_runtime/a2ui/build/package-lock.json",
-        "sha256": "a771bcdf64e82b0ff22d255d9f338c3fc8bb1f708ee16a37a854a87412ad53cc"
+    "sha256": "a771bcdf64e82b0ff22d255d9f338c3fc8bb1f708ee16a37a854a87412ad53cc"
   },
   "packages_detail": {
     "@a2ui/lit": {
@@ -31,13 +31,13 @@
   "build": {
     "tool": "esbuild --bundle --format=esm --minify",
     "toolchain": {
-      "node": "v25.5.0",
-      "npm": "11.8.0",
+      "node": "v18.19.1",
+      "npm": "9.2.0",
       "esbuild": "0.28.2",
       "note": "docker（xuanji-build 镜像）内构建时与 CI 一致；宿主机构建（fallback）下 minify 字节可能不同——以 sha256 锚为准"
     },
-    "entry": "import { MessageProcessor, spec } from '@a2ui/web_core'; import { DynamicStringSchema } from '@a2ui/web_core/v1_0'; import { A2uiSurface, A2uiLitElement } from '@a2ui/lit'; import { basicCatalog, injectBasicCatalogStyles } from '@a2ui/web_core/catalogs/basic/v1'; import { html, css, nothing } from 'lit'; import { z } from 'zod'; + createHost 工厂（processMessages / actionHandler / outboundListener）+ Scene3D 宿主组件（spec() 注解 zod schema + A2uiLitElement 子类 xuanji-scene3d + basicCatalog.withEntries 派生 host catalog）",
-    "result": "单文件 ESM（531KB），无运行时外部依赖；含官方 basic catalog v1（18 组件 + formatString/formatNumber/formatCurrency/formatDate/pluralize/openUrl/and/or/not + required/regex/length/numeric/email 校验函数）、默认样式注入与 Scene3D 宿主组件（页级扩展，catalog 指纹仍锚定上游 basic catalog）",
+    "entry": "import { MessageProcessor, spec } from '@a2ui/web_core'; import { DynamicStringSchema } from '@a2ui/web_core/v1_0'; import { registerUniversalElement } from '@a2ui/web_core/universal'; import { A2uiSurface, A2uiLitElement } from '@a2ui/lit'; import { basicCatalog, injectBasicCatalogStyles } from '@a2ui/web_core/catalogs/basic/v1'; import { html, css, nothing } from 'lit'; import { z } from 'zod'; + createHost 工厂（processMessages / actionHandler / outboundListener）+ Scene3D 宿主组件（spec() 注解 zod schema + A2uiLitElement 子类 xuanji-scene3d + copyWith 派生 host catalog）+ 3D 场景数据组件（SceneMeta3D/Part3D/Panel3D 惰性元素 xuanji-scene-meta/xuanji-part3d/xuanji-panel3d，schema 镜像 scene_spec 规范化形状）",
+    "result": "单文件 ESM（535KB），无运行时外部依赖；含官方 basic catalog v1（18 组件 + formatString/formatNumber/formatCurrency/formatDate/pluralize/openUrl/and/or/not + required/regex/length/numeric/email 校验函数）、默认样式注入、Scene3D 宿主组件与 3D 场景数据组件 SceneMeta3D/Part3D/Panel3D（Slice C 协议统一路线：惰性元素仅作 catalog schema 校验载体，页级扩展，catalog 指纹仍锚定上游 basic catalog）",
     "catalog_fingerprint": {
       "catalog_id": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
       "protocol_version": "1.0",
@@ -65,9 +65,9 @@
   },
   "files": {
     "renderer.esm.min.js": {
-      "sha256": "23ec740d2af0b6402a327ac253416164589852b051448714c182b1dc122cd2cb",
-        "size_bytes": 531489
+      "sha256": "222d60bb07c61e5ce370f5a9247f38c3deb52e9c8f463227e21ee60506eb7210",
+      "size_bytes": 534863
     }
   },
-  "note": "A2UI v1.0 官方渲染内核（web_core 表达式求值/状态管理 + Lit web components 渲染器），vendored 并锁定 sha256。制品源码版本固化链：build/package-lock.json（依赖树事实源，sha256 锚定）→ packages_detail（npm registry tarball resolved URL + integrity 子资源哈希）→ upstream commit（monorepo 源码）→ renderer.esm.min.js（sha256 锚定）。任一环节变更 = 版本升级 = 重跑构建 + e2e 门禁。作为 PageView 制品在 sandbox iframe 内运行：官方 catalog 全量组件 + formatString/@call/@checks 表达式在真实 WPE 上原样渲染。v1.0 协议语义由 web_core message-processor 支持（compareSemVer >= 1.0）。构建入口在官方 catalog 之上经 copyWith 追加注册 Scene3D 宿主组件（官方扩展面 copyWith + registerUniversalElement，幂等且不改官方包源码；withEntries 是替换语义且 functions 必填，不能用于追加；catalog 指纹仍锚定上游 basic catalog）。npm run build 强制先过 jsdom DOM 级冒烟（smoke-bundle.mjs：真实 import 产物 + createHost + 官方 wire 消息），模块求值期错误在本地秒级暴露，不再依赖 e2e 发现。"
+  "note": "A2UI v1.0 官方渲染内核（web_core 表达式求值/状态管理 + Lit web components 渲染器），vendored 并锁定 sha256。制品源码版本固化链：build/package-lock.json（依赖树事实源，sha256 锚定）→ packages_detail（npm registry tarball resolved URL + integrity 子资源哈希）→ upstream commit（monorepo 源码）→ renderer.esm.min.js（sha256 锚定）。任一环节变更 = 版本升级 = 重跑构建 + e2e 门禁。作为 PageView 制品在 sandbox iframe 内运行：官方 catalog 全量组件 + formatString/@call/@checks 表达式在真实 WPE 上原样渲染。v1.0 协议语义由 web_core message-processor 支持（compareSemVer >= 1.0）。构建入口在官方 catalog 之上经 copyWith 追加注册 Scene3D 宿主组件与 3D 场景数据组件（官方扩展面 copyWith + registerUniversalElement，幂等且不改官方包源码；withEntries 是替换语义且 functions 必填，不能用于追加；catalog 指纹仍锚定上游 basic catalog）。npm run build 强制先过 jsdom DOM 级冒烟（smoke-bundle.mjs：真实 import 产物 + createHost + 官方 wire 消息 + 3D 场景编译批次 + 非法绑定拒绝），模块求值期错误在本地秒级暴露，不再依赖 e2e 发现。"
 }

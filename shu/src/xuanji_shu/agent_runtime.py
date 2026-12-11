@@ -52,7 +52,7 @@ from .demo_page import (
     is_workbench_command,
     is_workbench_modify_command,
 )
-from .page_assets import page_artifact_id, publish_engine_ref
+from .page_assets import page_artifact_id, publish_engine_ref, publish_renderer_ref
 from .provenance import ProvenanceLog, contract_record
 from .web_runtime.threejs import scene_template
 
@@ -186,6 +186,13 @@ class AgentRuntime:
                 request, started, outcome="text_only", page_kind="none",
                 degrade_reason="engine_unavailable", template=template)
             return notice
+        renderer = await publish_renderer_ref(self._publisher)
+        if renderer is None:
+            logger.error("workbench scene dropped: renderer publish failed")
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="renderer_unavailable", template=template)
+            return notice
         spec_file = os.environ.get("SHU_WORKBENCH_SPEC_FILE", "").strip()
         if spec_file:
             try:
@@ -217,7 +224,8 @@ class AgentRuntime:
                 anomaly["emissive"] = "#ff5a4e"
                 anomaly.setdefault("emissiveIntensity", 1.2)
         try:
-            html = scene_template.build_scene_page_html(engine["import"], spec)
+            html = scene_template.build_scene_page_html(
+                engine["import"], renderer["import"], spec)
             ref = await self._publisher.publish(
                 page_artifact_id(request.run_id), html)
         except ValueError as exc:

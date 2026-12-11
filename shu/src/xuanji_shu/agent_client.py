@@ -25,7 +25,7 @@ import httpx
 from pydantic import ValidationError
 
 from .agent_runtime import AgentUnavailable
-from .contracts import AgentDecision, AgentRequest
+from .contracts import AGENT_ERROR_CODES, AgentDecision, AgentRequest
 
 # Must exceed the agent worker's provider budget (20s): the worker may
 # legitimately spend up to the provider timeout waiting for the LLM, so a
@@ -107,9 +107,19 @@ class AgentClient:
                     f"agent worker returned HTTP {response.status_code}",
                     code="model_quota",
                 )
+            # worker 的 503 body 带 agent_error（AgentUnavailable.code 原样
+            # 透传）；未知/缺失码才归为 unreachable——错误码语义不再在
+            # 客户端边界被抹平，枢侧按真实原因分类降级。
+            code = None
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    code = body.get("agent_error")
+            except ValueError:
+                pass
             raise AgentUnavailable(
                 f"agent worker returned HTTP {response.status_code}",
-                code="unreachable",
+                code=code if code in AGENT_ERROR_CODES else "unreachable",
             )
         try:
             payload = response.json()

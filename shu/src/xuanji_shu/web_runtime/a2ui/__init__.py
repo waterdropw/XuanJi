@@ -53,7 +53,7 @@ BASIC_CATALOG_COMPONENTS = frozenset({
     "Slider", "Tabs", "Text", "TextField", "Video",
 })
 
-RENDERER_SHA256 = "23ec740d2af0b6402a327ac253416164589852b051448714c182b1dc122cd2cb"
+RENDERER_SHA256 = "222d60bb07c61e5ce370f5a9247f38c3deb52e9c8f463227e21ee60506eb7210"
 
 # 制品源码版本锚（升级 = 改 lockfile 版本 + 重跑构建 + e2e 门禁）：
 # package-lock.json 是依赖树的单一事实源，哈希被修改即视为版本变更。

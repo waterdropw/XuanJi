@@ -75,7 +75,8 @@ def publish_handler(captured: list | None = None, status: int = 200,
         if status != 200:
             return httpx.Response(status, text="boom")
         payload = json.loads(request.content)
-        assert payload["artifact_id"].startswith(("page-", "threejs-engine"))
+        assert payload["artifact_id"].startswith(
+            ("page-", "threejs-engine", "a2ui-renderer"))
         return httpx.Response(200, json={
             "artifact_id": payload["artifact_id"], "version": 1,
             "integrity": hashlib.sha256(payload["content"].encode()).hexdigest(),
@@ -437,7 +438,7 @@ async def test_scene_spec_is_published_as_trusted_template_page(caplog):
     # 页面制品由受信运行时 + spec 组成，引用相对引擎路径并带诊断标记
     (page,) = artifact_requests(published, "page-")
     assert page["artifact_id"] == "page-r1"
-    assert "xuanji-scene-template:assembly-workbench:1" in page["content"]
+    assert "xuanji-scene-template:assembly-workbench:2" in page["content"]
     assert "await import('../threejs-engine/v1')" in page["content"]
     assert "XUANJI_PAGE_READY" in page["content"]
     assert "XUANJI_PICK:" in page["content"]
@@ -565,7 +566,7 @@ async def test_offline_workbench_command_publishes_scene_template(tmp_path):
     resolved = store.resolve(ref.artifact_id, ref.version,
                              expected_integrity=ref.integrity)
     content = resolved["content"].decode("utf-8")
-    assert "xuanji-scene-template:assembly-workbench:1" in content
+    assert "xuanji-scene-template:assembly-workbench:2" in content
     assert "../threejs-engine/v1" in content
     assert "XUANJI_PICK:" in content and "XUANJI_CONTROL:explode:" in content
     assert store.latest("threejs-engine") is not None
@@ -604,7 +605,7 @@ async def test_offline_workbench_spec_file_publishes_custom_scene(tmp_path, monk
     content = resolved["content"].decode("utf-8")
     assert "机房运维诊断工作台" in content
     assert "rack-a1" in content and "crac-1" in content
-    assert "xuanji-scene-template:assembly-workbench:1" in content
+    assert "xuanji-scene-template:assembly-workbench:2" in content
     modified = await runtime.decide(
         make_request("生成同一机房运维诊断工作台的故障告警展开视图：异常部件红色标注"))
     ref2 = modified.artifact_request.artifact
@@ -662,7 +663,7 @@ async def test_offline_provenance_records_scene_and_demo(tmp_path):
     assert scene["degrade_reason"] is None
     assert scene["artifact"]["artifact_id"].startswith("page-")
     assert scene["profile"] is None and scene["model"] is None
-    assert scene["contract"]["template"] == "assembly-workbench:1"
+    assert scene["contract"]["template"] == "assembly-workbench:2"
     assert scene["contract"]["engine"]["name"] == "three.js"
 
     await runtime.decide(make_request("演示一个立方体"))
@@ -692,7 +693,7 @@ async def test_offline_provenance_records_degradation(tmp_path):
     assert entry["page_kind"] == "none"
     assert entry["artifact"] is None
     assert entry["degrade_reason"] == "no_publisher"
-    assert entry["contract"]["template"] == "assembly-workbench:1"
+    assert entry["contract"]["template"] == "assembly-workbench:2"
     await runtime.aclose()
 
 
@@ -732,7 +733,7 @@ async def test_provenance_records_published_page_without_content(tmp_path):
     ).hexdigest()
     assert entry["input_sha256"] == hashlib.sha256(
         request.text.encode("utf-8")).hexdigest()
-    assert entry["contract"]["template"] == "assembly-workbench:1"
+    assert entry["contract"]["template"] == "assembly-workbench:2"
     assert entry["contract"]["engine"]["name"] == "three.js"
     assert entry["duration_ms"] >= 0
     # 内容无关：用户文本与页面 HTML 都不落日志。
@@ -787,7 +788,7 @@ async def test_provenance_records_scene_contract(tmp_path):
     entry = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
     assert entry["page_kind"] == "scene"
     assert entry["artifact"]["artifact_id"] == "page-r1"
-    assert entry["contract"]["template"] == "assembly-workbench:1"
+    assert entry["contract"]["template"] == "assembly-workbench:2"
     assert entry["contract"]["template_schema_sha256"]
     await provider.aclose()
 
