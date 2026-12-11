@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
@@ -76,6 +77,18 @@ CREATE TABLE IF NOT EXISTS shared_counters (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL DEFAULT 0,
     state_rev INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS page_feeds (
+    feed TEXT NOT NULL,
+    field TEXT NOT NULL,
+    value TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    PRIMARY KEY (feed, field)
+);
+CREATE TABLE IF NOT EXISTS page_feed_seq (
+    feed TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS counter_subscriptions (
     key TEXT NOT NULL REFERENCES shared_counters(key),
@@ -673,6 +686,59 @@ class Store:
             )
             self._commit()
             return self.get_counter(key)
+
+    # -- page feeds（page-data-feed v1：卡片绑定同源轮询）-----------------
+
+    def ingest_page_feed(self, feed: str, values: dict[str, Any]) -> dict:
+        """写入/刷新页数据 feed 的字段值，返回 {feed, seq, ts, values}。
+
+        seq 是 feed 级单调递增号（页面据此去重）；值已 JSON 编码标量。
+        同事务内批量字段共享同一 seq（latest-wins，无历史）。
+        """
+        ts = _utcnow()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO page_feed_seq(feed, seq) VALUES (?, 1) "
+                "ON CONFLICT(feed) DO UPDATE SET seq = seq + 1", (feed,))
+            seq = self._conn.execute(
+                "SELECT seq FROM page_feed_seq WHERE feed=?", (feed,)
+            ).fetchone()["seq"]
+            for field, value in values.items():
+                self._conn.execute(
+                    "INSERT INTO page_feeds(feed, field, value, seq, ts) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(feed, field) DO UPDATE SET "
+                    "value=excluded.value, seq=excluded.seq, ts=excluded.ts",
+                    (feed, field, json.dumps(value, ensure_ascii=False), seq, ts))
+            self._commit()
+        return {"feed": feed, "seq": seq, "ts": ts, "values": dict(values)}
+
+    def page_feed_known(self, feed: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM page_feed_seq WHERE feed=?", (feed,)).fetchone()
+            return row is not None
+
+    def page_feed_count(self) -> int:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COUNT(*) AS n FROM page_feed_seq").fetchone()["n"]
+
+    def page_feed_latest(self, feeds: list[str]) -> dict[str, dict]:
+        """按 feed 名聚合最新值：{feed: {seq, ts, values}}；未知名直接缺席。"""
+        out: dict[str, dict] = {}
+        with self._lock:
+            for feed in feeds:
+                rows = self._conn.execute(
+                    "SELECT field, value, seq, ts FROM page_feeds WHERE feed=?", (feed,)
+                ).fetchall()
+                if not rows:
+                    continue
+                out[feed] = {
+                    "seq": rows[0]["seq"], "ts": rows[0]["ts"],
+                    "values": {r["field"]: json.loads(r["value"]) for r in rows},
+                }
+        return out
 
     # -- events ----------------------------------------------------------
 

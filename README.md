@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 **The pivot of many screens, aligning all devices**（原文：**众屏之枢，以齐万端**）
 
-A multi-screen terminal system platform driven by agent-generated interfaces, spanning device–edge–cloud with trusted on-device rendering
+A multi-screen terminal system platform with AI-generated interfaces, cloud-orchestrated delivery, and direct rendering on big screens
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Buildroot](https://img.shields.io/badge/base-Buildroot-orange.svg)](https://buildroot.org/)
@@ -23,54 +23,69 @@ A multi-screen terminal system platform driven by agent-generated interfaces, sp
 
 ## ✨ What Is XuanJi
 
-![Trusted shell boot idle screen](docs/images/boot-screen.jpg)
+![Boot idle screen](docs/images/boot-screen.jpg)
 
-XuanJi's shape is a **multi-screen presentation system platform spanning device, edge, and cloud** — XuanJi OS on the device, XuanJi Shu at the edge, XuanJi Chen in the cloud, plus a generative-Web toolchain (Chen and the toolchain are still iterating; maturity noted per item):
+XuanJi is a **multi-screen presentation system platform spanning device, edge, and cloud**, made of the device, edge, and cloud tiers plus an AI generation toolchain:
 
-- **XuanJi OS** — a single-purpose minimal operating system composed from scratch with Buildroot (rendering + audio/video + networking); WPE WebKit runs directly on DRM/KMS (smoke-tested in QEMU; the rpi4 image is produced, on-device acceptance pending)
-- **XuanJi Shu** — the edge hub: session/surface state bus, versioned page-artifact hosting and delivery, action-permission brokering, offline fallback (dual-device e2e 5/5 connected)
-- **XuanJi Chen** — cloud services: content and UI delivery, fleet management, AI inference access, OTA (currently a mock; production services to be built)
-- **Generative Web toolchain** — model-generated pages/scenes land through a trusted pipeline: A2UI v1.0 declarative composition, data-only scene_spec + trusted Three.js scene templates, versioned artifact routing, and the Generation Lab (prompt tuning / lint / run archives); verified through G2 (real-model generation/modification closed loop), multi-screen and continuous runtime pending
+- **XuanJi OS** — a purpose-built minimal operating system for big screens: it keeps only the layers needed for rendering, audio/video, and networking, and boots straight into a fullscreen Web container (verified in QEMU; the Raspberry Pi 4B image is produced)
+- **XuanJi Shu** — the edge hub: page hosting and delivery, multi-screen state sync, action-permission control, offline fallback (dual-device automated acceptance passed)
+- **XuanJi Chen** — cloud services: content and interface delivery, device management, AI access, OTA (device-side A/B upgrade working, cloud canary delivery under construction)
+- **AI generation toolchain** — AI-generated pages and scenes go straight to the screen: declarative cards, 3D scenes, brand themes and custom templates, plus prompt-tuning and lint tooling (real-model generation/modification closed loop verified; multi-screen collaboration in progress)
 
 **Core proposition: no desktop — the Web page is the desktop.** One screen plus a cloud-delivered Web application or a model-generated workbench is a complete product.
 
 ## 🎨 Showcase
 
-Real captures from the **full QEMU pipeline** (rendered on-device by WPE WebKit), grouped by payload origin:
+Real captures from the **full QEMU pipeline** (rendered live on-device):
 
-**① Official A2UI cases · rendered by the official renderer** — official v1.0 wire payloads are pushed verbatim into the vendored a2ui-project SDK renderer (full schema validation, zero degradation), without modifying official components:
+**① Standard interfaces · rendered by the open-source engine** — pages use the A2UI v1.0 open-standard format, presented as-is by the official open-source renderer with no changes to any standard component:
 
-| Official booking card (official eval payload) | Official gallery · coffee order | Official gallery · flight status |
+| Official booking card | Official sample · coffee order | Official sample · flight status |
 |---|---|---|
 | ![A2UI official booking card](docs/images/a2ui-sdk-booking.jpg) | ![A2UI gallery · coffee order card](docs/images/a2ui-sdk-coffee-order.jpg) | ![A2UI gallery · flight status card](docs/images/a2ui-sdk-flight-status.jpg) |
 
-*The booking card is the official eval payload (Book Now completes an action uplink closed loop via a real touch); the coffee-order and flight-status cards are typical cases from the official homepage gallery (pure local Card/Row/Column/Divider/Button composition, no external image dependencies).*
+*The booking, coffee-order, and flight-status cards all come from official A2UI samples (the booking card's button completes an interaction via a real touch).*
 
-**② Custom Scene3D · trusted template rendering** — the model emits scene_spec data only; rendering and interaction are entirely handled by trusted Three.js scene-template code (real-time WebGL on-device, not pixel streaming):
+**One dataset, three looks** — from the open-source default styling to an instant branded dark reskin to a fully bespoke card:
+
+| Open-source default | XuanJi dark theme · global reskin | Branded premium card · custom template |
+|---|---|---|
+| ![Open-source default gray cards](docs/images/a2ui-sdk-coffee-order.jpg) | ![XuanJi dark themed coffee order card](docs/images/a2ui-theme-xuanji-dark-coffee-order.jpg) | ![Branded premium coffee order card](docs/images/coffee-card-template.jpg) |
+
+*The theme reskin applies instantly to standard pages — brand colors, a dark base, unified radii and shadows, with zero changes to the page content; key pages can go further with a custom template for a bespoke layout and visual hierarchy.*
+
+**② 3D scenes · rendered live on-device** — AI only describes the scene content; presentation and interaction are handled by the built-in scene engine (real-time WebGL on-device, not video streaming):
 
 | 3D energy-core analysis workbench · assembled | 3D energy-core analysis workbench · exploded |
 |---|---|
 | ![3D energy-core analysis workbench · assembled](docs/images/energy-core-1.jpg) | ![3D energy-core analysis workbench · exploded](docs/images/energy-core-2.jpg) |
 
-*Drag to rotate · wheel to zoom · part picking · exploded view: pointer events pass through the PageView sandbox and drive real WebGL re-rendering, with panels linked to 3D parts.*
+*Drag to rotate · wheel to zoom · part picking · exploded view — info panels and 3D parts stay linked in real time.*
 
 **What it is not** (minimalism is a discipline, not a slogan):
 
 - Not a general-purpose desktop or browser distribution — a single-purpose system; every layer unrelated to "presentation + playback" is cut
-- Not an Agent framework — no long-term memory or multi-agent orchestration; generation implementations are replaceable and the hub consumes versioned artifacts only
+- Not an Agent framework — no long-term memory or multi-agent orchestration; the generation engine is replaceable
 - Not a video-streaming approach — 3D and interaction render locally via WebGL, not simulated with pixel streams
 - Not unlimited hardware compatibility — only boards with a mainline kernel and Mesa GPU drivers
 
-### Relationship with agents
+### Collaboration with AI
 
-**Today**: agents (models) do not run on the device — they are a replaceable generation implementation behind the hub. They produce three kinds of trusted payloads — `message` + A2UI surface, `page_draft` rich pages, and `scene_spec` scene data — which the hub validates against the catalog JSON Schema, hosts as versioned artifacts, and delivers. The device renders them in tiers: 2D A2UI content is rendered natively by the shell from preinstalled whitelisted catalog components — the model emits no on-device code at all; a `page_draft` rich page is model-generated HTML/JS that loads as a versioned artifact and executes inside the PageView sandbox (opaque origin); a `scene_spec` scene contains model-generated data only, with rendering and interaction handled by trusted Three.js scene-template code that likewise loads inside PageView. Business actions on every path go through the Action Broker permission gate. **The agent proposes, the platform disposes**: failing validation is rejected outright; the device always keeps a trusted shell fallback, and the screen stays usable even when the agent is unreachable.
+**Today**: AI does not run on the screen — it is a replaceable generation engine on the platform side. The interfaces it produces are validated by the platform before delivery, and business actions all go through the platform's permission control. **The AI proposes, the platform disposes**: content that fails validation is rejected outright; the screen always keeps a trusted fallback page and stays usable even when the AI is unreachable.
 
-**Near future (device–agent collaboration)**:
+<details>
+<summary>Implementation mechanics (for developers)</summary>
 
-- **The device is the agent's eyes**: screen/surface state, touch intent, and the device real-time data feed serve as the agent's input context, from which it generates or updates the current presentation;
-- **One session orchestrates many screens**: Session/Surface + `view_rev` keep multi-screen delivery, late arrivals, and reconnects from crossing streams;
-- **The device is the agent's hands**: business actions are not executed directly — they go through the Action Broker's permission/confirmation/audit path, and the result returns to the agent for the next decision;
-- **Collaboration is a generate–present–feedback loop, not moving the agent onto the device**: the device side stays a stateless minimal runtime; the agent's memory and tool ecosystem live in the cloud/edge.
+The agent (model) is a replaceable generation implementation behind the hub. It produces three kinds of trusted payloads — `message` + A2UI surface, `page_draft` rich pages, and `scene_spec` scene data — which the hub validates against the catalog JSON Schema, hosts as versioned artifacts, and delivers. The device renders them in tiers: 2D A2UI content is rendered natively by the shell from preinstalled whitelisted catalog components — the model emits no on-device code at all; a `page_draft` rich page is model-generated HTML/JS that loads as a versioned artifact and executes inside the PageView sandbox (opaque origin); a `scene_spec` scene contains model-generated data only, with rendering and interaction handled by trusted Three.js scene-template code that likewise loads inside PageView. Business actions on every path go through the Action Broker permission gate.
+
+</details>
+
+**Near future (device–AI collaboration)**:
+
+- **The device is the AI's eyes**: screen state, touch intent, and real-time device data serve as the AI's input context, from which it generates or updates the current presentation;
+- **One session orchestrates many screens**: a single session drives multi-screen sync, with switching and reconnects never crossing streams;
+- **The device is the AI's hands**: business actions are not executed directly — they land after platform permission/confirmation/audit, and the result returns to the AI for the next decision;
+- **Collaboration is a generate–present–feedback loop, not moving the AI onto the device**: the device side stays lightweight and stateless; the AI's memory and tool ecosystem live in the cloud/edge.
 
 - 🪶 **Minimal** —— No X11, no Wayland compositor, no desktop environment. WPE WebKit runs directly on top of DRM/KMS: WPE + Cog + a minimal set of GStreamer plugins, with a root filesystem image of only ~100 MB scale
 - ⚡ **Pass-through** —— The rendering process directly holds the GPU and the display controller; frames go from rasterization to scanout with zero compositor forwarding; video is hard-decoded by the VPU and zero-copied via DMABuf straight into GPU textures
@@ -111,7 +126,7 @@ The device-side software stack has four layers, from hardware up to protocol:
 
 ## 🚀 Quick Start
 
-> Current status: **M1–M2 device-edge-cloud closed loop connected; generative Web verified through G2** — full Buildroot 2026.08.2 build passes (WPE 2.50.5 / Cog 0.18.5 / Mesa 26.1.8 / wpebackend-fdo 1.16.1); QEMU smoke-test display verified (`make smoke`); the Raspberry Pi 4B target image can be produced (`make build-rpi4` → `sdcard.img`), on-device acceptance in progress; the full XuanJi Shu end-to-end pipeline (native discovery/boot → registration → cloud delivery / touch closed loop / replay / screen-off, 5/5) is connected (`make e2e-shu`, see docs/session-surface-protocol.md for the protocol); the generative Web route is verified through G2 (WebGL probe on virgl, real-model page generation and on-screen rendering, 3D workbench generation/modification closed loop, A2UI v1.0 2D composition; see docs/roadmap.md).
+> Current status: the device–edge–cloud closed loop is connected, and AI-generated interfaces are verified through the real-model generation/modification closed loop; the Raspberry Pi 4B image is produced, on-device acceptance in progress. See the [Milestone Roadmap](docs/en/roadmap.md).
 
 ```bash
 # Clone the repository
@@ -138,7 +153,7 @@ uv sync --locked --project shu
 make demo          # browser-only form: Shu hub + agent + a stdlib virtual-device shim
 ```
 
-Open `http://127.0.0.1:8000/demo`, type a request (e.g. "generate a coffee order card"), and the generated page artifact is served by the hub — rendered simultaneously by the viewer's iframe and (in device form) by the on-device PageView, both loading the exact same bytes.
+Open `http://127.0.0.1:8000/demo`, type a request (e.g. "generate a coffee order card"), and the generated page is served by the hub — the browser preview and the on-device big screen present exactly the same result.
 
 ![Coffee order card generated in the one-command demo](docs/images/xuanji-demo-coffee.jpg)
 
@@ -165,19 +180,20 @@ On-device pages support remote DevTools debugging: `WPE_WEBKIT_REMOTE_INSPECTOR_
 
 ## 📊 Quantitative Expectations
 
-> ⚠️ All values below are **projected estimates**. The M1 build and QEMU smoke test have verified the image-size/memory magnitudes; everything else is subject to real-device measurement in M3 (see [Quantitative Expectations in the architecture doc](docs/en/architecture.md#-quantified-expectations)).
+> ⚠️ Image size and device-side A/B upgrade are measured values from the current build/drill; the rest are projected estimates — QEMU can only verify the pipeline and magnitudes, and performance numbers are subject to real-device measurement in M3 (see [Quantitative Expectations in the architecture doc](docs/en/architecture.md#-quantified-expectations)).
 
 On a Cortex-A-class SoC (e.g. RK3568):
 
-| Metric | Magnitude (projected) |
-|---|---|
-| Root filesystem image | ~100 MB scale |
-| WPE code size | ~22 MB |
-| Idle system RAM | 10–20 MB |
-| Runtime resident memory (WPE + Cog) | ~100 MB scale (depends on page complexity) |
-| Local interaction latency | 16–33 ms (1–2 frames) |
-| Cloud command delivery | < 200 ms (persistent WebSocket + edge nodes) |
-| Video first frame (edge cache) | < 1 s |
+| Metric | Current value | Status |
+|---|---|---|
+| Root filesystem image | ≈300 MB (WPE + Cog + minimal GStreamer plugin set) | ✅ Current build |
+| Device-side A/B upgrade (RAUC) | bundle generation/install/slot-switch/power-cut rollback, 15/15 drill passed | ✅ QEMU drill |
+| WPE code size | ~22 MB | Projected |
+| Idle system RAM | 10–20 MB | Smoke-verified magnitude |
+| Runtime resident memory (WPE + Cog) | ~100 MB scale (depends on page complexity) | Smoke-verified magnitude |
+| Local interaction latency | 16–33 ms (1–2 frames) | Projected, pending real device |
+| Cloud command delivery | < 200 ms (persistent WebSocket + edge nodes) | Projected, pending real device |
+| Video first frame (edge cache) | < 1 s | Projected, pending real device |
 
 ## 🖥️ Hardware Support
 
@@ -216,7 +232,7 @@ See the [Milestone Roadmap](docs/en/roadmap.md) (M1 QEMU display → M2 device-e
 
 - [x] M1: Buildroot defconfig (QEMU) + WPE/Cog fullscreen display (2026.08.2 build passed, smoke test OK)
 - [x] M2: Minimal device-edge-cloud closed loop (shell-page SPA + WebSocket + optimistic UI; dual-QEMU e2e 5/5; on-device measurement deferred to M3)
-- [x] Generative Web G0–G2 (WebGL probe on virgl, real-model page generation closed loop, 3D workbench generation/modification, A2UI v1.0 2D composition — see docs/roadmap.md; G3 multi-screen/runtime hardening pending)
+- [x] AI-generated interfaces G0–G2 (real-model page generation closed loop, 3D workbench generation/modification, standard card composition — see docs/roadmap.md; G3 multi-screen/runtime hardening pending)
 - [ ] M3: Real-hardware porting (Raspberry Pi 4B image produced, awaiting flash acceptance; later extended to RK3566/RK3588)
 - [ ] M4: XuanJi Shu MVP + multi-screen single-state demo + OTA
 

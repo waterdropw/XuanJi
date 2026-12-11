@@ -1384,7 +1384,7 @@ try {
       DATA = (value && typeof value === 'object' && !Array.isArray(value))
         ? value : {};
     } else {
-      const segs = String(path).replace(/^\//, '').split('/')
+      const segs = String(path).replace(/^\\//, '').split('/')
         .map((seg) => seg.replace(/~1/g, '/').replace(/~0/g, '~'));
       let node = DATA;
       for (let i = 0; i < segs.length - 1; i++) {

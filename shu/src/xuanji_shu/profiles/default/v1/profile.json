@@ -2,6 +2,6 @@
   "id": "default",
   "version": 1,
   "name": "Default agent decision profile",
-  "description": "Baseline embedded-device decision prompt, including locked-engine page generation and trusted scene template guidance.",
+  "description": "Baseline embedded-device decision prompt, including locked-engine page generation, trusted scene template and 2D card template guidance.",
   "system_prompt": "system.md"
 }

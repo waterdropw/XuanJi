@@ -619,3 +619,92 @@ def test_host_page_html_locks_renderer_import_and_diag_channel():
         host_page_html(renderer_import_url(1), probe_label="bad label\u0000")
     with pytest.raises(ValueError):
         host_page_html(renderer_import_url(1), probe_label="x" * 65)
+
+
+def test_a2ui_theme_artifact_is_anchored_and_pure_css():
+    """Design Token 主题制品（§8.4.1 第 1 层）：sha256 锚 + 纯 CSS 纪律。
+
+    主题是 hub-only 受信制品：模型只引用主题 id 白名单，永不产 CSS。
+    CSS 只允许注释 + :root 规则 + 自定义属性——任何 url()/@import/HTML
+    混入都意味着主题源被污染，必须在测试期暴露而不是到端侧才炸。
+    """
+    from xuanji_shu.web_runtime.a2ui.theme import (
+        THEME_CONTENT_TYPE,
+        THEME_IDS,
+        theme_artifact_id,
+        theme_artifact_ref,
+        theme_bytes,
+    )
+
+    assert THEME_IDS == frozenset({"luckin-dark"})
+    assert THEME_CONTENT_TYPE == "text/css; charset=utf-8"
+    # theme_bytes 内部重算 sha256 并比对锚，取到即通过完整性校验。
+    text = theme_bytes("luckin-dark").decode("utf-8")
+    body = re.sub(r"/\*.*?\*/", "", text, flags=re.S).strip()
+    assert body.startswith(":root {") and body.endswith("}")
+    assert not re.search(r"url\s*\(|@import|@media|@keyframes|expression\s*\(|[<>]", body)
+    # 官方默认 token 表（vendored SDK :where() 零特异性）的覆盖面：暗色
+    # scheme 固定 + 品牌主色叶子（派生色 primary-light/dark/hover 由官方
+    # color-mix 规则自动跟随）。
+    assert "color-scheme: dark" in text
+    for token in ("--a2ui-color-primary", "--a2ui-color-surface",
+                  "--a2ui-color-background", "--a2ui-color-border",
+                  "--a2ui-border-radius", "--a2ui-font-size", "--a2ui-grid-base"):
+        assert token in text, f"主题缺 {token} 覆盖"
+    # 全组件官方钩子（Card.js/Button.js 等头部注释文档化的
+    # --a2ui-<组件>-* API，CSS 变量穿透 shadow DOM）：通用主题模板的
+    # 质感层必须覆盖到每个会出现在官方示例载荷里的组件家族。
+    for hook in ("--a2ui-card-box-shadow", "--a2ui-card-padding",
+                 "--a2ui-button-border-radius", "--a2ui-button-font-weight",
+                 "--a2ui-text-color-text", "--a2ui-text-caption-color",
+                 "--a2ui-divider-border", "--a2ui-list-gap",
+                 "--a2ui-image-border-radius", "--a2ui-modal-backdrop-bg",
+                 "--a2ui-tabs-header-color-active", "--a2ui-slider-thumb-color",
+                 "--a2ui-checkbox-border-radius",
+                 "--a2ui-choicepicker-chip-background-selected",
+                 "--a2ui-textfield-color-border-focus",
+                 "--a2ui-datetimeinput-border-radius",
+                 "--a2ui-audioplayer-border-radius", "--a2ui-video-border-radius",
+                 "--a2ui-row-gap", "--a2ui-column-gap", "--a2ui-icon-color"):
+        assert hook in text, f"主题模板缺组件钩子 {hook}"
+    # 模板结构：新品牌只需改调色板槽位（§1），钩子层（§2）引用槽位而非
+    # 重复写死颜色（抽查：投影/激活态均走 var 引用）。
+    assert "var(--a2ui-color-surface)" in text
+    assert "--a2ui-modal-background: var(--a2ui-color-surface);" in text
+    # 制品 id 是安全 slug；相对版本 URL 与 renderer import 同模式。
+    assert theme_artifact_id("luckin-dark") == "a2ui-theme-luckin-dark"
+    assert re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", theme_artifact_id("luckin-dark"))
+    assert theme_artifact_ref("luckin-dark", 2) == "../a2ui-theme-luckin-dark/v2"
+    with pytest.raises(ValueError):
+        theme_bytes("raw-html")
+    with pytest.raises(ValueError):
+        theme_artifact_ref("luckin-dark", 0)
+
+
+def test_host_page_html_theme_injection_is_versioned_and_defensive():
+    """host 页主题注入：版本化 URL 校验 + 首屏前就位 + 失败降级留痕。"""
+    from xuanji_shu.a2ui_host import host_page_html, renderer_import_url
+    from xuanji_shu.web_runtime.a2ui.theme import theme_artifact_ref
+
+    themed = host_page_html(renderer_import_url(1),
+                            theme_href=theme_artifact_ref("luckin-dark", 1))
+    assert '"../a2ui-theme-luckin-dark/v1"' in themed
+    # 页面基底也走 token：无主题回退白底，挂暗色主题后整页随主题基底走。
+    assert "var(--a2ui-color-background, #ffffff)" in themed
+    # applyTheme 在渲染器 import 之前 await（首屏即主题观感）；fetch 失败
+    # 经白名单 marker 留痕并降级默认主题，业务渲染不阻断。
+    assert "await applyTheme();" in themed
+    assert "XUANJI_A2UI_PAGE_ERROR:theme" in themed
+    script = themed.split('<script type="module">')[1].split("</script>")[0]
+    assert "\r" not in script, "页面脚本含裸 CR（Python 模板吞了 JS 转义）"
+    # 不挂主题：占位符烧成 null，不发 fetch、无残留模板标记。
+    plain = host_page_html(renderer_import_url(1))
+    assert "const THEME_HREF = null;" in plain
+    assert "__THEME_HREF__" not in plain
+    # 主题引用与渲染器 import 同纪律：只接受本枢制品路由的版本化 URL。
+    with pytest.raises(ValueError):
+        host_page_html(renderer_import_url(1),
+                       theme_href="https://evil.example.com/theme.css")
+    with pytest.raises(ValueError):
+        host_page_html(renderer_import_url(1),
+                       theme_href="../a2ui-theme-luckin-dark/v0")

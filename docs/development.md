@@ -236,6 +236,14 @@ SHU_DEBUGPY=5678 SHU_DEBUGPY_WAIT=1 uv run --project shu xuanji-agent
 ## 🧭 三层调试策略
 
 ```
+第 0 层：浏览器本地 e2e（无需 QEMU/显示器）
+  → scripts/browser-e2e.mjs：headless Chrome/Firefox（WebDriver BiDi，
+    零依赖）驱动受信 3D 页整条链路
+  → 内嵌编译 wire → 官方 MessageProcessor 校验 → three.js 同步层投影
+    → 拾取/爆炸 → updateDataModel 实时投影，全靠 console 标记断言
+  → 设备侧 e2e（make e2e-shu）之前的第一道门禁，避免把迭代时间
+    浪费在 QEMU 排障上
+
 第 1 层：页面/应用开发
   → 桌面浏览器 + WebKitGTK MiniBrowser，迭代速度最快
   → UI 协议、交互、动画全部在这层完成
@@ -247,6 +255,23 @@ SHU_DEBUGPY=5678 SHU_DEBUGPY_WAIT=1 uv run --project shu xuanji-agent
 第 3 层：真机验收（RK3568 开发板）
   → 硬解/DMABuf、性能预算、触控、功耗、长跑稳定性
 ```
+
+**浏览器本地 e2e 用法**（第 0 层，无显示器环境可用）：
+
+```bash
+# 默认 Firefox（snap 版，需本机 mesa 软件 GL）；
+# 推荐 chrome-headless-shell（自带 SwiftShader 软件 WebGL，无显示器可用）：
+#   npx @puppeteer/browsers install chrome-headless-shell@stable --path ~/.cache/xuanji-browser-e2e/browsers
+BROWSER_E2E_CHROME=<chrome-headless-shell 路径> node scripts/browser-e2e.mjs
+```
+
+脚本自动：构建 DEFAULT_SPEC 页面制品 + vendored engine/renderer →
+`127.0.0.1` 静态服务 → BiDi 会话断言（`XUANJI_PAGE_READY` /
+`XUANJI_A2UI_ERRORS:0` / `XUANJI_PART` 投影 / 合成 pointer 拾取 /
+爆炸切换 / `updateDataModel` 注入后面板文本投影），失败时打印全部
+页面 console 便于排障。Snap Firefox 注意事项：不认 `--profile <路径>`
+（DBus remote 误判秒退），必须 `-P <命名 profile>`；看不到 `/tmp`，
+工作目录固定在 `$HOME/.cache`。
 
 **分工原则：逻辑正确性在模拟器上穷尽，物理真实性在真机上验收。** 前端团队和系统团队可以在第 1、2 层完全并行开发，不用抢开发板——这是"Web 页面即桌面"架构的附带红利：UI 协议的迭代不依赖任何硬件。
 

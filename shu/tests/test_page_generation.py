@@ -26,7 +26,7 @@ from xuanji_shu.model_provider import (
     AnthropicProvider,
     OpenAICompatibleProvider,
 )
-from xuanji_shu.web_runtime import threejs
+from xuanji_shu.web_runtime import card_template, threejs
 from xuanji_shu.web_runtime.threejs import scene_template
 
 PAGE_HTML = (
@@ -499,6 +499,181 @@ async def test_scene_spec_without_publisher_stays_text():
     await provider.aclose()
 
 
+# -- 2D 卡片模板：数据型 card_spec → 受信卡片页面 ------------------------------
+
+def card_spec_mock(published: list | None = None,
+                   envelopes: list | None = None,
+                   card=None, page_draft=None,
+                   engine_status: int = 200) -> httpx.MockTransport:
+    """卡片路由 double：引擎发布可失败，卡片不依赖引擎。"""
+    publish = publish_handler(published)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/artifacts":
+            payload = json.loads(request.content)
+            if (payload["artifact_id"] == threejs.ENGINE_ARTIFACT_ID
+                    and engine_status != 200):
+                return httpx.Response(engine_status, text="engine down")
+            return publish(request)
+        envelope = user_envelope(request)
+        if envelopes is not None:
+            envelopes.append(envelope)
+        extra = {}
+        if card is not None:
+            extra["card_spec"] = card
+        if page_draft is not None:
+            extra["page_draft"] = page_draft
+        return httpx.Response(200, json={"content": [{
+            "type": "tool_use", "id": "t1", "name": "emit_decision",
+            "input": decision_payload(envelope, **extra),
+        }]})
+    return httpx.MockTransport(handler)
+
+
+def flight_card_spec() -> dict:
+    template = card_template.get_template("flight-boarding-card")
+    return {"template": template.name,
+            "data": copy.deepcopy(template.example_spec)}
+
+
+@pytest.mark.asyncio
+async def test_card_spec_is_published_as_trusted_card_page(caplog):
+    published: list[httpx.Request] = []
+    envelopes: list[dict] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=card_spec_mock(published, envelopes, flight_card_spec()),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    with caplog.at_level(logging.INFO, logger="xuanji_shu.model_provider"):
+        decision = await provider.decide(
+            make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    # envelope 携带 2D 卡片模板目录（与 3D 场景模板同场下发）
+    catalog = envelopes[0]["card_template"]["templates"]
+    assert [entry["name"] for entry in catalog] == [
+        "coffee-order-card", "flight-boarding-card",
+        "package-tracking-card", "hotel-booking-card"]
+    assert all("spec_schema" in entry and "example_spec" in entry
+               for entry in catalog)
+    # 页面制品由受信卡片模板静态渲染：模板标识 + 诊断 marker + 数据烤入
+    (page,) = artifact_requests(published, "page-")
+    assert page["artifact_id"] == "page-r1"
+    assert "flight-boarding-card:v1" in page["content"]
+    assert "XUANJI_PAGE_READY" in page["content"]
+    assert "MU5101" in page["content"]
+    assert "await import(" not in page["content"]
+    assert decision.artifact_request is not None
+    assert decision.artifact_request.artifact.artifact_id == "page-r1"
+    assert "card_spec" not in decision.model_dump()
+    assert '"page_kind": "card"' in "".join(
+        record.getMessage() for record in caplog.records)
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_card_spec_publishes_even_when_engine_is_down():
+    """卡片零 JS、不依赖引擎制品：引擎发布失败不阻断卡片路由。"""
+    published: list[httpx.Request] = []
+    envelopes: list[dict] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=card_spec_mock(published, envelopes, flight_card_spec(),
+                                 engine_status=500),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    decision = await provider.decide(
+        make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    assert artifact_requests(published, "threejs-engine") == []
+    assert "page_template" not in envelopes[0]
+    assert "card_template" in envelopes[0]
+    (page,) = artifact_requests(published, "page-")
+    assert "flight-boarding-card:v1" in page["content"]
+    assert decision.artifact_request is not None
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unknown_card_template_falls_back_to_page_draft(caplog):
+    published: list[httpx.Request] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=card_spec_mock(
+            published, card={"template": "hacker-card", "data": {}},
+            page_draft={"title": "回退", "html": PAGE_HTML}),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    with caplog.at_level(logging.INFO, logger="xuanji_shu.model_provider"):
+        decision = await provider.decide(
+            make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    (page,) = artifact_requests(published, "page-")
+    assert page["content"] == PAGE_HTML
+    assert decision.artifact_request is not None
+    assert '"page_kind": "html"' in "".join(
+        record.getMessage() for record in caplog.records)
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_invalid_card_data_falls_back_to_page_draft():
+    published: list[httpx.Request] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=card_spec_mock(
+            published, card={"template": "flight-boarding-card",
+                             "data": {"route": {}}},
+            page_draft={"title": "回退", "html": PAGE_HTML}),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    decision = await provider.decide(
+        make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    (page,) = artifact_requests(published, "page-")
+    assert page["content"] == PAGE_HTML
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_card_template_envelope_absent_without_render_tool():
+    """未授权 page.render：不下发模板目录，card_spec 直接丢弃。"""
+    published: list[httpx.Request] = []
+    envelopes: list[dict] = []
+    provider = AnthropicProvider(
+        auth_token="t",
+        transport=card_spec_mock(published, envelopes, flight_card_spec()),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    decision = await provider.decide(make_request())
+    assert "card_template" not in envelopes[0]
+    assert decision.artifact_request is None
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_openai_card_spec_is_published_as_trusted_card_page():
+    """OpenAI 兼容端点走同一卡片路由。"""
+    published: list[httpx.Request] = []
+    publish = publish_handler(published)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/artifacts":
+            return publish(request)
+        envelope = user_envelope(request)
+        return httpx.Response(200, json={"choices": [{"message": {
+            "content": json.dumps(decision_payload(
+                envelope, card_spec=flight_card_spec()))}}]})
+
+    provider = OpenAICompatibleProvider(
+        api_key="k", transport=httpx.MockTransport(handler),
+        publish_base_url="http://127.0.0.1:8000",
+    )
+    decision = await provider.decide(
+        make_request(allowed_tools=[PAGE_RENDER_TOOL]))
+    (page,) = artifact_requests(published, "page-")
+    assert "flight-boarding-card:v1" in page["content"]
+    assert decision.artifact_request is not None
+    assert "card_spec" not in decision.model_dump()
+    await provider.aclose()
+
+
 # -- 离线页面命令：无模型全链路验证素材 ---------------------------------------
 
 @pytest.mark.asyncio
@@ -545,6 +720,91 @@ async def test_offline_page_command_publish_failure_degrades(tmp_path):
     decision = await runtime.decide(make_request("来一个三维演示"))
     assert decision.artifact_request is None
     assert decision.message == "来一个三维演示"
+    await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_offline_card_command_publishes_trusted_card(tmp_path):
+    """离线卡片命令发布受信卡片模板 + 参考数据；零引擎依赖、幂等发布。"""
+    store = ArtifactStore(tmp_path / "artifacts")
+    shu_app = create_shu_app(
+        artifact_store=store, artifact_base_url="http://testserver"
+    )
+    publisher = ArtifactPublisher(
+        "http://testserver", transport=httpx.ASGITransport(app=shu_app)
+    )
+    runtime = AgentRuntime(provider=None, publisher=publisher)
+    decision = await runtime.decide(make_request("帮我生成一张登机牌"))
+    assert decision.artifact_request is not None
+    ref = decision.artifact_request.artifact
+    assert ref.artifact_id == "flight-boarding-card"
+    resolved = store.resolve(ref.artifact_id, ref.version,
+                             expected_integrity=ref.integrity)
+    content = resolved["content"].decode("utf-8")
+    assert "flight-boarding-card:v1" in content
+    assert "MU5101" in content
+    assert "XUANJI_PAGE_READY" in content
+    assert "import(" not in content
+    # 卡片零 JS：不需要引擎/渲染器制品（与模型 card_spec 路径同语义）
+    assert store.latest("threejs-engine") is None
+    # 内容固定 → 幂等发布：同一构建版本稳定
+    again = await runtime.decide(make_request("再来一张登机牌"))
+    assert again.artifact_request.artifact.version == ref.version
+    await runtime.aclose()
+
+
+@pytest.mark.parametrize("text,artifact_id", [
+    ("来一杯咖啡订单卡", "coffee-order-card"),
+    ("我的快递跟踪", "package-tracking-card"),
+    ("订一个酒店预订卡", "hotel-booking-card"),
+])
+@pytest.mark.asyncio
+async def test_offline_card_command_selects_template_by_domain(
+        text, artifact_id, tmp_path):
+    """按请求域选择对应模板：与 agent 的 card_spec.template 同一注册表。"""
+    store = ArtifactStore(tmp_path / "artifacts")
+    shu_app = create_shu_app(
+        artifact_store=store, artifact_base_url="http://testserver")
+    publisher = ArtifactPublisher(
+        "http://testserver", transport=httpx.ASGITransport(app=shu_app))
+    runtime = AgentRuntime(provider=None, publisher=publisher)
+    decision = await runtime.decide(make_request(text))
+    assert decision.artifact_request is not None
+    assert decision.artifact_request.artifact.artifact_id == artifact_id
+    assert decision.message == "领域卡片上屏成功（受信模板）"
+    await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_offline_card_command_without_publisher_stays_text():
+    runtime = AgentRuntime(provider=None)
+    decision = await runtime.decide(make_request("生成一张登机牌"))
+    assert decision.artifact_request is None
+    assert decision.message == "生成一张登机牌"
+    await runtime.aclose()
+
+
+@pytest.mark.asyncio
+async def test_offline_card_command_provenance_records_card(tmp_path):
+    """离线卡片发布的 provenance：generator=offline、契约指向卡片模板。"""
+    store = ArtifactStore(tmp_path / "artifacts")
+    shu_app = create_shu_app(
+        artifact_store=store, artifact_base_url="http://testserver")
+    publisher = ArtifactPublisher(
+        "http://testserver", transport=httpx.ASGITransport(app=shu_app))
+    prov_path = tmp_path / "provenance.jsonl"
+    runtime = AgentRuntime(provider=None, publisher=publisher,
+                           provenance_log=prov_path)
+    await runtime.decide(make_request("来一张咖啡订单卡"))
+    records = [json.loads(line)
+               for line in prov_path.read_text(encoding="utf-8").splitlines()]
+    cards = [r for r in records if r.get("page_kind") == "card"]
+    assert len(cards) == 1
+    record = cards[0]
+    assert record["outcome"] == "published"
+    assert record["generator"] == "offline"
+    assert record["model"] is None
+    assert record["contract"]["template"] == "coffee-order-card:1"
     await runtime.aclose()
 
 

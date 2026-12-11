@@ -1,0 +1,139 @@
+/*
+ * 璇玑 · A2UI host 直渲页 Design Token 主题模板（hub-only 受信制品）。
+ *
+ * 代码证据（docs-local/page-architecture-mechanisms.md §8.4.1）：vendored
+ * SDK 0.17.0 的官方默认主题是一组 CSS 自定义属性（:where() 零特异性，
+ * 见 @a2ui/web_core/.../styles/default.js），且官方每个 basic catalog
+ * 组件都暴露文档化的 --a2ui-<组件>-* 覆写钩子（Card.js/Button.js 等
+ * 头部注释，CSS 变量天然穿透 shadow DOM）。本模板覆盖两层：
+ *
+ *   §1 调色板槽位 —— 官方默认 token 表的全量叶子 + 形状/排版/密度。
+ *      【新品牌主题只需要改这一节】。
+ *   §2 组件级官方钩子 —— 对全部 18 个 basic catalog 组件的质感统一
+ *      （投影/字重/圆角/配色），任何官方示例载荷无需改动即套用。
+ *
+ * 纪律：纯 CSS 自定义属性（无 url/@import/@keyframes/HTML/JS），sha256
+ * 锚定在 web_runtime/a2ui/theme.py；模型只引用主题 id，永不产 CSS。
+ */
+
+:root {
+  /* ═══ §1 调色板槽位（官方 token 表全量叶子）═══ */
+
+  /* 官方默认主题跟随系统 color-scheme；暗色主题显式固定为 dark，
+     使未被覆盖的 light-dark() 派生 token 全部落到暗色分支。 */
+  color-scheme: dark;
+
+  /* 基底与卡片 */
+  --a2ui-color-background: #0f1420;
+  --a2ui-color-on-background: #e9e7e2;
+  --a2ui-color-surface: #1a2233;
+  --a2ui-color-on-surface: #e9e7e2;
+
+  /* 品牌主色（瑞幸蓝）；primary-light/dark/hover 由官方
+     color-mix(in oklab, ...) 规则自动派生，勿在此重复覆盖。 */
+  --a2ui-color-primary: #2f6bff;
+  --a2ui-color-on-primary: #ffffff;
+
+  /* 次级面（次按钮、芯片底色） */
+  --a2ui-color-secondary: #242f47;
+  --a2ui-color-on-secondary: #e9e7e2;
+
+  /* 边框与输入 */
+  --a2ui-color-border: #2c3750;
+  --a2ui-color-input: #222c42;
+  --a2ui-color-on-input: #e9e7e2;
+
+  /* 形状 / 密度 / 排版 */
+  --a2ui-border-radius: 0.875rem;
+  --a2ui-grid-base: 0.5rem;
+  --a2ui-font-size: 1rem;
+  --a2ui-font-scale: 1.15;
+  --a2ui-line-height-body: 1.5;
+  --a2ui-line-height-headings: 1.25;
+  /* 字体槽位：端侧字体有限，inherit 最稳；品牌可替换为自有栈。 */
+  --a2ui-font-family-title: inherit;
+  --a2ui-font-family-monospace: monospace;
+
+  /* ═══ §2 组件级官方钩子（全组件质感统一）═══ */
+
+  /* Card：暗色卡片的主承载体——投影代替边框表达层级 */
+  --a2ui-card-background: var(--a2ui-color-surface);
+  --a2ui-card-border: 1px solid var(--a2ui-color-border);
+  --a2ui-card-border-radius: var(--a2ui-border-radius);
+  --a2ui-card-box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  --a2ui-card-padding: var(--a2ui-spacing-l);
+  --a2ui-card-margin: var(--a2ui-spacing-m);
+
+  /* Button：主按钮品牌色、次按钮芯片化 */
+  --a2ui-button-background: var(--a2ui-color-secondary);
+  --a2ui-button-border: 1px solid transparent;
+  --a2ui-button-border-radius: calc(var(--a2ui-border-radius) + 0.125rem);
+  --a2ui-button-box-shadow: none;
+  --a2ui-button-font-weight: 600;
+
+  /* Text：标题继承标题字体，正文/说明文字品牌化弱化 */
+  --a2ui-text-color-text: var(--a2ui-color-on-surface);
+  --a2ui-text-caption-color: #8ea0c2;
+  --a2ui-text-a-color: var(--a2ui-color-primary-light);
+  --a2ui-text-a-font-weight: 600;
+  --a2ui-label-font-size: var(--a2ui-font-size-s);
+  --a2ui-label-font-weight: 500;
+
+  /* Divider：暗色分隔线 */
+  --a2ui-divider-border: 1px solid var(--a2ui-color-border);
+
+  /* List：列表节奏交给 spacing 标度 */
+  --a2ui-list-gap: var(--a2ui-spacing-s);
+  --a2ui-list-padding: 0;
+
+  /* Image：统一圆角（头像/特写尺寸按需覆盖） */
+  --a2ui-image-border-radius: var(--a2ui-border-radius);
+
+  /* Modal：暗色浮层 */
+  --a2ui-modal-background: var(--a2ui-color-surface);
+  --a2ui-modal-backdrop-bg: rgba(4, 8, 18, 0.72);
+  --a2ui-modal-border-radius: calc(var(--a2ui-border-radius) + 0.25rem);
+  --a2ui-modal-box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
+  --a2ui-modal-padding: var(--a2ui-spacing-l);
+
+  /* Tabs：头部融入卡片，激活态走品牌主色 */
+  --a2ui-tabs-header-background: transparent;
+  --a2ui-tabs-header-background-active: var(--a2ui-color-secondary);
+  --a2ui-tabs-header-color: var(--a2ui-text-caption-color);
+  --a2ui-tabs-header-color-active: var(--a2ui-color-on-surface);
+  --a2ui-tabs-border: 1px solid var(--a2ui-color-border);
+  --a2ui-tabs-content-padding: var(--a2ui-spacing-m);
+
+  /* Slider：品牌色轨道与滑块 */
+  --a2ui-slider-track-color: var(--a2ui-color-secondary);
+  --a2ui-slider-thumb-color: var(--a2ui-color-primary);
+
+  /* CheckBox / ChoicePicker：芯片化选项 */
+  --a2ui-checkbox-background: var(--a2ui-color-secondary);
+  --a2ui-checkbox-border: 1px solid var(--a2ui-color-border);
+  --a2ui-checkbox-border-radius: calc(var(--a2ui-border-radius) / 2);
+  --a2ui-choicepicker-chip-background: var(--a2ui-color-secondary);
+  --a2ui-choicepicker-chip-background-selected: var(--a2ui-color-primary);
+  --a2ui-choicepicker-chip-border: 1px solid transparent;
+  --a2ui-choicepicker-chip-border-radius: calc(var(--a2ui-border-radius) + 0.125rem);
+
+  /* TextField / DateTimeInput：输入面 */
+  --a2ui-textfield-border: 1px solid var(--a2ui-color-border);
+  --a2ui-textfield-border-radius: var(--a2ui-border-radius);
+  --a2ui-textfield-color-border-focus: var(--a2ui-color-primary);
+  --a2ui-textfield-padding: var(--a2ui-spacing-s) var(--a2ui-spacing-m);
+  --a2ui-datetimeinput-background: var(--a2ui-color-input);
+  --a2ui-datetimeinput-border: 1px solid var(--a2ui-color-border);
+  --a2ui-datetimeinput-border-radius: var(--a2ui-border-radius);
+  --a2ui-datetimeinput-color: var(--a2ui-color-on-input);
+
+  /* AudioPlayer / Video：媒体面圆角 */
+  --a2ui-audioplayer-background: var(--a2ui-color-secondary);
+  --a2ui-audioplayer-border-radius: var(--a2ui-border-radius);
+  --a2ui-video-border-radius: var(--a2ui-border-radius);
+
+  /* Row / Column / Icon：布局密度与图标色 */
+  --a2ui-row-gap: var(--a2ui-spacing-s);
+  --a2ui-column-gap: var(--a2ui-spacing-s);
+  --a2ui-icon-color: var(--a2ui-color-primary-light);
+}

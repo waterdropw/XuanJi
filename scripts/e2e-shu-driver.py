@@ -66,6 +66,14 @@ WORKBENCH_MODIFY_REQUEST = os.environ.get("SHU_WORKBENCH_MODIFY_REQUEST", (
     "生成同一能量核心分析工作台的展开视图：部件按爆炸布局分离，异常部件"
     "用醒目红色标注；保留部件点击高亮、联动面板（属性/曲线/时间线）、"
     "拖动旋转与滚轮/双指缩放；空闲时画面静止"))
+# G3 acceptance: one QEMU, request a domain card -> trusted 2D card template
+# page (zero JS, no engine) -> PageView.
+CARD_GEN = os.environ.get("SHU_PAGE_CARD_GEN", "0") == "1"
+CARD_REQUEST = os.environ.get("SHU_PAGE_CARD_REQUEST", (
+    # 文案含"订单卡"：离线运行（SHU_AGENT_REQUIRED=0）按域关键词命中
+    # 咖啡订单卡命令；真实模型模式下 agent 依此选择 coffee-order-card。
+    "帮我生成一张咖啡订单卡：Sunrise Coffee，燕麦拿铁和可颂两个品项，"
+    "含小计/税/总计，购买与加入购物车两个动作"))
 GUEST_DIAGNOSTICS = os.environ.get(
     "SHU_GUEST_DIAGNOSTICS_PATH", "/run/xuanji/diagnostics.json")
 # 受信场景模板的标记经壳中继写入诊断文件（Cog/WPE 下 iframe console
@@ -658,9 +666,16 @@ A2UI_FIXTURES = [
     "restaurant_two_column_list_v1_0.json",
 ]
 # A2UI 官方首页画廊（docs/assets/a2ui_gallery_examples.png）的典型组合：
-# Coffee Order 点单卡 / Flight Status 航班卡。纯本地组件（Card/Row/Column/
-# Divider/Text/Button），无外链图片依赖；SDK 直渲截图作为 Showcase 实拍。
-A2UI_GALLERY_FIXTURES = ["coffee_order_v1_0", "flight_status_v1_0"]
+# Coffee Order 点单卡 / Flight Status 航班卡 + 官方 eval 标准载荷（订餐
+# 单列/双列列表，覆盖 List/Divider/Icon/Image 等更多组件形态）。全部在
+# 主题化 card 页直渲：验证 Design Token 主题模板对任意官方示例的广适
+# 性；无外链图片依赖；SDK 直渲截图作为 Showcase 实拍。
+A2UI_GALLERY_FIXTURES = [
+    "coffee_order_v1_0",
+    "flight_status_v1_0",
+    "restaurant_single_column_list_v1_0",
+    "restaurant_two_column_list_v1_0",
+]
 
 
 def a2ui(components, data_model=None):
@@ -2617,6 +2632,7 @@ def a2ui_sdk_case(devices):
         peer_view = view(peer)
         peer_shot = peer.rendered(peer_view, "a2ui-sdk-peer")
     a2ui_mod = source_package_module("web_runtime/a2ui/__init__.py", "e2e_a2ui_mod")
+    theme_mod = source_package_module("web_runtime/a2ui/theme.py", "e2e_a2ui_theme")
     host_mod = source_package_module("a2ui_host.py", "e2e_a2ui_host")
     renderer_path = (ROOT / "shu" / "src" / "xuanji_shu" / "web_runtime" / "a2ui"
                      / "renderer.esm.min.js")
@@ -2630,6 +2646,17 @@ def a2ui_sdk_case(devices):
         "content_type": a2ui_mod.RENDERER_CONTENT_TYPE})
     require({"artifact_id", "version"} <= renderer.keys(),
             f"renderer artifact publish returned no usable reference: {renderer}")
+    # Design Token 主题制品（§8.4.1 第 1 层）：hub-only，sha256 锚定，发布
+    # 后画廊 card 页按精确版本 URL fetch 注入；booking/Scene3D 全屏页不挂
+    # 主题（官方默认观感是交互闭环的基线，不受本次变更影响）。
+    theme_name = "luckin-dark"
+    theme_bytes_ = theme_mod.theme_bytes(theme_name)
+    theme = http("POST", "/v1/artifacts", {
+        "artifact_id": theme_mod.theme_artifact_id(theme_name),
+        "content": theme_bytes_.decode("utf-8"),
+        "content_type": theme_mod.THEME_CONTENT_TYPE})
+    require({"artifact_id", "version"} <= theme.keys(),
+            f"theme artifact publish returned no usable reference: {theme}")
     page = http("POST", "/v1/artifacts", {
         "artifact_id": "page-a2ui-host",
         "content": host_mod.host_page_html(
@@ -2641,7 +2668,9 @@ def a2ui_sdk_case(devices):
         "artifact_id": "page-a2ui-host-card",
         "content": host_mod.host_page_html(
             f"../{a2ui_mod.RENDERER_ARTIFACT_ID}/v{renderer['version']}",
-            probe_label="Book Now", card_max_width=640)})
+            probe_label="Book Now", card_max_width=640,
+            theme_href=theme_mod.theme_artifact_ref(
+                theme_name, theme["version"]))})
     card_src = (f"http://10.0.2.2:8000/artifacts/{card_page['artifact_id']}"
                 f"/v{card_page['version']}")
     src = (f"http://10.0.2.2:8000/artifacts/{page['artifact_id']}"
@@ -2784,7 +2813,12 @@ def a2ui_sdk_case(devices):
     scene_artifact = http("POST", "/v1/artifacts", {
         "artifact_id": "scene-template-sdk",
         "content": scene.build_scene_page_html(
-            f"../{threejs.ENGINE_ARTIFACT_ID}/v{engine3d['version']}", None)})
+            f"../{threejs.ENGINE_ARTIFACT_ID}/v{engine3d['version']}",
+            # Slice C 协议统一：scene 页内嵌编译 wire，经官方渲染器制品
+            # MessageProcessor 投影——renderer_import 必传（与 agent_runtime
+            # 同语义），本用例上文已发布 a2ui-renderer，直接引用版本。
+            f"../{a2ui_mod.RENDERER_ARTIFACT_ID}/v{renderer['version']}",
+            None)})
     scene_src = (f"http://10.0.2.2:8000/artifacts/{scene_artifact['artifact_id']}"
                  f"/v{scene_artifact['version']}")
     # 新加载的 host 页是全新官方 MessageProcessor 实例：必须先推
@@ -2852,6 +2886,40 @@ def a2ui_sdk_case(devices):
     ok("official A2UI payload rendered by the vendored SDK renderer "
        f"(errors=0, Book Now tapped, {shot['path']})" +
        (f"; peer isolated ({peer.name})" if peer is not None else ""))
+
+
+def coffee_card_case(devices):
+    """受信 2D 领域模板样板间（§8.4.1 第 3 层）：data-only spec → 品牌级页面。
+
+    与 SDK 直渲画廊同一数据（官方 coffee_order）：模型侧只产 spec，
+    hub 校验后静态渲染进受信模板制品——布局/装饰/版式全部由模板保证，
+    观感确定性 100%。与第 1 层 token 主题版的对比即本用例截图的定位。
+    """
+    print("=== trusted 2D card template: data-only spec → branded page ===",
+          flush=True)
+    device = devices[0]
+    card_mod = source_module(
+        "shu/src/xuanji_shu/web_runtime/card_template.py", "e2e_card_template")
+    page = http("POST", "/v1/artifacts", {
+        "artifact_id": "page-coffee-card-template",
+        "content": card_mod.build_card_page_html(card_mod.DEFAULT_SPEC)})
+    require({"artifact_id", "version"} <= page.keys(),
+            f"card page artifact publish returned no usable reference: {page}")
+    src = (f"http://10.0.2.2:8000/artifacts/{page['artifact_id']}"
+           f"/v{page['version']}")
+    before = device.qmp.shot("coffee-card-before")
+    cursor = device.guest()["marker_seq"]
+    message = device.present(
+        "咖啡订单卡 · 受信模板", session=f"s-coffee-card-{device.name}",
+        ui=a2ui([{"id": "page",
+                  "component": {"type": "PageView", "src": src}}]))
+    wait_for("coffee card page ready",
+             lambda: [item["marker"] for item in device.page_markers_since(cursor)],
+             lambda ms: "XUANJI_PAGE_READY" in ms)
+    shot = device.rendered(message, "coffee-card-template", different=before)
+    REPORT["coffee_card"] = {"page_artifact": page, "src": src,
+                             "screenshot": shot["path"]}
+    ok(f"trusted coffee order card rendered from data-only spec ({shot['path']})")
 
 
 def three_case(devices):
@@ -2968,33 +3036,37 @@ def page_generation_round(device, request, label, interactions=False):
     page_path = urllib.parse.urlsplit(src).path or "/"
     wait_for_log_text(ARTIFACTS / "shu.log", f"GET {page_path} HTTP/",
                       f"{label}: guest fetched generated page")
-    # 制品契约：真实模型页面必须引用锁定引擎（校验制品原文，而不是依赖
-    # 访问日志的时序——引擎 import 发生在页面解析之后，且可能命中 WebKit
-    # 缓存而不产生新的 GET）。
+    # 制品契约：3D 页面必须引用锁定引擎；2D 卡片零 JS、不允许引擎引用
+    # （校验制品原文，而不是依赖访问日志的时序——引擎 import 发生在页面
+    # 解析之后，且可能命中 WebKit 缓存而不产生新的 GET）。
     with urllib.request.urlopen(f"http://127.0.0.1:8000{page_path}",
                                 timeout=10) as response:
         require(response.status == 200,
                 f"{label}: generated page artifact is not served")
         page_html = response.read(2 << 20)
+    card_template_referenced = b"-card:v" in page_html
     engine_referenced = (b"../threejs-engine/v" in page_html
                          or b"/threejs-engine/v" in page_html)
     if AGENT_REQUIRED == "1":
-        require(engine_referenced,
-                f"{label}: generated page does not import the locked engine")
+        require(engine_referenced or card_template_referenced,
+                f"{label}: generated page is neither engine-backed nor a "
+                f"trusted card-template artifact")
     engine_fetched = False
-    try:
-        wait_for_log_text(ARTIFACTS / "shu.log", "/artifacts/threejs-engine/v",
-                          f"{label}: guest fetched locked engine", timeout=10)
-        engine_fetched = True
-    except TimeoutError:
-        # 命中端侧 WebKit 缓存也视为已加载（版本化 URL、内容寻址）。
-        engine_fetched = False
+    if not card_template_referenced:
+        try:
+            wait_for_log_text(ARTIFACTS / "shu.log", "/artifacts/threejs-engine/v",
+                              f"{label}: guest fetched locked engine", timeout=10)
+            engine_fetched = True
+        except TimeoutError:
+            # 命中端侧 WebKit 缓存也视为已加载（版本化 URL、内容寻址）。
+            engine_fetched = False
     # 证据分级：受信场景模板是确定性页面（空闲像素稳定），维持稳定帧
     # 门槛；任意模型全代码页不假设像素稳定——colorful + 拖动变化帧证据。
     # console 标记（XUANJI_PAGE_ANIMATED/PAGE_READY）仅归档诊断，不承载
     # 证据语义。
     scene_template_referenced = b"xuanji-scene-template:" in page_html
-    animated = not scene_template_referenced
+    # 卡片零 JS、像素稳定：与受信场景模板同一稳定帧门槛。
+    animated = not (scene_template_referenced or card_template_referenced)
     # 归档本轮 console 标记，便于排查页面自报行为。
     try:
         (ARTIFACTS / f"{device.name}-{label}-markers.txt").write_text(
@@ -3022,10 +3094,12 @@ def page_generation_round(device, request, label, interactions=False):
         interaction_evidence = {"required": False, "verified": False,
                                 "reason": "not_requested"}
         current = shot
-    # Drag against the frame immediately before it: prior pick/explode changes
-    # must not masquerade as drag evidence.
-    dragged, drag_from, drag_to = drag_until_changed(
-        device, current, width, height, label, stable=not animated)
+    # 卡片没有指针契约（零 JS）：拖动不改变画面是预期，跳过拖动证据。
+    if card_template_referenced:
+        dragged, drag_from, drag_to = current, None, None
+    else:
+        dragged, drag_from, drag_to = drag_until_changed(
+            device, current, width, height, label, stable=not animated)
     evidence = fresh_model_page_evidence(offsets)
     if AGENT_REQUIRED == "1":
         require(evidence is not None,
@@ -3036,6 +3110,7 @@ def page_generation_round(device, request, label, interactions=False):
         "artifact_fetched": True, "engine_referenced": engine_referenced,
         "engine_fetched": engine_fetched,
         "scene_template_referenced": scene_template_referenced,
+        "card_template_referenced": card_template_referenced,
         "animated": animated,
         "page_kind": (evidence or {}).get("page_kind"),
         "generation_seconds": round(generation_seconds, 3),
@@ -3155,6 +3230,30 @@ def baseline(devices):
     ok("baseline JSON: native boot timing, guest RSS, /proc CPU ticks/busy%, memory, TCG operation timings")
 
 
+def card_generation_case(device):
+    """G3 门槛：请求域卡片 → 受信 2D 卡片模板页面（零引擎）→ PageView 上屏。
+
+    卡片页零 JS、观感确定性：不上屏拖动证据，但要求页面制品是卡片模板
+    原文（``<name>:v<version>`` 标识）且稳定帧门槛成立；真实模型模式下
+    额外要求 provenance ``page_kind == "card"``。
+    """
+    print("=== G3 card generation: request -> card_spec -> trusted card page ===",
+          flush=True)
+    result = page_generation_round(device, CARD_REQUEST, "cardgen")
+    require(result["card_template_referenced"],
+            "cardgen: generated page is not a trusted card-template artifact")
+    require(not result["engine_referenced"],
+            "cardgen: card page must not import the locked engine")
+    if AGENT_REQUIRED == "1":
+        require(result["page_kind"] == "card",
+                "cardgen: model did not generate through a card template")
+    REPORT["card_gen"] = result
+    ok(f"trusted card template rendered via artifact+PageView "
+       f"({result['screenshot']}, colorful={result['colorful_pixel_ratio']}, "
+       f"generation={result['generation_seconds']}s, "
+       f"model={result['model_label']})")
+
+
 def main():
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     relay = None
@@ -3174,7 +3273,7 @@ def main():
                          lambda state: state.get("status") == "ok", timeout=30)
                 require(not rows("SELECT device_id FROM devices"), "e2e requires its own fresh host DB")
                 single = (THREE_ONLY or PAGE_GEN_ONLY or WORKBENCH_GEN
-                          or SINGLE_ONLY or A2UI_SDK_ONLY)
+                          or CARD_GEN or SINGLE_ONLY or A2UI_SDK_ONLY)
                 devices = [Device(index, directory)
                            for index in range(1 if single else 2)]
                 require(AGENT_REQUIRED in {"0", "1"}, "SHU_AGENT_REQUIRED must be 0 or 1")
@@ -3198,9 +3297,14 @@ def main():
                 elif A2UI_SDK_ONLY:
                     # 单 QEMU：仅 A2UI SDK 直渲 + Scene3D 宿主组件链路。
                     a2ui_sdk_case(devices)
+                    # 受信 2D 卡片模板样板间（§8.4.1 第 3 层首个模板）。
+                    coffee_card_case(devices)
                 elif WORKBENCH_GEN:
                     # G2 gate: generate a workbench, then modify it.
                     workbench_generation_case(devices[0])
+                elif CARD_GEN:
+                    # G3 gate: request a domain card -> trusted card template page.
+                    card_generation_case(devices[0])
                 elif SINGLE_ONLY:
                     # 单 QEMU 完整链路：一台设备跑尽链路主干，含 A2UI 官方载荷。
                     for device in devices:

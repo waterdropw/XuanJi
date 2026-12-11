@@ -19,6 +19,12 @@
 #   SHU_QEMU_GL=0      设备侧关闭 virgl/GL（默认开启，与验收同路径）
 #   SHU_QEMU_VNC=1     设备屏 VNC（仅非 GL 模式，vnc://127.0.0.1:5900）
 #   SHU_DB=路径        demo 数据库位置（默认 output/demo/shu.db，跨次运行持久）
+#   SHU_DEMO_HUB_PORT=N    枢端口（默认 8000；与 e2e 冲突时可用 8088 等）
+#   SHU_DEMO_AGENT_PORT=N  agent 端口（默认 8001）。真机形态下 guest 固定连
+#                          ws://10.0.2.2:8000，容器内转发器始终 bind 8000，
+#                          仅宿主侧端口随 HUB_PORT 变化，端侧零配置。
+#   SHU_DEMO_OFFLINE=1 强制离线：跳过 .env 凭据注入并清空外壳继承的凭据，
+#                      生成请求走确定性离线路由（页面/卡片/工作台命令）
 #   JOBS=N             首次全量构建并行度（透传 docker-build.sh）
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,16 +32,29 @@ ROOT="$(pwd -P)"
 DEMO_DIR="$ROOT/output/demo"
 DB_PATH="${SHU_DB:-$DEMO_DIR/shu.db}"
 WITH_DEVICE="${SHU_WITH_DEVICE:-0}"
-# 制品 URL 主机：真机形态必须用 guest 可达的 slirp 网关（10.0.2.2）；
-# 浏览器形态同源直用 127.0.0.1。必须在启动 Shu 之前定值。
-ARTIFACT_BASE_URL="http://127.0.0.1:8000"
+HUB_PORT="${SHU_DEMO_HUB_PORT:-8000}"
+AGENT_PORT="${SHU_DEMO_AGENT_PORT:-8001}"
+# 制品 URL 主机：真机形态必须用 guest 可达的 slirp 网关（10.0.2.2，
+# 端口固定 8000——guest 根文件系统的连接契约）；浏览器形态同源直用
+# 127.0.0.1:$HUB_PORT。必须在启动 Shu 之前定值。
+ARTIFACT_BASE_URL="http://127.0.0.1:$HUB_PORT"
 if [ "$WITH_DEVICE" = "1" ]; then
     ARTIFACT_BASE_URL="http://10.0.2.2:8000"
 fi
 mkdir -p "$DEMO_DIR" "$ROOT/output/e2e"
 
 # 本地模型凭据（不入库）：仅注入当前 shell 未设置的变量；显式环境变量优先。
-if [ -f "$ROOT/.env" ]; then
+# SHU_DEMO_OFFLINE=1 时反其道而行：不注入 .env，并清空外壳继承的凭据——
+# 否则交互 shell 自带的 OPENAI_API_KEY 等会让"离线 demo"静默装配真实
+# provider，请求超时后以错误页失败而不是确定性素材。
+CREDENTIAL_VARS=(XUANJI_GENESIS_CONFIG XUANJI_ANTHROPIC_AUTH_TOKEN
+    XUANJI_ANTHROPIC_API_KEY XUANJI_ANTHROPIC_MODEL
+    ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_MODEL ANTHROPIC_BASE_URL
+    XUANJI_OPENAI_API_KEY XUANJI_OPENAI_BASE_URL
+    OPENAI_API_KEY OPENAI_BASE_URL)
+if [ "${SHU_DEMO_OFFLINE:-0}" = "1" ]; then
+    for variable in "${CREDENTIAL_VARS[@]}"; do unset "$variable"; done
+elif [ -f "$ROOT/.env" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in ''|\#*) continue ;; esac
         key="${line%%=*}"
@@ -57,9 +76,9 @@ else
 fi
 if [ "$WITH_DEVICE" = "1" ]; then
     command -v docker >/dev/null || { echo "!! FAIL: missing docker（或去掉 SHU_WITH_DEVICE=1 走纯浏览器 demo）" >&2; exit 1; }
-    PORTS="8000 8001 5900 9222"
+    PORTS="$HUB_PORT $AGENT_PORT 5900 9222"
 else
-    PORTS="8000 8001"
+    PORTS="$HUB_PORT $AGENT_PORT"
 fi
 for port in $PORTS; do
     if port_listening "$port"; then
@@ -116,15 +135,17 @@ relay_log() {
     done
 }
 
-PYTHONPYCACHEPREFIX="$DEMO_DIR/pycache" PYTHONDONTWRITEBYTECODE=1 SHU_HOST=127.0.0.1 SHU_AGENT_PORT=8001 \
+PYTHONPYCACHEPREFIX="$DEMO_DIR/pycache" PYTHONDONTWRITEBYTECODE=1 SHU_HOST=127.0.0.1 SHU_AGENT_PORT=$AGENT_PORT \
+    SHU_ARTIFACT_API_URL=http://127.0.0.1:$HUB_PORT \
     "$ROOT/shu/.venv/bin/xuanji-agent" > >(relay_log "$DEMO_DIR/agent.log") 2>&1 &
 AGENT_PID=$!
 PYTHONPYCACHEPREFIX="$DEMO_DIR/pycache" PYTHONDONTWRITEBYTECODE=1 \
-    SHU_DEMO=1 SHU_HOST=0.0.0.0 SHU_PORT=8000 \
-    SHU_AGENT_URL=http://127.0.0.1:8001 \
+    SHU_DEMO=1 SHU_HOST=0.0.0.0 SHU_PORT=$HUB_PORT \
+    SHU_AGENT_URL=http://127.0.0.1:$AGENT_PORT \
     SHU_DB_PATH="$DB_PATH" \
     SHU_ARTIFACT_BASE_URL="$ARTIFACT_BASE_URL" \
     SHU_IDLE_SECONDS=86400 SHU_MDNS=0 \
+    SHU_DEMO_PAGE_FEED=1 \
     "$ROOT/shu/.venv/bin/xuanji-shu" > >(relay_log "$DEMO_DIR/shu.log") 2>&1 &
 SHU_PID=$!
 
@@ -132,8 +153,8 @@ ready() {
     local i
     for ((i=0; i<60; i++)); do
         kill -0 "$AGENT_PID" 2>/dev/null && kill -0 "$SHU_PID" 2>/dev/null || return 1
-        if curl --max-time 2 -sf http://127.0.0.1:8001/health >/dev/null \
-            && curl --max-time 2 -sf http://127.0.0.1:8000/health >/dev/null; then return 0; fi
+        if curl --max-time 2 -sf http://127.0.0.1:$AGENT_PORT/health >/dev/null \
+            && curl --max-time 2 -sf http://127.0.0.1:$HUB_PORT/health >/dev/null; then return 0; fi
         sleep 1
     done
     return 1
@@ -217,7 +238,7 @@ else
     # 浏览器形态：demo 虚拟设备 shim（纯 stdlib，hello/ack/心跳与真实设备
     # 同协议），生成管线与 viewer 镜像原样可用。
     python3 "$ROOT/scripts/demo_device.py" \
-        --url ws://127.0.0.1:8000/ws/v1 --device-id demo-browser \
+        --url ws://127.0.0.1:$HUB_PORT/ws/v1 --device-id demo-browser \
         > >(relay_log "$DEMO_DIR/demo-device.log") 2>&1 &
     SHIM_PID=$!
     KEEPALIVE_PID="$SHIM_PID"
@@ -235,7 +256,7 @@ for _ in $(seq 1 "$WAIT_SECONDS"); do
         echo "!! FAIL: demo 进程已退出，见 $DEMO_DIR/ 日志" >&2
         exit 1
     fi
-    DEVICE_ID="$(curl --max-time 2 -sf http://127.0.0.1:8000/v1/devices 2>/dev/null \
+    DEVICE_ID="$(curl --max-time 2 -sf http://127.0.0.1:$HUB_PORT/v1/devices 2>/dev/null \
         | python3 -c 'import json,sys
 devices = json.load(sys.stdin)["devices"]
 online = [d["device_id"] for d in devices if d["online"]]
@@ -252,7 +273,7 @@ echo ">>> 设备已上线：$DEVICE_ID"
 # 欢迎页（壳层快照；PageView 生成页由浏览器请求触发）。
 EVENT_ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
 curl --max-time 5 -sf -o /dev/null -X POST \
-    "http://127.0.0.1:8000/v1/devices/$DEVICE_ID/surfaces/main/present" \
+    "http://127.0.0.1:$HUB_PORT/v1/devices/$DEVICE_ID/surfaces/main/present" \
     -H 'Content-Type: application/json' \
     -d "{
       \"event_id\": \"$EVENT_ID\",
@@ -263,7 +284,7 @@ curl --max-time 5 -sf -o /dev/null -X POST \
         \"catalogId\": \"xuanji/display@1\",
         \"components\": [
           {\"id\": \"notice\", \"component\": {\"type\": \"TextPanel\",
-           \"text\": \"璇玑 Demo 就绪：在浏览器 http://127.0.0.1:8000/demo 输入需求生成页面\"}}
+           \"text\": \"璇玑 Demo 就绪：在浏览器 http://127.0.0.1:$HUB_PORT/demo 输入需求生成页面\"}}
         ],
         \"dataModel\": {}
       }
@@ -284,7 +305,7 @@ if [ "$WITH_DEVICE" = "1" ]; then
 else
     echo "  形态：        纯浏览器（虚拟设备 shim，无需 Docker/QEMU）"
 fi
-echo "  浏览器体验：  http://127.0.0.1:8000/demo"
+echo "  浏览器体验：  http://127.0.0.1:$HUB_PORT/demo"
 if [ "$WITH_DEVICE" = "1" ] && [ "${SHU_QEMU_GL:-1}" = "0" ] && [ "${SHU_QEMU_VNC:-0}" = "1" ]; then
     echo "  设备屏(VNC)： vnc://127.0.0.1:5900"
 fi

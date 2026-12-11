@@ -11,6 +11,9 @@
 #                                （默认要求真实模型；离线 demo 需 SHU_AGENT_REQUIRED=0）
 #   SHU_WORKBENCH_GEN=1          单 QEMU：模型生成三维工作台，再生成修改版
 #                                （两轮都要求新制品 + 引擎引用 + 上屏/拖动）
+#   SHU_PAGE_CARD_GEN=1          单 QEMU：请求域卡片 → 受信卡片模板页面
+#                                （零引擎；真实模型要求 page_kind=card，
+#                                离线需 SHU_AGENT_REQUIRED=0）
 #   SHU_SINGLE_ONLY=1            单 QEMU 完整链路：独立链路/resync/baseline/
 #                                soak/页面上屏/A2UI 官方载荷/three（无双屏用例）
 #   SHU_QEMU_GL=1|0              默认 1：virgl/GLES（WebGL2，3D 验收）；
@@ -23,6 +26,7 @@ ROOT="$(pwd -P)"
 THREE_ONLY="${SHU_THREE_ONLY:-0}"
 PAGE_GEN_ONLY="${SHU_PAGE_GEN_ONLY:-0}"
 WORKBENCH_GEN="${SHU_WORKBENCH_GEN:-0}"
+CARD_GEN="${SHU_PAGE_CARD_GEN:-0}"
 SINGLE_ONLY="${SHU_SINGLE_ONLY:-0}"
 A2UI_SDK_ONLY="${SHU_A2UI_SDK_ONLY:-0}"
 # three 视觉验证不经过模型；未显式要求时允许离线 Agent。
@@ -42,6 +46,18 @@ if [ "${SHU_AGENT_REQUIRED:-1}" != "0" ] && [ -f "$ENV_FILE" ]; then
             export "$key=${line#*=}"
         fi
     done < "$ENV_FILE"
+fi
+if [ "${SHU_AGENT_REQUIRED:-1}" = "0" ]; then
+    # 确定性离线路径：外壳继承的凭据变量同样必须清空——.env 不注入
+    # 并不够（交互 shell 可能自带 OPENAI_API_KEY 等），否则"离线"运行
+    # 会静默装配真实 provider，请求超时后以错误页失败而不是确定性
+    # demo 素材。XUANJI_* 与标准名一并清理。
+    unset XUANJI_GENESIS_CONFIG \
+          XUANJI_ANTHROPIC_AUTH_TOKEN XUANJI_ANTHROPIC_API_KEY \
+          XUANJI_ANTHROPIC_MODEL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY \
+          ANTHROPIC_MODEL ANTHROPIC_BASE_URL \
+          XUANJI_OPENAI_API_KEY XUANJI_OPENAI_BASE_URL \
+          OPENAI_API_KEY OPENAI_BASE_URL
 fi
 case "${SHU_AGENT_REQUIRED:-1}" in
     0) ;;
@@ -260,6 +276,7 @@ printf -v DRIVER_COMMAND '%q ' env \
     "SHU_THREE_ONLY=$THREE_ONLY" \
     "SHU_PAGE_GEN_ONLY=$PAGE_GEN_ONLY" \
     "SHU_WORKBENCH_GEN=$WORKBENCH_GEN" \
+    "SHU_PAGE_CARD_GEN=$CARD_GEN" \
     "SHU_SINGLE_ONLY=$SINGLE_ONLY" \
     "SHU_A2UI_SDK_ONLY=$A2UI_SDK_ONLY" \
     "SHU_QEMU_GL=${SHU_QEMU_GL:-1}" \
@@ -281,6 +298,7 @@ done
 # 加速/资源档位（可选）：Linux CI 用 SHU_QEMU_ACCEL=kvm；TCG 下可降 smp
 # 减少多 VM 争抢。仅在显式设置时透传，默认仍为验收基线 tcg/4/1024。
 for variable in SHU_QEMU_ACCEL SHU_QEMU_SMP SHU_QEMU_MEMORY_MIB \
+                SHU_PAGE_CARD_REQUEST \
                 SHU_WORKBENCH_REQUEST SHU_WORKBENCH_MODIFY_REQUEST \
                 SHU_WORKBENCH_SPEC_FILE; do
     if [ -n "${!variable+x}" ]; then
@@ -337,7 +355,7 @@ if (( rc != 0 )); then
     exit "$rc"
 fi
 # 不再沿用单设备 display=off 终态断言；以驱动完整结构化报告为准。
-python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" "$THREE_ONLY" "$PAGE_GEN_ONLY" "$WORKBENCH_GEN" "$SINGLE_ONLY" "$A2UI_SDK_ONLY" <<'PY'
+python3 - "$ARTIFACTS/baseline.json" "$ROOT/scripts/e2e-baseline.json" "$THREE_ONLY" "$PAGE_GEN_ONLY" "$WORKBENCH_GEN" "$SINGLE_ONLY" "$A2UI_SDK_ONLY" "$CARD_GEN" <<'PY'
 import hashlib
 import json
 import sys
@@ -426,6 +444,28 @@ if wbgen_mode == "1":
     print(f"wbgen PASS：工作台生成 {rounds[0]['screenshot']}（{rounds[0]['generation_seconds']:.1f}s）"
           f" -> 修改版 {rounds[1]['screenshot']}（{rounds[1]['generation_seconds']:.1f}s），"
           f"两份新制品，colorful={rounds[0]['colorful_pixel_ratio']}/{rounds[1]['colorful_pixel_ratio']}")
+    raise SystemExit(0)
+cardgen_mode = sys.argv[8] if len(sys.argv) > 8 else "0"
+if cardgen_mode == "1":
+    # 单 QEMU：请求域卡片 -> 受信卡片模板页面（零引擎，静态观感确定性）。
+    assert len(report["devices"]) == 1
+    card = report["card_gen"]
+    assert card["src"].startswith(("http://", "https://"))
+    assert card["generation_seconds"] > 0
+    assert card["card_template_referenced"] is True
+    assert card["engine_referenced"] is False
+    assert card["colorful_pixel_ratio"] > 0.002
+    assert (Path(sys.argv[1]).parent / card["screenshot"]).is_file()
+    if report["agent_required"]:
+        evidence = card["model_evidence"]
+        assert isinstance(evidence, dict) and evidence.get("artifact_published") is True
+        assert card["page_kind"] == "card"
+    assert report["raster_checks"]
+    for item in report["raster_checks"]:
+        assert item["result"] == "passed" and item["consecutive_frames"] >= 3
+    print(f"cardgen PASS：{card['model_label']} 卡片页 {card['screenshot']}"
+          f"（{card['generation_seconds']:.1f}s，colorful={card['colorful_pixel_ratio']}，"
+          f"零引擎受信模板）")
     raise SystemExit(0)
 single_full_mode = sys.argv[6] if len(sys.argv) > 6 else "0"
 if single_full_mode == "1":

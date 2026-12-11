@@ -49,6 +49,7 @@ from .contracts import AgentDecision, AgentRequest, ArtifactRef, ArtifactRequest
 from .page_assets import page_artifact_id, publish_engine_ref, publish_renderer_ref
 from .provenance import ProvenanceLog, contract_record
 from .ui import CATALOG_ID, MAX_PROP_CHARS, build_snapshot, validate_surface
+from .web_runtime import card_template
 from .web_runtime.threejs import scene_template
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,22 @@ _DECISION_SCHEMA_PROPERTIES: dict[str, Any] = {
             "emit the complete updated spec."
         ),
     },
+    "card_spec": {
+        "type": ["object", "null"],
+        "description": (
+            "Data-only 2D card spec for the trusted card templates; only "
+            "when the envelope contains card_template. Exactly two fields: "
+            "template (one of card_template.templates[].name) and data (an "
+            "object conforming to that template's spec_schema). Never "
+            "contain HTML, JavaScript, CSS, URLs or code."
+        ),
+        "properties": {
+            "template": {"type": "string"},
+            "data": {"type": "object"},
+        },
+        "required": ["template", "data"],
+        "additionalProperties": False,
+    },
 }
 _REQUIRED_FIELDS = ["session_id", "run_id", "message"]
 
@@ -223,6 +240,7 @@ def _user_content(
     request: AgentRequest, engine: dict[str, Any] | None = None,
     template: dict[str, Any] | None = None,
     previous_spec: dict[str, Any] | None = None,
+    card_templates: list[dict[str, Any]] | None = None,
 ) -> str:
     """The JSON envelope the model actually reads the IDs from.
 
@@ -235,6 +253,10 @@ def _user_content(
     import 说明符 + 版本，供 3D 页面草稿使用（见 _engine_envelope）。
     ``template``（page_template 字段）是受信场景模板的名称/版本与
     scene_spec schema，仅在页面能力与引擎可用时下发。
+    ``card_templates``（card_template.templates 字段）是受信 2D 卡片模板
+    目录：每个条目含 name/version/spec_schema/example_spec，零 JS、不依
+    赖引擎制品，只要页面能力与制品通道可用就下发；模型按请求域选择
+    card_spec.template。
     ``previous_spec``（scene_spec_previous 字段）是同一 session 上一轮
     已上屏的 scene_spec 基线：修改类请求以它为部件清单做增量修改，
     只在 page_template 同场下发（没有模板就没有 scene_spec 语义）。
@@ -252,6 +274,8 @@ def _user_content(
         envelope["page_engine"] = engine
     if template is not None:
         envelope["page_template"] = template
+    if card_templates:
+        envelope["card_template"] = {"templates": card_templates}
     if template is not None and previous_spec is not None:
         envelope["scene_spec_previous"] = previous_spec
     return json.dumps(envelope, ensure_ascii=False)
@@ -451,12 +475,24 @@ class _ModelProvider:
 
     async def _page_envelope(
         self, request: AgentRequest,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """引擎引用 + 受信场景模板（schema 只随页面请求下发）。"""
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None,
+               list[dict[str, Any]] | None]:
+        """引擎引用 + 受信场景模板 + 2D 卡片模板目录。
+
+        场景模板只在页面能力与引擎可用时下发；2D 卡片零 JS、不依赖
+        引擎/渲染器制品，只要页面能力与制品通道可用就下发，即使引擎
+        发布失败也不影响卡片路由。
+        """
         engine = await self._engine_envelope(request)
-        if engine is None:
-            return None, None
-        return engine, scene_template.template_envelope()
+        scene = scene_template.template_envelope() if engine is not None else None
+        return engine, scene, self._card_envelope(request)
+
+    def _card_envelope(self, request: AgentRequest) -> list[dict[str, Any]] | None:
+        if PAGE_RENDER_TOOL not in request.allowed_tools:
+            return None
+        if self._publisher is None:
+            return None
+        return card_template.template_catalog()
 
     def _previous_spec(self, request: AgentRequest) -> dict[str, Any] | None:
         """上一轮 scene_spec 基线：显式字段优先，其次 session 记忆。
@@ -591,6 +627,7 @@ class _ModelProvider:
         decision = _validated_decision(payload, request)
         scene = payload.get("scene_spec") if isinstance(payload, dict) else None
         draft = None
+        card = None
         page_kind = "none"
         degrade_reason: str | None = None
         if scene is not None:
@@ -600,6 +637,16 @@ class _ModelProvider:
                 page_kind = "scene"
             else:
                 degrade_reason = reason
+        if page_kind == "none":
+            card = (payload.get("card_spec")
+                    if isinstance(payload, dict) else None)
+            if card is not None:
+                decision, reason = await self._attach_card_artifact(
+                    card, decision, request)
+                if reason is None:
+                    page_kind = "card"
+                elif degrade_reason is None:
+                    degrade_reason = reason
         if page_kind == "none":
             draft = (payload.get("page_draft")
                      if isinstance(payload, dict) else None)
@@ -623,9 +670,10 @@ class _ModelProvider:
             "page_kind": page_kind,
             "ui_sha256": ui_hash, "http_status": 200,
         }, sort_keys=True))
-        # 只记录生成尝试：已发布、模型给出 scene_spec/page_draft 但被降级。
+        # 只记录生成尝试：已发布、模型给出 scene_spec/card_spec/page_draft 但被降级。
         # 纯文本回答不占用 provenance 日志（模型失败另由 decide 记录）。
-        if page_kind != "none" or scene is not None or draft is not None:
+        if (page_kind != "none" or scene is not None
+                or card is not None or draft is not None):
             self._record_provenance(
                 request, started,
                 outcome="published" if page_kind != "none" else "text_only",
@@ -734,6 +782,43 @@ class _ModelProvider:
         decision.artifact_request = ArtifactRequest(artifact=ArtifactRef(**ref))
         return decision, None
 
+    async def _attach_card_artifact(
+        self, card: Any, decision: AgentDecision, request: AgentRequest,
+    ) -> tuple[AgentDecision, str | None]:
+        """把数据型 card_spec 交给受信 2D 卡片模板构建并发布页面制品。
+
+        与 _attach_scene_artifact 同语义但更轻：卡片零 JS，不需要引擎
+        或渲染器制品。成功返回 ``(decision, None)``，失败（未授权、
+        未知模板、spec 无效、发布失败）返回降级原因字符串，由调用方
+        回退到 ``page_draft`` 或纯文本。spec 原文不进入决策、日志、
+        provenance 或异常文本。
+        """
+        if PAGE_RENDER_TOOL not in request.allowed_tools:
+            logger.info("card spec dropped: %s not granted", PAGE_RENDER_TOOL)
+            return decision, "not_granted"
+        if self._publisher is None:
+            logger.info("card spec dropped: no artifact publisher configured")
+            return decision, "no_publisher"
+        try:
+            template = card_template.get_template(
+                card.get("template") if isinstance(card, dict) else None)
+            html = template.build_page_html(
+                card.get("data") if isinstance(card, dict) else None)
+        except ValueError as exc:
+            logger.info("card spec dropped: %s", str(exc)[:160])
+            return decision, "invalid_spec"
+        artifact_id = page_artifact_id(request.run_id)
+        try:
+            ref = await self._publisher.publish(artifact_id, html)
+        except ArtifactPublishError as exc:
+            logger.error(
+                "card artifact publish failed (%s); degrading",
+                str(exc),
+            )
+            return decision, "publish_failed"
+        decision.artifact_request = ArtifactRequest(artifact=ArtifactRef(**ref))
+        return decision, None
+
     async def _attach_page_artifact(
         self, draft: Any, decision: AgentDecision, request: AgentRequest,
     ) -> tuple[AgentDecision, str | None]:
@@ -826,7 +911,7 @@ class AnthropicProvider(_ModelProvider):
     async def _decide(
         self, request: AgentRequest, started: float,
     ) -> AgentDecision:
-        engine, template = await self._page_envelope(request)
+        engine, template, card_templates = await self._page_envelope(request)
         previous_spec = self._previous_spec(request)
         system_prompt = self._system_prompt(request)
         payload: dict[str, Any] = {
@@ -835,7 +920,9 @@ class AnthropicProvider(_ModelProvider):
             "system": system_prompt,
             "messages": [
                 {"role": "user",
-                 "content": _user_content(request, engine, template, previous_spec)}
+                 "content": _user_content(request, engine, template,
+                                          previous_spec,
+                                          card_templates=card_templates)}
             ],
             "tools": [_emit_decision_tool(request.ui_catalog)],
             "tool_choice": {
@@ -951,7 +1038,7 @@ class OpenAICompatibleProvider(_ModelProvider):
     async def _decide(
         self, request: AgentRequest, started: float,
     ) -> AgentDecision:
-        engine, template = await self._page_envelope(request)
+        engine, template, card_templates = await self._page_envelope(request)
         previous_spec = self._previous_spec(request)
         system_prompt = self._system_prompt(request)
         payload = {
@@ -962,7 +1049,9 @@ class OpenAICompatibleProvider(_ModelProvider):
                     "content": system_prompt,
                 },
                 {"role": "user",
-                 "content": _user_content(request, engine, template, previous_spec)},
+                 "content": _user_content(request, engine, template,
+                                          previous_spec,
+                                          card_templates=card_templates)},
             ],
             "response_format": DECISION_RESPONSE_FORMAT,
             "max_completion_tokens": self.max_tokens,

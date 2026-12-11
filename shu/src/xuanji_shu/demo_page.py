@@ -21,6 +21,16 @@ PAGE_COMMAND_KEYWORDS = ("3d", "三维", "页面", "demo", "演示", "立方体"
 # scene_spec 路径同一代码），让交互门槛无需真实模型即可回归。
 WORKBENCH_COMMAND_KEYWORDS = ("工作台", "爆炸视图", "联动面板")
 WORKBENCH_MODIFY_KEYWORDS = ("展开视图", "爆炸布局", "异常部件")
+# 2D 领域卡片：命中时离线运行时发布对应受信卡片模板 + 参考数据（与
+# 模型 card_spec 路径同一代码）。关键词之间及与页面/工作台关键词均无
+# 交集，避免路由歧义。
+CARD_TEMPLATE_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("登机牌", "flight-boarding-card"),
+    ("快递跟踪", "package-tracking-card"),
+    ("酒店预订", "hotel-booking-card"),
+    ("订单卡", "coffee-order-card"),
+)
+CARD_COMMAND_KEYWORDS = tuple(kw for kw, _ in CARD_TEMPLATE_KEYWORDS)
 
 
 def is_page_command(text: str) -> bool:
@@ -31,6 +41,20 @@ def is_page_command(text: str) -> bool:
 def is_workbench_command(text: str) -> bool:
     lowered = text.strip().lower()
     return any(keyword in lowered for keyword in WORKBENCH_COMMAND_KEYWORDS)
+
+
+def is_card_command(text: str) -> bool:
+    lowered = text.strip().lower()
+    return any(keyword in lowered for keyword in CARD_COMMAND_KEYWORDS)
+
+
+def card_demo_template(text: str) -> str:
+    """按请求文本选卡片模板名；未命中任一关键词时退回订单卡。"""
+    lowered = text.strip().lower()
+    for keyword, template_name in CARD_TEMPLATE_KEYWORDS:
+        if keyword in lowered:
+            return template_name
+    return CARD_TEMPLATE_KEYWORDS[-1][1]
 
 
 def is_workbench_modify_command(text: str) -> bool:

@@ -51,7 +51,8 @@ def validate_action_name(name: str) -> str:
 
 
 def host_page_html(renderer_import: str, probe_label: str | None = None,
-                   card_max_width: int | None = None) -> str:
+                   card_max_width: int | None = None,
+                   theme_href: str | None = None) -> str:
     """A2UI 官方渲染器 host 页面。
 
     ``renderer_import`` 必须是渲染器制品的相对版本 URL（页面制品动态
@@ -63,14 +64,25 @@ def host_page_html(renderer_import: str, probe_label: str | None = None,
     ``card_max_width`` 是可选的居中卡片宽度（如官方画廊典型案例截图用）：
     给 a2ui-surface 加最大宽度并居中，避免单卡载荷被拉伸到全屏；Scene3D
     等全屏页面不传（保持 100% 宽度）。
+    ``theme_href`` 是可选的主题制品相对版本 URL（如
+    ``../a2ui-theme-luckin-dark/v1``，见 ``web_runtime/a2ui/theme.py``）：
+    页面在渲染器 import 之前 fetch 主题 CSS 并注入 ``<style>``，覆盖官方
+    默认 token 表（§8.4.1 三层主题化第 1 层）。主题在首屏渲染前就位，
+    fetch 失败留诊断 marker 并降级回官方默认主题（业务渲染不阻断）。
     """
     if not re.match(r"^\.\./[a-z0-9-]+/v[1-9][0-9]*$", renderer_import):
         raise ValueError("renderer_import must be a relative versioned URL")
+    if theme_href is not None and not re.match(
+            r"^\.\./[a-z0-9-]+/v[1-9][0-9]*$", theme_href):
+        raise ValueError("theme_href must be a relative versioned URL")
     label_js = "null"
     if probe_label is not None:
         if not re.match(r"^[A-Za-z][A-Za-z0-9 .,-]{0,63}$", probe_label):
             raise ValueError("probe_label")
         label_js = json.dumps(probe_label)
+    theme_js = "null"
+    if theme_href is not None:
+        theme_js = json.dumps(theme_href)
     center_js = ""
     if card_max_width is not None:
         if not 120 <= card_max_width <= 4096:
@@ -78,7 +90,8 @@ def host_page_html(renderer_import: str, probe_label: str | None = None,
         center_js = ("body { display: grid; place-items: center; }\n"
                      f"  a2ui-surface {{ width: 100%; max-width: {card_max_width}px; }}")
     return (_HOST_TEMPLATE.replace("__RENDERER_IMPORT__", renderer_import).replace(
-        "__PROBE_LABEL__", label_js).replace("__CENTER_STYLE__", center_js))
+        "__PROBE_LABEL__", label_js).replace("__CENTER_STYLE__", center_js)
+        .replace("__THEME_HREF__", theme_js))
 
 
 def renderer_import_url(version: int) -> str:
@@ -95,7 +108,11 @@ _HOST_TEMPLATE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>璇玑 · A2UI 官方渲染器</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #ffffff; color: #1c1b1f;
+  html, body { margin: 0; height: 100%;
+    /* 基底走官方 token（§8.4.1 第 1 层）：无主题时回退原白底（默认 token
+       的 :where() 零特异性不会改写它）；挂暗色主题后整页随主题基底走。 */
+    background: var(--a2ui-color-background, #ffffff);
+    color: var(--a2ui-color-on-background, #1c1b1f);
     overflow: hidden; font-family: sans-serif; }
   a2ui-surface { display: block; height: 100vh; overflow: auto; }
   __CENTER_STYLE__
@@ -116,6 +133,28 @@ function emitMarker(marker) {
 }
 const ready = (info) => { boot.textContent = ''; emitMarker('XUANJI_PAGE_READY'); };
 const PROBE_LABEL = __PROBE_LABEL__;
+// Design Token 主题（§8.4.1 第 1 层）：官方默认主题是 :where() 零特异性
+// token 表，页面样式可覆盖。主题 CSS 是 hub 署名的版本化制品（sha256
+// 锚定），这里只 fetch + 注入 <style>，不执行任何主题内容。在渲染器
+// import 之前就位，保证首屏即主题观感；失败留诊断 marker 并降级默认
+// 主题（观感回退，业务渲染不阻断）。
+const THEME_HREF = __THEME_HREF__;
+async function applyTheme() {
+  if (!THEME_HREF) return;
+  try {
+    const resp = await fetch(THEME_HREF, { credentials: 'omit' });
+    if (!resp.ok) throw new Error('http ' + resp.status);
+    const css = await resp.text();
+    // 受信制品防御：主题只能是纯 CSS（拒绝任何可执行载荷混入）。
+    if (/<\\/?script|javascript:|on\\w+\\s*=/i.test(css)) throw new Error('rejected');
+    const style = document.createElement('style');
+    style.textContent = css;
+    document.head.appendChild(style);
+  } catch (e) {
+    emitMarker('XUANJI_A2UI_PAGE_ERROR:theme '
+      + String(e && e.message || e).replace(/[^A-Za-z0-9_ .:/-]/g, '').slice(0, 60));
+  }
+}
 // 跨 shadow DOM 找含指定标签的最深叶子元素（官方 lit 组件默认 open
 // shadowRoot）；返回其在 iframe viewport 内的矩形，e2e 经壳页上报的
 // page_view_bounds 映射到屏幕坐标。找不到返回 null。
@@ -148,6 +187,7 @@ function reportProbe() {
   }
 }
 try {
+  await applyTheme();
   const mod = await import('__RENDERER_IMPORT__');
   // 官方 MessageProcessor：catalog schema 严格校验（渲染错误不出进程）。
   const host = mod.createHost({

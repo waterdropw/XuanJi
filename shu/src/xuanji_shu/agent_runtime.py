@@ -48,12 +48,15 @@ from .contracts import (
 from .demo_page import (
     DEMO_PAGE_ARTIFACT_ID,
     DEMO_PAGE_HTML,
+    card_demo_template,
+    is_card_command,
     is_page_command,
     is_workbench_command,
     is_workbench_modify_command,
 )
 from .page_assets import page_artifact_id, publish_engine_ref, publish_renderer_ref
 from .provenance import ProvenanceLog, contract_record
+from .web_runtime import card_template
 from .web_runtime.threejs import scene_template
 
 logger = logging.getLogger(__name__)
@@ -153,6 +156,8 @@ class AgentRuntime:
         """Deterministic offline answers; page commands publish an artifact."""
         if is_workbench_command(request.text):
             return await self._workbench_scene_decision(request, started)
+        if is_card_command(request.text):
+            return await self._card_demo_decision(request, started)
         if is_page_command(request.text):
             return await self._demo_page_decision(request, started)
         return fallback_decision(request)
@@ -258,6 +263,64 @@ class AgentRuntime:
             request, started, outcome="published", page_kind="scene",
             degrade_reason=None, decision=decision, template=template,
             engine=engine)
+        return decision
+
+    async def _card_demo_decision(
+        self, request: AgentRequest, started: float,
+    ) -> AgentDecision:
+        """按请求域发布受信 2D 卡片模板 + 参考数据（确定性，无模型）。
+
+        与模型 card_spec 路径同一模板代码：验证「输入 → 模板校验 →
+        制品发布 → PageView 上屏」全链路无需真实模型。制品按模板名
+        内容寻址，同一构建的版本稳定（幂等发布）。
+        """
+        notice = fallback_decision(request)
+        template = card_template.get_template(card_demo_template(request.text))
+        # demo.coffee feed 绑定：离线 demo 的订单卡是活卡片（枢侧自动源
+        # SHU_DEMO_PAGE_FEED=1 推进状态机）；其余模板静态渲染不变。
+        spec = copy.deepcopy(template.example_spec)
+        if template.name == "coffee-order-card":
+            spec["bindings"] = {"demo.coffee.status": "eta"}
+        contract = {
+            "name": template.name,
+            "version": template.version,
+            "spec_schema": template.schema,
+        }
+        if self._publisher is None:
+            logger.info("card demo dropped: no artifact publisher configured")
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="no_publisher", template=contract)
+            return notice
+        try:
+            html = template.build_page_html(spec)
+        except ValueError as exc:
+            logger.error(
+                "card demo spec invalid (%s); answering with text",
+                str(exc)[:120],
+            )
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="invalid_spec", template=contract)
+            return notice
+        try:
+            ref = await self._publisher.publish(template.name, html)
+        except ArtifactPublishError as exc:
+            logger.error(
+                "card demo publish failed (%s); answering with text", str(exc))
+            self._record_provenance(
+                request, started, outcome="text_only", page_kind="none",
+                degrade_reason="publish_failed", template=contract)
+            return notice
+        decision = AgentDecision(
+            session_id=request.session_id,
+            run_id=request.run_id,
+            message="领域卡片上屏成功（受信模板）",
+            artifact_request=ArtifactRequest(artifact=ArtifactRef(**ref)),
+        )
+        self._record_provenance(
+            request, started, outcome="published", page_kind="card",
+            degrade_reason=None, decision=decision, template=contract)
         return decision
 
     async def _demo_page_decision(

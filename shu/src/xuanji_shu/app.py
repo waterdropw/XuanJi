@@ -22,6 +22,7 @@ and closes the store.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import logging.handlers
 import os
@@ -31,6 +32,7 @@ from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -61,6 +63,45 @@ DEFAULT_ARTIFACT_CLEANUP_INTERVAL_SECONDS = 600  # 10 minutes
 DEFAULT_ARTIFACT_MAX_BYTES = 500 * 1024 * 1024  # 500 MB
 # 页面引用的锁定引擎版本不参与配额驱逐；逗号分隔可覆盖。
 DEFAULT_ARTIFACT_PROTECTED_IDS = "threejs-engine"
+# 制品页外链资源 CSP（§8.3 已知缝隙收口）：提示词的 "no external
+# network resources" 是纪律，这里是校验。default-src 'none' 显式白名单；
+# 'self' 覆盖枢同源资源（引擎 ES module import()、后续 page.data 同源
+# WS）；'unsafe-inline' 承载 page_draft/卡片模板的单文件内联代码；
+# data:/blob: 承载程序化纹理与内联资产。不设 frame-ancestors——设备壳
+# 是跨源 iframe 合法加载方。sandbox opaque origin 下 CSP 匹配仍以文档
+# URL（枢源）为准，故 'self' 生效而公网源全部被拒。
+ARTIFACT_CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline' data:; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'none'"
+)
+
+# 页数据 feed（page-data-feed v1：卡片绑定同源轮询）。feed 名 2–3 段小写；
+# 值只允许标量（§6 数据型：数字/布尔/短字符串），文案同源展示不入库 HTML。
+_PAGE_FEED_RE = re.compile(
+    r"^[a-z0-9][a-z0-9-]{0,31}(\.[a-z0-9][a-z0-9-]{0,31}){1,2}$")
+_PAGE_FEED_FIELD_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+MAX_PAGE_FEED_FIELDS = 16
+MAX_PAGE_FEED_VALUE_BYTES = 64
+MAX_PAGE_FEEDS = 64
+MAX_PAGE_FEEDS_PER_QUERY = 8
+PAGE_FEED_DEMO_TICK_SECONDS = 3.0
+# demo.coffee 状态机：阶段（展示文本 + 持续 tick 数）循环推进，离线 demo
+# 的绑定卡片无采集源也能演示活数据。
+PAGE_FEED_DEMO_NAME = "demo.coffee"
+PAGE_FEED_DEMO_PHASES: tuple[tuple[str, str, int], ...] = (
+    ("制作中 · 约 8 分钟", "brewing", 4),
+    ("可取餐 · 请到柜台", "ready", 3),
+    ("已完成 · 欢迎再来", "done", 3),
+)
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +311,12 @@ class DemoInputRequest(BaseModel):
     text: str = Field(min_length=1)
 
 
+class PageFeedIngestRequest(BaseModel):
+    """页数据 feed 下发（page-data-feed v1）：标量值字典，禁止嵌套。"""
+
+    values: dict[str, int | float | bool | str]
+
+
 # demo viewer 页面（同源静态资源；SHU_DEMO=1 时经 /demo 提供）。
 _DEMO_VIEWER_PATH = Path(__file__).with_name("demo_viewer.html")
 
@@ -408,6 +455,14 @@ def create_app(
             test_feed_task = asyncio.create_task(
                 _run_counter_ticks(store, orchestrator, "demo", COUNTER_TICK_SECONDS)
             )
+        # demo 页数据自动源（SHU_DEMO_PAGE_FEED=1）：定时推进 demo.coffee
+        # feed（订单状态机），离线 demo 的绑定卡片无采集源也能演示活数据。
+        # 复用 counter tick 调度纪律：单次失败不杀调度器。
+        demo_feed_task = None
+        if os.environ.get("SHU_DEMO_PAGE_FEED", "").strip() == "1":
+            demo_feed_task = asyncio.create_task(
+                _run_demo_page_feed(store, PAGE_FEED_DEMO_TICK_SECONDS)
+            )
         try:
             yield
         finally:
@@ -427,6 +482,8 @@ def create_app(
                 tasks_to_cancel.append(artifact_task)
             if test_feed_task is not None:
                 tasks_to_cancel.append(test_feed_task)
+            if demo_feed_task is not None:
+                tasks_to_cancel.append(demo_feed_task)
             for task in tasks_to_cancel:
                 task.cancel()
             for task in tasks_to_cancel:
@@ -564,11 +621,50 @@ def create_app(
             headers={
                 "X-Artifact-Integrity": resolved["integrity"],
                 "X-Artifact-Version": str(resolved["version"]),
+                # 外链资源 CSP：阻断制品页访问枢以外的任何网络源（§8.3）
+                "Content-Security-Policy": ARTIFACT_CONTENT_SECURITY_POLICY,
                 # PageView 是 sandbox opaque origin 的 iframe：页面制品动态
                 # import() 引擎制品属于跨源模块加载，需要放行（制品是公开
                 # 页面内容，无凭据语义）
                 "Access-Control-Allow-Origin": "*",
             },
+        )
+
+    @app.post("/v1/page-feeds/{feed}")
+    async def ingest_page_feed(feed: str, body: PageFeedIngestRequest) -> dict:
+        """页数据 feed 下发（采集/演示源调用）：标量值 latest-wins 存储。"""
+        if not _PAGE_FEED_RE.fullmatch(feed) or len(feed) > 64:
+            raise HTTPException(status_code=422, detail="invalid feed name")
+        if not body.values or len(body.values) > MAX_PAGE_FEED_FIELDS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"values must contain 1..{MAX_PAGE_FEED_FIELDS} fields")
+        for field, value in body.values.items():
+            if not _PAGE_FEED_FIELD_RE.fullmatch(field):
+                raise HTTPException(status_code=422, detail="invalid field name")
+            if isinstance(value, str) and len(value.encode("utf-8")) > MAX_PAGE_FEED_VALUE_BYTES:
+                raise HTTPException(status_code=422, detail="string value too long")
+        if not store.page_feed_known(feed) and store.page_feed_count() >= MAX_PAGE_FEEDS:
+            raise HTTPException(status_code=429, detail="too many page feeds")
+        return store.ingest_page_feed(feed, dict(body.values))
+
+    @app.get("/v1/page-feeds/latest")
+    async def page_feeds_latest(feeds: str) -> Response:
+        """页数据快照：制品页同源轮询（opaque origin，需 ACAO:*）。
+
+        未知 feed 名直接缺席（页面保留首帧静态回退值），不报错不补发。
+        """
+        names = [name for name in feeds.split(",") if name]
+        if not names or len(names) > MAX_PAGE_FEEDS_PER_QUERY or any(
+                not _PAGE_FEED_RE.fullmatch(name) for name in names):
+            raise HTTPException(status_code=422, detail="invalid feeds query")
+        return Response(
+            content=json.dumps(
+                {"feeds": store.page_feed_latest(names)},
+                ensure_ascii=False, separators=(",", ":")),
+            media_type="application/json",
+            headers={"Access-Control-Allow-Origin": "*",
+                     "Cache-Control": "no-store"},
         )
 
     @app.get("/health")
@@ -930,6 +1026,36 @@ def create_app(
             metrics.inc("xuanji_ws_connections_closed_total")
 
     return app
+
+
+async def _run_demo_page_feed(store: Store, interval_seconds: float) -> None:
+    """Advance the demo.coffee order state machine as the offline page feed.
+
+    同 counter tick 的调度纪律：单次失败记日志后继续下一个 tick；
+    取消时静默退出。
+    """
+    total_ticks = sum(duration for _, _, duration in PAGE_FEED_DEMO_PHASES)
+    tick = 0
+    while True:
+        try:
+            position = tick % total_ticks
+            for status, phase, duration in PAGE_FEED_DEMO_PHASES:
+                if position < duration:
+                    progress = round(100 * (position + 1) / total_ticks)
+                    store.ingest_page_feed(PAGE_FEED_DEMO_NAME, {
+                        "status": status, "phase": phase, "progress": progress,
+                    })
+                    break
+                position -= duration
+            tick += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "demo page feed tick failed with %s; retrying next tick",
+                type(exc).__name__,
+            )
+        await asyncio.sleep(interval_seconds)
 
 
 async def _run_counter_ticks(

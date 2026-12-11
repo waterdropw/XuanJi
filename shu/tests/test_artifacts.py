@@ -240,6 +240,12 @@ def test_artifact_content_endpoint_serves_page_with_integrity_header(tmp_path: P
         # PageView 是 sandbox opaque origin：页面制品跨源 import() 引擎制品
         # 依赖该 CORS 头（e2e three 步骤实测此加载方式）
         assert response.headers["access-control-allow-origin"] == "*"
+        # 外链资源 CSP：提示词纪律之外的第二道校验（§8.3 缝隙收口）
+        csp = response.headers["content-security-policy"]
+        assert csp.startswith("default-src 'none'")
+        assert "script-src 'self' 'unsafe-inline'" in csp
+        assert "connect-src 'self'" in csp
+        assert "object-src 'none'" in csp
         # 未知版本 404；重复发布同内容不追加版本
         assert client.get("/artifacts/demo-page/v9").status_code == 404
         again = client.post("/v1/artifacts", json={
