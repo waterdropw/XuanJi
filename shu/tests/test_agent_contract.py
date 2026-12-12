@@ -139,12 +139,17 @@ class TestErrorCodes:
             AgentUnavailable("boom", code="whatever")
 
     @pytest.mark.asyncio
-    async def test_runtime_preserves_provider_code(self):
+    @pytest.mark.parametrize("code", [
+        "invalid_response", "contract_mismatch", "capability_unavailable",
+    ])
+    async def test_runtime_preserves_provider_code(self, code):
+        # 环境性故障（timeout/model_quota/unreachable）由 runtime 回退离线；
+        # 其余 provider 缺陷必须原样抛给调用方，不用确定性素材掩盖。
         runtime = AgentRuntime(provider=_ScriptedProvider(
-            AgentUnavailable("gateway quota", code="model_quota")))
+            AgentUnavailable("provider defect", code=code)))
         with pytest.raises(AgentUnavailable) as excinfo:
             await runtime.decide(_request())
-        assert excinfo.value.code == "model_quota"
+        assert excinfo.value.code == code
 
     @pytest.mark.asyncio
     async def test_runtime_maps_bare_exception_to_unreachable(self):

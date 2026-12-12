@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 AGENT_ERROR_UI_TEXT = "服务暂时不可用，请稍后重试"
 UNSUPPORTED_ACTION_UI_TEXT = "当前版本不支持该动作"
 PAGE_UNAVAILABLE_UI_TEXT = "页面资源暂不可用"
+# 离线兜底标记写入 surface.dataModel 的键名：镜像端（demo viewer）据此
+# 提示“模型不可用，已自动切换离线生成”。设备壳不绑定该键，渲染不受影响。
+FALLBACK_DATA_KEY = "xuanjiFallback"
 
 
 class DecisionClient(Protocol):
@@ -291,7 +294,8 @@ class Orchestrator:
                 return [
                     self._artifact_switch(event, session_id, decision)
                 ]
-            ui = build_snapshot(decision.surface, decision.message)
+            ui = self._with_fallback_marker(
+                build_snapshot(decision.surface, decision.message), decision)
         except ValueError:
             logger.error(
                 "agent decision produced an unrenderable UI with %s",
@@ -309,6 +313,24 @@ class Orchestrator:
             event_id=event.event_id,
         )
         return [switch]
+
+    def _with_fallback_marker(
+        self, ui: dict, decision: AgentDecision
+    ) -> dict:
+        """Tag a snapshot produced by an offline fallback.
+
+        The marker lives in ``dataModel`` (plain data, no catalog impact) so
+        mirror clients such as the demo viewer can tell the user the model
+        was unavailable. Normal decisions pass through untouched.
+        """
+        if decision.fallback is None:
+            return ui
+        marker: dict[str, Any] = {"mode": decision.fallback, "run_id": decision.run_id}
+        if decision.fallback_reason:
+            marker["reason"] = decision.fallback_reason
+        data_model = dict(ui.get("dataModel") or {})
+        data_model[FALLBACK_DATA_KEY] = marker
+        return {**ui, "dataModel": data_model}
 
     def _artifact_switch(
         self, event: InputEvent, session_id: str, decision: AgentDecision
@@ -340,16 +362,19 @@ class Orchestrator:
             f"{self._artifact_base_url}"
             f"{self._artifacts.url_path(resolved['artifact_id'], resolved['version'])}"
         )
-        ui = build_snapshot(
-            {
-                "surfaceId": "main",
-                "catalogId": CATALOG_ID,
-                "components": [
-                    {"id": "page", "component": {"type": "PageView", "src": src}},
-                ],
-                "dataModel": {},
-            },
-            decision.message,
+        ui = self._with_fallback_marker(
+            build_snapshot(
+                {
+                    "surfaceId": "main",
+                    "catalogId": CATALOG_ID,
+                    "components": [
+                        {"id": "page", "component": {"type": "PageView", "src": src}},
+                    ],
+                    "dataModel": {},
+                },
+                decision.message,
+            ),
+            decision,
         )
         return self._surfaces.switch(
             event.device_id, event.surface_id,

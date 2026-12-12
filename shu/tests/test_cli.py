@@ -95,7 +95,12 @@ def test_agent_logs_only_safe_effective_configuration(monkeypatch, name):
     served = []
     monkeypatch.setattr(cli.uvicorn, "run", lambda app, **kwargs: served.append(app))
     cli.run_agent()
-    assert served == [{"provider": provider}]
+    assert len(served) == 1
+    runtime_kwargs = served[0]
+    assert runtime_kwargs["provider"] is provider
+    # 模型不可用时要能回退离线生成，runtime 必须保留制品发布通道。
+    assert isinstance(runtime_kwargs["publisher"], cli.ArtifactPublisher)
+    assert "provenance_log" in runtime_kwargs
     assert len(records) == 1 and records[0].startswith("model provider configured ")
     config = json.loads(records[0].split("model provider configured ", 1)[1])
     assert config == {

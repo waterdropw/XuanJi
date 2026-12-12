@@ -8,6 +8,7 @@ from xuanji_shu.agent_runtime import AgentUnavailable
 from xuanji_shu.contracts import AgentDecision, AgentRequest, DeviceHello, InputEvent
 from xuanji_shu.orchestrator import (
     AGENT_ERROR_UI_TEXT,
+    FALLBACK_DATA_KEY,
     UNSUPPORTED_ACTION_UI_TEXT,
     Orchestrator,
 )
@@ -79,6 +80,7 @@ async def test_handle_input_routes_decision_into_versioned_switch():
     assert switch["input_seq"] == 1
     assert switch["event_id"] == "e1"
     assert surface_components(switch["ui"])["notice"]["text"] == "来自模型"
+    assert FALLBACK_DATA_KEY not in switch["ui"]["dataModel"]
     assert switch["session_id"]
 
 
@@ -167,6 +169,36 @@ async def test_watermark_is_per_boot():
 
 
 # -- degradation paths --------------------------------------------------------
+
+
+class FallbackAgentClient(StubAgentClient):
+    """AgentClient double returning an offline-fallback decision."""
+
+    async def decide(self, request: AgentRequest) -> AgentDecision:
+        self.requests.append(request)
+        return AgentDecision(
+            session_id=request.session_id,
+            run_id=request.run_id,
+            message="离线兜底",
+            surface=panel_surface("离线兜底"),
+            fallback="offline",
+            fallback_reason="model_quota",
+        )
+
+
+@pytest.mark.asyncio
+async def test_offline_fallback_decision_marks_the_surface():
+    stub = FallbackAgentClient()
+    orch = make_orchestrator(stub)
+    orch.register(HELLO, "c1")
+    messages = await orch.handle_input(event(), connection_id="c1")
+    ui = messages[0]["ui"]
+    marker = ui["dataModel"][FALLBACK_DATA_KEY]
+    assert marker["mode"] == "offline"
+    assert marker["reason"] == "model_quota"
+    assert marker["run_id"] == stub.requests[0].run_id
+    # 页面本身不被改写，标记只是附加元数据
+    assert surface_components(ui)["notice"]["text"] == "离线兜底"
 
 
 @pytest.mark.asyncio

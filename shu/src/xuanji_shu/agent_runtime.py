@@ -6,11 +6,13 @@ locally and deterministically — the same request always yields the same
 message-only decision, so the vertical slice is verifiable with no
 network, no API key and no model.
 
-When a provider *is* configured its decision is used as-is; if it fails,
-the runtime does **not** disguise the failure as a deterministic answer —
-it logs a safe diagnostic line and raises ``AgentUnavailable`` so the
-caller (the Shu orchestrator) can show an error UI. Only the offline
-configuration serves the deterministic fallback.
+When a provider *is* configured its decision is used as-is. If the
+provider is *unavailable* (timeout / quota / unreachable) the runtime
+falls back to the same offline deterministic pipeline and marks the
+decision (``fallback="offline"``) so the caller can surface the
+degradation instead of an error UI. Non-availability failures (invalid
+response, contract mismatch) still raise ``AgentUnavailable``: a broken
+provider must not be hidden behind canned content.
 
 Offline decisions are message-only (``surface=None``): the shell renders
 deterministic message panels for pure-text answers, so no UI tree is
@@ -60,6 +62,12 @@ from .web_runtime import card_template
 from .web_runtime.threejs import scene_template
 
 logger = logging.getLogger(__name__)
+
+
+# 模型服务不可用（环境性故障：超时/配额/不可达）→ 自动回退离线确定性
+# 生成，并在决策上标记来源。其余 provider 失败（响应非法/契约不符）是
+# 缺陷，仍抛 AgentUnavailable，不用确定性素材掩盖。
+OFFLINE_FALLBACK_CODES = frozenset({"timeout", "model_quota", "unreachable"})
 
 
 class AgentUnavailable(Exception):
@@ -133,20 +141,33 @@ class AgentRuntime:
         try:
             decision = await self._provider.decide(request)
         except Exception as exc:
-            # Log only the provider class and exception class names:
-            # provider exceptions and request bodies may embed API keys
-            # or user text that must not reach the logs.
-            logger.error(
-                "agent provider %s failed with %s; refusing to answer "
-                "with a deterministic fallback",
-                type(self._provider).__name__,
-                type(exc).__name__,
-            )
             code = getattr(exc, "code", None)
-            raise AgentUnavailable(
-                "agent provider failed; no decision is available",
-                code=code if code in AGENT_ERROR_CODES else "unreachable",
-            ) from exc
+            if code not in OFFLINE_FALLBACK_CODES:
+                # Log only the provider class and exception class names:
+                # provider exceptions and request bodies may embed API keys
+                # or user text that must not reach the logs.
+                logger.error(
+                    "agent provider %s failed with %s; refusing to answer "
+                    "with a deterministic fallback",
+                    type(self._provider).__name__,
+                    type(exc).__name__,
+                )
+                raise AgentUnavailable(
+                    "agent provider failed; no decision is available",
+                    code=code if code in AGENT_ERROR_CODES else "unreachable",
+                ) from exc
+            # 环境性故障：模型不可用不改写成错误页，回退到与离线模式相同
+            # 的确定性生成；决策带 fallback 标记，枢据此上屏降级提示。
+            # 日志只含错误码，不含请求或凭据。
+            logger.warning(
+                "model provider unavailable (code=%s); falling back to "
+                "offline deterministic generation", code,
+            )
+            decision = await self._offline_decision(request, time.monotonic())
+            decision = decision.model_copy(update={
+                "fallback": "offline",
+                "fallback_reason": code,
+            })
         validate_negotiation(decision, request)
         return decision
 

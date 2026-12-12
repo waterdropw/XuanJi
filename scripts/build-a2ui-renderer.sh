@@ -29,7 +29,7 @@ if [ "${1:-}" != "--in-container" ]; then
   if command -v docker >/dev/null 2>&1 \
       && docker image inspect "$IMAGE" >/dev/null 2>&1 \
       && docker run --rm "$IMAGE" node --version >/dev/null 2>&1; then
-    echo ">>> A2UI 渲染器制品在 docker（$IMAGE）内构建（可复现 sha256）"
+    echo ">>> A2UI 渲染器制品在 docker（${IMAGE}）内构建（可复现 sha256）"
     exec docker run --rm -v "$ROOT":/repo -w /repo "$IMAGE" \
          bash /repo/scripts/build-a2ui-renderer.sh --in-container
   elif command -v docker >/dev/null 2>&1; then

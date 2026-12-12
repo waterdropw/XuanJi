@@ -11,8 +11,10 @@
 #     ws://10.0.2.2:8000/ws/v1；设备屏可选 VNC（SHU_QEMU_VNC=1，
 #     vnc://127.0.0.1:5900，与 GL 互斥）。
 #
-# 生成需要真实模型凭据：根目录 .env（KEY=VALUE）或显式环境变量；
-# 无凭据时浏览链路可用，生成请求会收到 Agent 错误提示页。
+# 生成默认使用真实模型：凭据放根目录 .env（KEY=VALUE）或显式环境变量；
+# 未配置时自动走离线确定性生成（内置卡片/页面/工作台模板），启动时会
+# 打印配置指引。模型不可用（429/超时/不可达）时自动回退离线生成，并在
+# 浏览器请求日志中提示。
 #
 # 可选环境变量：
 #   SHU_WITH_DEVICE=1  启动容器内真实 QEMU 设备（默认关闭，无需 Docker）
@@ -82,7 +84,7 @@ else
 fi
 for port in $PORTS; do
     if port_listening "$port"; then
-        echo "!! FAIL: 端口 $port 已被占用（demo 需要 $PORTS）" >&2
+        echo "!! FAIL: 端口 $port 已被占用（demo 需要 ${PORTS}）" >&2
         exit 1
     fi
 done
@@ -290,11 +292,31 @@ curl --max-time 5 -sf -o /dev/null -X POST \
       }
     }" || echo ">> 欢迎页下发失败（不阻断 demo）" >&2
 
-if [ -z "${XUANJI_GENESIS_CONFIG:-}" ] \
+# 模型配置检查：首次运行通常没有 .env。未配置时明确告知将走离线确定性
+# 生成，并给出最短配置路径，避免“发了请求却不知道为何没调用模型”。
+MODEL_MODE="已配置（不可用时自动回退离线）"
+MODEL_MISSING=0
+if [ "${SHU_DEMO_OFFLINE:-0}" = "1" ]; then
+    MODEL_MODE="强制离线（SHU_DEMO_OFFLINE=1）：确定性模板生成"
+elif [ -z "${XUANJI_GENESIS_CONFIG:-}" ] \
     && [ -z "${XUANJI_ANTHROPIC_AUTH_TOKEN:-}${ANTHROPIC_AUTH_TOKEN:-}" ] \
     && [ -z "${XUANJI_ANTHROPIC_API_KEY:-}${ANTHROPIC_API_KEY:-}" ] \
     && [ -z "${XUANJI_OPENAI_API_KEY:-}${OPENAI_API_KEY:-}" ]; then
-    echo ">> 注意：未检测到模型凭据（.env 或环境变量）；页面浏览链路可用，生成请求将收到错误提示页。"
+    MODEL_MODE="未配置：离线确定性生成（内置卡片/页面模板）"
+    MODEL_MISSING=1
+fi
+if [ "$MODEL_MISSING" = "1" ]; then
+    echo "--------------------------------------------------------------"
+    echo "  未检测到模型凭据，demo 将以离线确定性模式运行。"
+    echo "  订餐卡/订单卡/页面/三维工作台等请求仍会上屏，内容来自内置模板。"
+    echo "  启用真实模型生成：在仓库根目录创建 .env（每行一个 KEY=VALUE）："
+    echo "    XUANJI_ANTHROPIC_AUTH_TOKEN=<token>   # 或 ANTHROPIC_AUTH_TOKEN"
+    echo "    XUANJI_ANTHROPIC_API_KEY=<key>       # 或 ANTHROPIC_API_KEY"
+    echo "    XUANJI_ANTHROPIC_BASE_URL=<网关地址>  # 可选，Anthropic 兼容网关"
+    echo "    XUANJI_ANTHROPIC_MODEL=<模型名>       # 可选"
+    echo "  也可设置 XUANJI_GENESIS_CONFIG=<本地 Genesis 配置路径>。"
+    echo "  保存后 Ctrl-C 结束当前 demo，重新 make demo 即可生效。"
+    echo "--------------------------------------------------------------"
 fi
 
 echo
@@ -306,10 +328,11 @@ else
     echo "  形态：        纯浏览器（虚拟设备 shim，无需 Docker/QEMU）"
 fi
 echo "  浏览器体验：  http://127.0.0.1:$HUB_PORT/demo"
+echo "  模型：        ${MODEL_MODE}"
 if [ "$WITH_DEVICE" = "1" ] && [ "${SHU_QEMU_GL:-1}" = "0" ] && [ "${SHU_QEMU_VNC:-0}" = "1" ]; then
     echo "  设备屏(VNC)： vnc://127.0.0.1:5900"
 fi
-echo "  数据库：      $DB_PATH（跨次运行持久）"
+echo "  数据库：      ${DB_PATH}（跨次运行持久）"
 echo "  退出：        Ctrl-C（自动清理设备/宿主服务）"
 echo "=============================================================="
 echo

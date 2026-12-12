@@ -164,7 +164,7 @@ make demo-device   # 等价于 SHU_WITH_DEVICE=1 make demo
 ```
 
 注意事项：
-- 生成功能需要真实模型凭据：将其写入根目录 `.env` 文件（每行一个 KEY=VALUE）或导出为环境变量；未配置凭据时仍可浏览，生成时会显示错误页。
+- 生成默认使用真实模型：把凭据写入根目录 `.env`（每行一个 KEY=VALUE，如 `XUANJI_ANTHROPIC_AUTH_TOKEN=...`，可选 `XUANJI_ANTHROPIC_BASE_URL` / `XUANJI_ANTHROPIC_MODEL`）或导出为环境变量。未配置凭据时自动使用离线确定性生成（内置卡片/页面/工作台模板），启动时会打印配置指引；模型服务不可用（429/超时/不可达）时同样自动回退离线生成，浏览器请求日志会明确提示。
 - Demo 枢纽路由仅在 `SHU_DEMO=1` 时启用，生产环境永不注册。
 - `SHU_DB=<path>` 可持久化 Demo 数据库（默认 `output/demo/shu.db`）；按 Ctrl-C 会停止并清理全部组件。
 

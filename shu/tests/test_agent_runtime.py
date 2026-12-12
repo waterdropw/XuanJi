@@ -92,6 +92,50 @@ async def test_runtime_raises_agent_unavailable_when_provider_fails():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["model_quota", "timeout", "unreachable"])
+async def test_provider_unavailable_falls_back_offline(code):
+    runtime = AgentRuntime(
+        provider=StubProvider(error=AgentUnavailable("down", code=code))
+    )
+    decision = await runtime.decide(make_request("生成一张咖啡订单卡"))
+    assert decision.fallback == "offline"
+    assert decision.fallback_reason == code
+    # 与离线运行时同一确定性管线：没有 publisher 时退化为纯文本答复
+    assert decision.surface is None
+    assert decision.message == "生成一张咖啡订单卡"
+
+
+@pytest.mark.asyncio
+async def test_provider_contract_failure_does_not_fall_back():
+    runtime = AgentRuntime(
+        provider=StubProvider(
+            error=AgentUnavailable("bad payload", code="invalid_response")
+        )
+    )
+    with pytest.raises(AgentUnavailable) as exc:
+        await runtime.decide(make_request("生成一张咖啡订单卡"))
+    assert exc.value.code == "invalid_response"
+
+
+@pytest.mark.asyncio
+async def test_provider_unavailable_fallback_logs_without_request_text(caplog):
+    secret_text = "秘密请求 sk-secret-456"
+    runtime = AgentRuntime(
+        provider=StubProvider(
+            error=AgentUnavailable(
+                f"down after reading {secret_text}", code="model_quota")
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger="xuanji_shu.agent_runtime"):
+        decision = await runtime.decide(make_request(secret_text))
+    assert decision.fallback == "offline"
+    joined = "\n".join(record.getMessage() for record in caplog.records)
+    assert "model_quota" in joined
+    assert secret_text not in joined
+    assert "sk-secret-456" not in joined
+
+
+@pytest.mark.asyncio
 async def test_provider_failure_is_logged_safely(caplog):
     # The provider error carries the request text and a fake API key; the
     # runtime log must expose neither.

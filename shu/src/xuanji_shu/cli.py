@@ -247,8 +247,15 @@ def run_agent() -> None:
             "thinking_disabled": getattr(provider, "thinking_disabled", False),
             "endpoint_sha256": hashlib.sha256(endpoint.encode()).hexdigest(),
         }, sort_keys=True, allow_nan=False))
-        # 模型草稿的制品发布由 provider 自己的通道负责（见 model_provider）
-        runtime = AgentRuntime(provider=provider)
+        # 模型草稿的制品发布由 provider 自己的通道负责（见 model_provider）；
+        # runtime 也保留发布通道，供模型不可用时的离线兜底发布兜底页/卡片。
+        publisher = ArtifactPublisher(
+            os.environ.get("SHU_ARTIFACT_API_URL", DEFAULT_PUBLISH_BASE_URL)
+        )
+        runtime = AgentRuntime(
+            provider=provider, publisher=publisher,
+            provenance_log=offline_provenance_log(),
+        )
     app = create_agent_app(runtime)
     log_service_source("agent")
     uvicorn.run(app, host=settings["host"], port=settings["port"])
@@ -286,7 +293,14 @@ def run_agent_dev() -> None:
             "thinking_disabled": getattr(provider, "thinking_disabled", False),
             "endpoint_sha256": hashlib.sha256(endpoint.encode()).hexdigest(),
         }, sort_keys=True, allow_nan=False))
-        runtime = AgentRuntime(provider=provider)
+        # 同上：保留离线兜底的发布通道，模型不可用时仍能显示页面/卡片。
+        publisher = ArtifactPublisher(
+            os.environ.get("SHU_ARTIFACT_API_URL", DEFAULT_PUBLISH_BASE_URL)
+        )
+        runtime = AgentRuntime(
+            provider=provider, publisher=publisher,
+            provenance_log=offline_provenance_log(),
+        )
     app = create_agent_app(runtime)
     log_service_source("agent")
     uvicorn.run(

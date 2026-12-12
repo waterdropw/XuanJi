@@ -164,7 +164,7 @@ make demo-device   # = SHU_WITH_DEVICE=1 make demo
 ```
 
 Notes:
-- Generation requires real model credentials: put them in a root `.env` file (KEY=VALUE lines) or export them; without credentials the browse path works and generation shows the error page.
+- Generation uses a real model by default: put credentials in a root `.env` file (KEY=VALUE lines, e.g. `XUANJI_ANTHROPIC_AUTH_TOKEN=...`, with optional `XUANJI_ANTHROPIC_BASE_URL` / `XUANJI_ANTHROPIC_MODEL`) or export them. Without credentials the demo automatically serves deterministic offline content (built-in card/page/workbench templates) and prints setup guidance at startup; when the model service is unavailable (429/timeout/unreachable) it also falls back to offline and says so in the browser request log.
 - The demo hub routes are gated behind `SHU_DEMO=1` and are never registered in production.
 - `SHU_DB=<path>` keeps the demo database persistent across runs (default `output/demo/shu.db`); Ctrl-C tears everything down.
 

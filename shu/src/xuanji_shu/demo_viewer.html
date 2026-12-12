@@ -73,6 +73,7 @@
   #request-log .ok { color: var(--ok); }
   #request-log .err { color: var(--err); }
   #request-log .pending { color: var(--warn); }
+  #request-log .warn { color: var(--warn); }
   #history { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
   #history a { color: var(--accent); text-decoration: none; word-break: break-all; }
 </style>
@@ -113,7 +114,11 @@
   let currentDeviceId = null;
   let currentSrc = null;          // 已镜像的制品 URL（原始，10.0.2.2 形式）
   let pendingRequest = false;
+  let lastFallbackRun = null;     // 已提示过的离线兜底决策 run_id
   const seenSrcs = new Set();
+  const FALLBACK_REASONS = {
+    model_quota: "配额或限流", timeout: "请求超时", unreachable: "服务不可达",
+  };
 
   function logLine(cls, text) {
     const row = document.createElement("div");
@@ -147,6 +152,14 @@
     return null;
   }
 
+  // 枢在 surface.dataModel 里带回离线兜底标记：模型服务不可用时 agent
+  // 已自动切换确定性生成。正常决策没有该键，镜像提示保持沉默。
+  function fallbackMarker(view) {
+    const dataModel = view && view.ui && view.ui.dataModel;
+    const marker = dataModel && dataModel.xuanjiFallback;
+    return marker && typeof marker === "object" ? marker : null;
+  }
+
   function renderHistory() {
     historyEl.innerHTML = "";
     const items = [...seenSrcs].slice(-8).reverse();
@@ -165,6 +178,13 @@
     revInfo.textContent = view && view.view_rev
       ? `view_rev ${view.view_rev} · session ${view.session_id ?? "-"} · display ${view.display ?? "-"}`
       : "";
+    const fallback = fallbackMarker(view);
+    if (fallback && fallback.run_id !== lastFallbackRun) {
+      lastFallbackRun = fallback.run_id;
+      const reason = FALLBACK_REASONS[fallback.reason] || fallback.reason;
+      logLine("warn",
+        `模型服务不可用${reason ? `（${reason}）` : ""}，已自动切换离线生成`);
+    }
     if (src) {
       if (src !== currentSrc) {
         currentSrc = src;
@@ -190,7 +210,14 @@
     srcInfo.textContent = "当前为壳层快照页（非生成制品），以下为原始 UI 数据";
     preview.textContent = JSON.stringify(view && view.ui, null, 2);
     if (pendingRequest) {
-      revInfo.textContent += " · 生成中…";
+      if (fallback) {
+        // 纯文本兜底没有 PageView，不能只靠新页面出现来结束等待。
+        pendingRequest = false;
+        sendBtn.disabled = false;
+        logLine("ok", "生成完成：文本答复已上屏");
+      } else {
+        revInfo.textContent += " · 生成中…";
+      }
     }
   }
 

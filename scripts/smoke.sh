@@ -92,11 +92,11 @@ for k in range(0, len(px), 3):
 print(f"{hit / max(total, 1):.4f}")
 PYEOF
 )"
-    echo "帧$n（约$((n * 15))s）: 壳页面背景色(#0a0e1a)占比 ${ratio}"
+    echo "帧${n}（约$((n * 15))s）: 壳页面背景色(#0a0e1a)占比 ${ratio}"
     if python3 -c "import sys; sys.exit(0 if float('${ratio}') > 0.5 else 1)"; then
         pnmtopng "$PPM" > "$SHOT" 2>/dev/null || cp "$PPM" "$SHOT"
         hit=1
-        echo "=== 截图: $SHOT（命中帧已保存） ==="
+        echo "=== 截图: ${SHOT}（命中帧已保存） ==="
         break
     fi
     sleep 15

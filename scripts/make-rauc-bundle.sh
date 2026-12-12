@@ -18,7 +18,7 @@ OUT="${3:-$IMAGES/update.raucb}"
 ROOTFS="$IMAGES/rootfs.ext4"
 COMMON="$(dirname "$0")/../buildroot-external/board/xuanji/common"
 
-[ -f "$ROOTFS" ] || { echo "缺少镜像：$ROOTFS（先运行 make build）" >&2; exit 1; }
+[ -f "$ROOTFS" ] || { echo "缺少镜像：${ROOTFS}（先运行 make build）" >&2; exit 1; }
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -28,7 +28,7 @@ trap 'rm -rf "$WORK"' EXIT
 # 宿主 rauc 由 BR2_PACKAGE_HOST_RAUC 提供。
 HOST_DIR="$(dirname "$IMAGES")/host"
 RAUC="$HOST_DIR/bin/rauc"
-[ -x "$RAUC" ] || { echo "缺少宿主 rauc：$RAUC（defconfig 加 BR2_PACKAGE_HOST_RAUC=y 后重建）" >&2; exit 1; }
+[ -x "$RAUC" ] || { echo "缺少宿主 rauc：${RAUC}（defconfig 加 BR2_PACKAGE_HOST_RAUC=y 后重建）" >&2; exit 1; }
 
 # 注：不手写 sha256 —— RAUC 生成 bundle 时自动计算 digest（手写 hex 会报
 # "Unexpected digest for image rootfs.ext4 in input manifest"，历史坑）

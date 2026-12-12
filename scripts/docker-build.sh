@@ -84,7 +84,7 @@ if [ ! -d buildroot/.git ]; then
 fi
 
 docker image inspect "$IMAGE" >/dev/null 2>&1 || {
-    echo ">>> 构建容器镜像 $IMAGE（BASE_IMAGE=$BASE_IMAGE，APT_MIRROR=${APT_MIRROR:-官方源}）"
+    echo ">>> 构建容器镜像 ${IMAGE}（BASE_IMAGE=${BASE_IMAGE}，APT_MIRROR=${APT_MIRROR:-官方源}）"
     docker build --build-arg BASE_IMAGE="$BASE_IMAGE" --build-arg APT_MIRROR="$APT_MIRROR" -t "$IMAGE" docker/
 }
 

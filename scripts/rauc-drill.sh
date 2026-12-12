@@ -17,7 +17,7 @@ IMAGES="${1:-$REPO/buildroot/output/images}"
 
 for f in "$IMAGES/xuanji-ab.img" "$IMAGES/u-boot-pflash.img" \
          "$IMAGES/uboot-env.img"; do
-    [ -f "$f" ] || { echo "缺少产物 $f（先运行 make build）" >&2; exit 1; }
+    [ -f "$f" ] || { echo "缺少产物 ${f}（先运行 make build）" >&2; exit 1; }
 done
 
 # 清理残留 QEMU（上次异常中断可能占用串口 socket，导致新实例启动失败无输出）

@@ -135,6 +135,11 @@ class AgentDecision(BaseModel):
     # 枢按实际产物字段推导后仍受 agent_capabilities 约束。
     decision_profile: list[str] | None = None
     message: str
+    # 离线兜底标记：模型 provider 不可用（timeout / model_quota /
+    # unreachable）时 agent 已改用确定性离线生成。``fallback_reason``
+    # 是触发的结构化错误码，消费侧据此显示降级提示并计入指标。
+    fallback: Literal["offline"] | None = None
+    fallback_reason: str | None = None
     # A2UI v1.0 内联 surface payload（docs/display-composition.md §8）：
     # components 扁平邻接表 + dataModel，由 ui.validate_surface 按
     # 预装 catalog 校验；纯文本回答可为 None（壳渲染确定性消息面板）。
