@@ -61,8 +61,8 @@ DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 75  # ≈ 3 × 20s 设备心跳周期
 DEFAULT_DB_VACUUM_INTERVAL_SECONDS = 3600  # 1 hour
 DEFAULT_ARTIFACT_CLEANUP_INTERVAL_SECONDS = 600  # 10 minutes
 DEFAULT_ARTIFACT_MAX_BYTES = 500 * 1024 * 1024  # 500 MB
-# 页面引用的锁定引擎版本不参与配额驱逐；逗号分隔可覆盖。
-DEFAULT_ARTIFACT_PROTECTED_IDS = "threejs-engine"
+# 页面引用的锁定引擎/A2UI 渲染器/主题版本不参与配额驱逐；逗号分隔可覆盖。
+DEFAULT_ARTIFACT_PROTECTED_IDS = "threejs-engine,a2ui-renderer,a2ui-theme-luckin-dark"
 # 制品页外链资源 CSP（§8.3 已知缝隙收口）：提示词的 "no external
 # network resources" 是纪律，这里是校验。default-src 'none' 显式白名单；
 # 'self' 覆盖枢同源资源（引擎 ES module import()、后续 page.data 同源
@@ -301,6 +301,12 @@ class ArtifactPublishRequest(BaseModel):
     artifact_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")
     content: str = Field(min_length=1)
     content_type: str = Field(default="text/html; charset=utf-8", max_length=128)
+
+
+class SurfaceInputRequest(BaseModel):
+    """管理面输入注入：代替无键盘设备提交一次自然语言/动作输入。"""
+
+    text: str = Field(min_length=1)
 
 
 class DemoInputRequest(BaseModel):
@@ -867,6 +873,48 @@ def create_app(
     async def legacy_a2ui_push(surface_id: str, body: A2uiPushRequest) -> dict:
         return await a2ui_push_surface(resolve_surface(surface_id), surface_id, body)
 
+    async def _inject_surface_input(
+        device: dict, surface_id: str, text: str,
+    ) -> dict:
+        websocket = online_socket(device)
+        if websocket is None:
+            raise HTTPException(status_code=503, detail="device not online")
+        if surface_id not in store.list_surfaces(device["device_id"]):
+            raise HTTPException(status_code=404, detail="device surface not found")
+        # 水位之上取下一个序号：与端侧重放/去重语义共存，注入事件
+        # 不会被 accept_input 判为 stale_input_seq。
+        seq = store.input_watermark(device["device_id"], device["boot_id"]) + 1
+        event = InputEvent(
+            event_id=uuid4().hex,
+            input_seq=seq,
+            device_id=device["device_id"],
+            boot_id=device["boot_id"],
+            surface_id=surface_id,
+            text=text,
+        )
+        policy.mark_activity(device["device_id"], surface_id)
+        replies = await orchestrator.handle_input(
+            event, connection_id=device["connection_id"]
+        )
+        for reply in replies:
+            await pusher.send(websocket, reply)
+        return {
+            "device_id": device["device_id"],
+            "surface_id": surface_id,
+            "input_seq": seq,
+            "replies": [reply.get("type") for reply in replies],
+        }
+
+    @app.post("/v1/devices/{device_id}/surfaces/{surface_id}/input")
+    async def surface_input(
+        device_id: str, surface_id: str, body: SurfaceInputRequest,
+    ) -> dict:
+        require_surface(device_id, surface_id)
+        device = store.get_device(device_id)
+        if device is None:
+            raise HTTPException(status_code=404, detail="device not found")
+        return await _inject_surface_input(device, surface_id, body.text)
+
     @app.post("/v1/shared/counters/{key}")
     async def create_counter(key: str) -> dict:
         return store.create_counter(key)
@@ -937,34 +985,7 @@ def create_app(
                 if not online:
                     raise HTTPException(status_code=503, detail="no online device")
                 device = store.get_device(choose_device([d["device_id"] for d in online]))
-            websocket = online_socket(device)
-            if websocket is None:
-                raise HTTPException(status_code=503, detail="device not online")
-            if body.surface_id not in store.list_surfaces(device["device_id"]):
-                raise HTTPException(status_code=404, detail="device surface not found")
-            # 水位之上取下一个序号：与端侧重放/去重语义共存，注入事件
-            # 不会被 accept_input 判为 stale_input_seq。
-            seq = store.input_watermark(device["device_id"], device["boot_id"]) + 1
-            event = InputEvent(
-                event_id=uuid4().hex,
-                input_seq=seq,
-                device_id=device["device_id"],
-                boot_id=device["boot_id"],
-                surface_id=body.surface_id,
-                text=body.text,
-            )
-            policy.mark_activity(device["device_id"], body.surface_id)
-            replies = await orchestrator.handle_input(
-                event, connection_id=device["connection_id"]
-            )
-            for reply in replies:
-                await pusher.send(websocket, reply)
-            return {
-                "device_id": device["device_id"],
-                "surface_id": body.surface_id,
-                "input_seq": seq,
-                "replies": [reply.get("type") for reply in replies],
-            }
+            return await _inject_surface_input(device, body.surface_id, body.text)
 
     @app.websocket("/ws/v1")
     async def ws_v1(websocket: WebSocket) -> None:

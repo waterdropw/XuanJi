@@ -19,6 +19,7 @@ import uuid
 from typing import Any, Protocol
 from collections.abc import Awaitable, Callable
 
+from . import a2ui_host, a2ui_wire
 from .agent_runtime import AgentUnavailable
 from .artifacts import ArtifactStore
 from .contracts import (
@@ -34,6 +35,8 @@ from .registry import DeviceRegistry
 from .store import Store
 from .surfaces import SurfaceManager
 from .ui import CATALOG_ID, build_snapshot
+from .web_runtime import a2ui
+from .web_runtime.a2ui import theme as a2ui_theme
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,8 @@ class Orchestrator:
         self._artifact_base_url = (
             artifact_base_url.rstrip("/") if artifact_base_url else None
         )
+        # 共享计数器官方 SDK 宿主页制品 URL（惰性发布、内容寻址幂等）。
+        self._counter_host_src: str | None = None
         # connection_id -> the DeviceHello that connection presented
         self._bindings: dict[str, DeviceHello] = {}
         # (device_id, boot_id) -> highest input_seq accepted from that boot
@@ -111,10 +116,46 @@ class Orchestrator:
     def page_a2ui_sync(self, device_id: str, surface_id: str) -> dict | None:
         """Last pushed page.a2ui batch if it still matches the live view.
 
-        壳页页面（重）加载完成（PAGE_READY）后请求重放：只有批次仍与
-        当前视图同会话同 rev 且未灭屏时才返回，否则 ``None``。
+        壳页页面（重）加载完成（PAGE_READY）后请求重放：
+        1. 优先返回 SurfaceManager 缓存的同会话同 rev ``page.a2ui`` 批次；
+        2. 若无显式推送缓存但当前活跃视图匹配共享计数器订阅，则直接从
+           SQLite 读取最新计数值合成 ``updateDataModel``——确保离线重连、
+           Cog 崩溃重启或枢进程重启后均能精确恢复最新值。
         """
-        return self._surfaces.page_a2ui_sync(device_id, surface_id)
+        stored = self._surfaces.page_a2ui_sync(device_id, surface_id)
+        if stored is not None:
+            return stored
+        sub = self._store.counter_subscription(device_id, surface_id)
+        if sub is None:
+            return None
+        view = self._store.get_surface_view(device_id, surface_id)
+        if (
+            view is None
+            or view["ui"] is None
+            or view["display"] == "off"
+            or view["session_id"] != sub["session_id"]
+        ):
+            return None
+        state = self._store.get_counter(sub["key"])
+        if state is None:
+            return None
+        return {
+            "type": "page.a2ui",
+            "surface_id": surface_id,
+            "session_id": view["session_id"],
+            "view_rev": view["view_rev"],
+            "messages": [
+                {
+                    "version": a2ui.PROTOCOL_VERSION,
+                    "updateDataModel": {
+                        "surfaceId": "main",
+                        "path": "/counter/value",
+                        "value": state["value"],
+                    },
+                },
+            ],
+            "renderer": {"sdk": a2ui.SDK_VERSIONS, "protocol": a2ui.PROTOCOL_VERSION},
+        }
 
     def handle_ack(self, device_id: str, surface_id: str, view_rev: int) -> dict:
         """Answer ``surface.ack`` with ok or the revision mismatch."""
@@ -193,7 +234,7 @@ class Orchestrator:
         event = event.model_copy(update={"device_id": binding.device_id, "boot_id": binding.boot_id})
         # the watermark advances as soon as the event is accepted for
         # processing, so a retry or a slow duplicate can never re-run it
-        if event.text == "counter.increment":
+        if event.text in ("counter.increment", "a2ui:counter.increment"):
             with self._store.transaction():
                 subscription = self._store.counter_subscription(event.device_id, event.surface_id)
                 if subscription is None:
@@ -417,21 +458,68 @@ class Orchestrator:
         self._push = push
         self._delivery_activity = on_activity
 
+    def _ensure_counter_host_src(self) -> str | None:
+        """Publish (idempotently) the official A2UI SDK shared-counter host page."""
+        if self._artifacts is None or self._artifact_base_url is None:
+            return None
+        if self._counter_host_src is not None:
+            return self._counter_host_src
+        renderer = self._artifacts.publish(
+            a2ui.RENDERER_ARTIFACT_ID,
+            a2ui.renderer_bytes().decode("utf-8"),
+            content_type=a2ui.RENDERER_CONTENT_TYPE,
+        )
+        theme_id = a2ui_wire.DEFAULT_THEME_ID
+        theme_ref = self._artifacts.publish(
+            a2ui_theme.theme_artifact_id(theme_id),
+            a2ui_theme.theme_bytes(theme_id).decode("utf-8"),
+            content_type=a2ui_theme.THEME_CONTENT_TYPE,
+        )
+        html = a2ui_host.host_page_html(
+            a2ui_host.renderer_import_url(renderer["version"]),
+            probe_label="+1",
+            card_max_width=480,
+            theme_href=a2ui_theme.theme_artifact_ref(theme_id, theme_ref["version"]),
+            initial_messages=a2ui_wire.counter_wire_messages(0),
+        )
+        page = self._artifacts.publish("shared-counter-host", html)
+        self._counter_host_src = (
+            f"{self._artifact_base_url}"
+            f"{self._artifacts.url_path(page['artifact_id'], page['version'])}"
+        )
+        return self._counter_host_src
+
     def _counter_surface(self, value: int) -> dict:
-        """The shared-counter A2UI surface: the value is dataModel-bound."""
+        """Shared-counter surface: official A2UI SDK PageView when artifacts are enabled.
+
+        Falls back to a bound ``TextPanel`` only in lightweight unit tests
+        that instantiate ``Orchestrator`` without an ``ArtifactStore``.
+        """
+        src = self._ensure_counter_host_src()
+        if src is not None:
+            return build_snapshot(
+                {
+                    "surfaceId": "main",
+                    "catalogId": CATALOG_ID,
+                    "components": [
+                        {"id": "page", "component": {"type": "PageView", "src": src}},
+                    ],
+                    "dataModel": {"counter": {"value": value}},
+                },
+                message=str(value),
+            )
         return build_snapshot(
             {
                 "surfaceId": "main",
                 "catalogId": CATALOG_ID,
                 "components": [
-                    {"id": "root", "component": {
-                        "type": "Column", "children": ["value", "inc"]}},
-                    {"id": "value", "component": {
-                        "type": "Text",
-                        "text": {"path": "$.dataModel.counter.value"}}},
-                    {"id": "inc", "component": {
-                        "type": "Button", "text": "+1",
-                        "action": "counter.increment"}},
+                    {
+                        "id": "value",
+                        "component": {
+                            "type": "TextPanel",
+                            "text": {"path": "$.dataModel.counter.value"},
+                        },
+                    },
                 ],
                 "dataModel": {"counter": {"value": value}},
             },

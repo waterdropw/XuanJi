@@ -25,10 +25,7 @@
   #surface { position: fixed; inset: 0; z-index: 1; display: none; flex-direction: column;
     align-items: center; justify-content: center; padding: 6vmin; box-sizing: border-box;
     background: #0a0e1a; gap: 2vmin; }
-  .ui-text, .ui-panel { font-size: 4.5vmin; line-height: 1.5; text-align: center; }
-  .ui-col { display: flex; flex-direction: column; gap: 2vmin; align-items: center; }
-  .ui-btn { color: inherit; background: transparent; font: inherit; font-size: 3.6vmin;
-    padding: 1.6vmin 4vmin; border: .3vmin solid rgba(232,228,216,.4); border-radius: 1.5vmin; }
+  .ui-panel { font-size: 4.5vmin; line-height: 1.5; text-align: center; }
   .ui-page { width: 84vmin; height: 56vmin; border: .25vmin solid rgba(232,228,216,.3);
     background: #fff; }
   /* Scene3D 宿主组件：矩形 3D 视口，与 ui-page 同布局语义；嵌在 Row/Column
@@ -93,10 +90,10 @@ var diagnosticEnabled = PARAMS.get('diagnostics') === '1';
 var diagnosticBusy = false, diagnosticDirty = false, diagnosticSeq = 0, resyncAttempts = 0;
 var PAGE_ID = window.crypto && typeof window.crypto.randomUUID === 'function' ? window.crypto.randomUUID()
   : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
-var buttonNodes = Object.create(null);
 // 当前生成页 iframe（PageView）：诊断上报其内容盒，供 e2e 把页面内
 // 坐标（如模板上报的控件矩形）映射到屏幕坐标。
 var pageFrame = null;
+var pageReady = false;
 // 页面可见性下行（灭屏停绘/亮屏恢复）：资源生命周期基线——灭屏后页面
 // 不得继续渲染（rAF/GL 功耗与重建成本），页面销毁前也先通知停绘，
 // 避免"旧页面上屏最后动作"。iframe 跨源（sandbox 无 allow-same-origin），
@@ -121,21 +118,18 @@ var PAGE_MARKER_RE = /^XUANJI_(PAGE_READY|PAGE_GL_LOST|PAGE_GL_RESTORED|PICK:[a-
 var A2UI_ACTION_RE = /^[A-Za-z][A-Za-z0-9_.]{0,47}$/;
 var MAX_A2UI_PUSH_BYTES = 131072;
 var CATALOG_ID = 'xuanji/display@1';
-// 预装设备 catalog（xuanji/display@1）：与枢侧 ui.CATALOG 同源。授信锚点
-// 是 catalog 本身（A2UI 裁决 §8）：组件、props、事件都只能来自这里。
+// 预装极简设备宿主 catalog（xuanji/display@1）：与枢侧 ui.CATALOG 同源。
+// 通用 2D UI 全部经 PageView 走官方 A2UI v1.0 SDK 渲染器；壳页自身仅保留
+// TextPanel（系统提示/兜底）、PageView（沙箱页面容器）与 Scene3D（3D 视口）。
 var CATALOG = Object.freeze({
-  TextPanel: Object.freeze({ props: Object.freeze({ text: 1 }) }),
-  Text: Object.freeze({ props: Object.freeze({ text: 1 }) }),
-  Column: Object.freeze({ props: Object.freeze({}) }),
-  Button: Object.freeze({ props: Object.freeze({ text: 1, action: 1 }) }),
+  TextPanel: Object.freeze({ props: Object.freeze({ text: 1 }), childless: true }),
   PageView: Object.freeze({ props: Object.freeze({ src: 1 }), childless: true, required: Object.freeze(['src']) }),
   // 特权宿主组件（display-composition.md §3.2/§6）：矩形 3D 视口，src 只能
   // 是枢制品路由（/artifacts/<id>/v<n>，枢侧 catalog pattern 同源校验），
   // 指向受信 scene_spec 模板制品，绝不加载任意 URL/模型生成代码
   Scene3D: Object.freeze({ props: Object.freeze({ src: 1, mode: 1 }), childless: true, required: Object.freeze(['src']) })
 });
-var EVENTS = Object.freeze({ 'counter.increment': 1 });
-var COMPONENTS = Object.freeze({ TextPanel: 'ui-panel', Column: 'ui-col', Text: 'ui-text', Button: 'ui-btn', PageView: 'ui-page', Scene3D: 'ui-scene3d' });
+var COMPONENTS = Object.freeze({ TextPanel: 'ui-panel', PageView: 'ui-page', Scene3D: 'ui-scene3d' });
 var BINDING_RE = /^\$\.dataModel((?:\.[A-Za-z0-9_-]+)+)$/;
 var COMPONENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 function record(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
@@ -228,7 +222,6 @@ function validateSurface(payload) {
       var rendered = resolveValue(comp[k], model);
       if (typeof rendered !== 'string' || rendered.length > 8192) throw new Error('prop value');
       if (k === 'src' && !/^https?:\/\//.test(rendered)) throw new Error('src scheme');
-      if (k === 'action' && !own(EVENTS, rendered)) throw new Error('unknown action');
       textBytes += utf8Size(rendered);
       if (textBytes > 32768) throw new Error('text size');
       out.component[k] = comp[k]; // 绑定对象原样保留在载荷上，patch 后可重解析
@@ -268,7 +261,7 @@ function validateSurface(payload) {
     components: Object.freeze(comps.map(function (c) { return byId[c.id]; })),
     dataModel: model });
 }
-function buildSurface(payload, bounds) {
+function buildSurface(payload) {
   var byId = Object.create(null), referenced = Object.create(null);
   payload.components.forEach(function (c) { byId[c.id] = c; });
   payload.components.forEach(function (c) {
@@ -293,22 +286,9 @@ function buildSurface(payload, bounds) {
       pageFrame = el; pageRoot = true;
       return el;
     }
-    el = document.createElement(c.type === 'Button' ? 'button' : 'div');
+    el = document.createElement('div');
     el.className = COMPONENTS[c.type];
     el.textContent = resolveValue(c.text, payload.dataModel) || '';
-    if (c.type === 'Button') {
-      el.type = 'button';
-      el.addEventListener('pointerdown', function (e) {
-        e.stopPropagation();
-        if (session.display === 'on' && document.getElementById('surface').contains(el)) {
-          var action = resolveValue(c.action, payload.dataModel);
-          sendInput(action || (resolveValue(c.text, payload.dataModel) || '触控'));
-        }
-      });
-      var boundAction = resolveValue(c.action, payload.dataModel);
-      if (boundAction) bounds[boundAction] = el;
-    }
-    refsOf(entry).forEach(function (ch) { el.appendChild(build(ch)); });
     return el;
   }
   var rootEl = build(roots[0].id);
@@ -321,8 +301,8 @@ function clearBusiness() {
   surfaceEl.replaceChildren();
   surfaceEl.style.display = 'none';
   surfaceEl.className = '';
-  session.surface = null; session.sessionId = null; buttonNodes = Object.create(null);
-  pageFrame = null;
+  session.surface = null; session.sessionId = null;
+  pageFrame = null; pageReady = false;
 }
 function setDisplay(display) {
   var changed = session.display !== display;
@@ -366,6 +346,7 @@ addEventListener('message', function (ev) {
     // 会话/rev 匹配后才回放；无批可放时不回消息。Cog 崩溃重启、
     // WebKit 进程重建导致的页面重载由此恢复 SDK 直渲内容。
     if (data.marker === 'XUANJI_PAGE_READY') {
+      pageReady = true;
       send({ type: 'page.a2ui.sync', surface_id: 'main' });
     }
     reportDiagnostics();
@@ -412,22 +393,46 @@ function afterPaint() {
 function applySurface(payload, m) {
   // switch 路径不经 clearBusiness：旧页面销毁前先通知停绘，再替换
   notifyPageVisibility(false);
-  pageFrame = null;
+  pageFrame = null; pageReady = false;
   var surfaceEl = document.getElementById('surface');
-  // 根组件是 PageView 时进入全屏页面模式（无壳层边框/留白）。
-  var referenced = Object.create(null);
-  payload.components.forEach(function (c) {
-    refsOf(c).forEach(function (r) { referenced[r] = 1; });
-  });
-  var bounds = Object.create(null), built = buildSurface(payload, bounds);
+  var built = buildSurface(payload);
   surfaceEl.className = built.pageRoot ? 'page-mode' : '';
   // 所有验证/构建均已成功；从这里起一次同步提交，不会留下半个业务视图。
   surfaceEl.replaceChildren(built.el);
   surfaceEl.style.display = 'flex';
   session.surface = payload; session.sessionId = m.session_id; session.rev = m.view_rev;
-  buttonNodes = bounds;
   if (m.display !== undefined && m.display !== null) setDisplay(m.display);
   finishResync(); afterPaint(); reportDiagnostics();
+}
+function forwardDataModelOps(ops) {
+  if (!pageFrame || !pageReady || !pageFrame.contentWindow) return;
+  var messages = [];
+  ops.forEach(function (op) {
+    Object.keys(op.values).forEach(function (pointer) {
+      messages.push({
+        version: '1.0',
+        updateDataModel: { surfaceId: 'main', path: pointer, value: op.values[pointer] }
+      });
+    });
+  });
+  if (!messages.length || utf8Size(JSON.stringify(messages)) > MAX_A2UI_PUSH_BYTES) return;
+  try {
+    pageFrame.contentWindow.postMessage({ type: 'xuanji-page-a2ui', messages: messages }, '*');
+    pageMarkerSeq += 1;
+    pageMarkers.push({ seq: pageMarkerSeq, marker: 'XUANJI_A2UI_PUSH:' + messages.length });
+    if (pageMarkers.length > 64) pageMarkers.shift();
+  } catch (e) { /* 页面未就绪时由 PAGE_READY → page.a2ui.sync 补偿 */ }
+}
+function patchInPlacePageView(patched, m) {
+  if (!pageFrame || !session.surface) return false;
+  if (patched.components.length !== 1 || patched.components[0].component.type !== 'PageView') return false;
+  var nextSrc = resolveValue(patched.components[0].component.src, patched.dataModel);
+  if (nextSrc !== pageFrame.src) return false;
+  session.surface = patched; session.sessionId = m.session_id; session.rev = m.view_rev;
+  if (m.display !== undefined && m.display !== null) setDisplay(m.display);
+  forwardDataModelOps(m.ops);
+  finishResync(); afterPaint(); reportDiagnostics();
+  return true;
 }
 function patchSurface(m) {
   // A2UI updateDataModel：ops 是 JSON Pointer 键值更新，只改 dataModel，
@@ -534,7 +539,12 @@ function onMsg(ev) {
       if (typeof m.expires_at !== 'string' || !Number.isFinite(deadline)) throw new Error('expiry');
       if (deadline <= Date.now()) { requestResync(); return; }
     }
-    applySurface(m.type === 'surface.patch' ? patchSurface(m) : validateSurface(m.ui), m);
+    if (m.type === 'surface.patch') {
+      var patched = patchSurface(m);
+      if (!patchInPlacePageView(patched, m)) applySurface(patched, m);
+    } else {
+      applySurface(validateSurface(m.ui), m);
+    }
   } catch (e) { requestResync(); }
 }
 function send(obj) {
@@ -671,7 +681,6 @@ function diagnosticSnapshot() {
     var r = el.getBoundingClientRect();
     bounds[key] = { x: r.x, y: r.y, width: r.width, height: r.height };
   }
-  if (businessVisible) Object.keys(buttonNodes).forEach(function (key) { add(key, buttonNodes[key]); });
   if (session.display === 'on') add('surface.resync', document.getElementById('resync-button'));
   var pageViewBounds = null;
   if (businessVisible && visible(pageFrame)) {

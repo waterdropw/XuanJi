@@ -1194,3 +1194,125 @@ async def test_scene_spec_memory_is_bounded_per_provider():
     assert "s1" not in provider._scene_specs
     assert "session-63" in provider._scene_specs
     await provider.aclose()
+
+
+SAMPLE_A2UI_SURFACE = {
+    "components": [
+        {"id": "root", "component": "Card", "child": "col"},
+        {"id": "col", "component": "Column", "children": ["title", "confirm_btn"]},
+        {"id": "title", "component": "Text", "variant": "caption", "text": {"@path": "/title"}},
+        {
+            "id": "confirm_btn",
+            "component": "Button",
+            "variant": "primary",
+            "child": "confirm_txt",
+            "action": {"event": {"name": "panel.confirm"}},
+        },
+        {"id": "confirm_txt", "component": "Text", "text": "确认"},
+    ],
+    "dataModel": {"title": "系统状态面板"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["anthropic", "openai"])
+async def test_online_a2ui_surface_publishes_themed_host_page_and_provenance(
+        kind, tmp_path):
+    """在线模型产出官方 18 组件 a2ui_surface → 发布渲染器+主题+内嵌 wire 的 host 页。"""
+    from xuanji_shu.web_runtime import a2ui as a2ui_mod
+
+    store = ArtifactStore(tmp_path / "artifacts")
+    shu_app = create_shu_app(
+        artifact_store=store, artifact_base_url="http://10.0.2.2:8000"
+    )
+    asgi = httpx.ASGITransport(app=shu_app)
+    seen_envelopes: list[dict] = []
+
+    async def router(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "testserver":
+            return await asgi.handle_async_request(request)
+        body = json.loads(request.content)
+        user_msg = [m for m in body["messages"] if m["role"] == "user"][-1]
+        env = json.loads(user_msg["content"])
+        seen_envelopes.append(env)
+        decision = decision_payload(env, surface=None, a2ui_surface=SAMPLE_A2UI_SURFACE)
+        if kind == "anthropic":
+            return httpx.Response(200, json={
+                "content": [{"type": "tool_use", "name": "emit_decision", "input": decision}],
+            })
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps(decision)}}],
+        })
+
+    prov_path = tmp_path / "prov.jsonl"
+    transport = httpx.MockTransport(router)
+    if kind == "anthropic":
+        provider = AnthropicProvider(
+            api_key="k", model="m", transport=transport,
+            publish_base_url="http://testserver", provenance_log=prov_path,
+        )
+    else:
+        provider = OpenAICompatibleProvider(
+            api_key="k", model="m", transport=transport,
+            publish_base_url="http://testserver", provenance_log=prov_path,
+        )
+    try:
+        decision = await provider.decide(
+            make_request("生成一个状态面板", allowed_tools=[PAGE_RENDER_TOOL])
+        )
+    finally:
+        await provider.aclose()
+
+    assert seen_envelopes[0]["a2ui_catalog"]["catalog_id"] == a2ui_mod.CATALOG_ID
+    assert set(seen_envelopes[0]["a2ui_catalog"]["components"]) == a2ui_mod.BASIC_CATALOG_COMPONENTS
+    assert seen_envelopes[0]["a2ui_catalog"]["default_theme"] == "luckin-dark"
+    assert decision.artifact_request is not None
+    ref = decision.artifact_request.artifact
+    resolved = store.resolve(ref.artifact_id, ref.version, expected_integrity=ref.integrity)
+    page_html = resolved["content"].decode("utf-8")
+    assert "<!-- xuanji-a2ui-host:v1 -->" in page_html
+    assert "../a2ui-renderer/v1" in page_html
+    assert "../a2ui-theme-luckin-dark/v1" in page_html
+    assert "系统状态面板" in page_html
+    assert "panel.confirm" in page_html
+    records = [json.loads(line) for line in prov_path.read_text().splitlines() if line]
+    assert records[-1]["page_kind"] == "a2ui"
+    assert records[-1]["outcome"] == "published"
+
+
+@pytest.mark.asyncio
+async def test_invalid_a2ui_surface_degrades_to_page_draft_or_text(tmp_path):
+    """非法 a2ui_surface 不抛服务故障，自动回退到 page_draft 或纯文本。"""
+    store = ArtifactStore(tmp_path / "artifacts")
+    shu_app = create_shu_app(
+        artifact_store=store, artifact_base_url="http://10.0.2.2:8000"
+    )
+    asgi = httpx.ASGITransport(app=shu_app)
+
+    async def router(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "testserver":
+            return await asgi.handle_async_request(request)
+        body = json.loads(request.content)
+        env = json.loads([m for m in body["messages"] if m["role"] == "user"][-1]["content"])
+        bad_a2ui = {"components": [{"id": "root", "component": "NotAComponent"}]}
+        decision = decision_payload(env, surface=None, a2ui_surface=bad_a2ui)
+        return httpx.Response(200, json={
+            "content": [{"type": "tool_use", "name": "emit_decision", "input": decision}],
+        })
+
+    prov_path = tmp_path / "prov.jsonl"
+    provider = AnthropicProvider(
+        api_key="k", model="m", transport=httpx.MockTransport(router),
+        publish_base_url="http://testserver", provenance_log=prov_path,
+    )
+    try:
+        decision = await provider.decide(
+            make_request("做一个表单", allowed_tools=[PAGE_RENDER_TOOL])
+        )
+    finally:
+        await provider.aclose()
+
+    assert decision.artifact_request is None
+    records = [json.loads(line) for line in prov_path.read_text().splitlines() if line]
+    assert records[-1]["outcome"] == "text_only"
+    assert records[-1]["degrade_reason"] == "invalid_spec"

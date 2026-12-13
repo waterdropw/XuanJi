@@ -42,14 +42,20 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from . import profiles
+from . import a2ui_host, a2ui_wire, profiles
 from .agent_runtime import AgentUnavailable
 from .artifact_publisher import ArtifactPublishError, ArtifactPublisher
 from .contracts import AgentDecision, AgentRequest, ArtifactRef, ArtifactRequest
-from .page_assets import page_artifact_id, publish_engine_ref, publish_renderer_ref
+from .page_assets import (
+    page_artifact_id,
+    publish_engine_ref,
+    publish_renderer_ref,
+    publish_theme_ref,
+)
 from .provenance import ProvenanceLog, contract_record
 from .ui import CATALOG_ID, MAX_PROP_CHARS, build_snapshot, validate_surface
-from .web_runtime import card_template
+from .web_runtime import a2ui, card_template
+from .web_runtime.a2ui import theme as a2ui_theme
 from .web_runtime.threejs import scene_template
 
 logger = logging.getLogger(__name__)
@@ -175,23 +181,44 @@ _DECISION_SCHEMA_PROPERTIES: dict[str, Any] = {
         "required": ["template", "data"],
         "additionalProperties": False,
     },
+    "a2ui_surface": {
+        "type": ["object", "null"],
+        "description": (
+            "Official A2UI v1.0 2D UI rendered by the vendored A2UI SDK "
+            "renderer; only when the envelope contains a2ui_catalog. "
+            "Fields: theme (optional theme id from a2ui_catalog.themes, "
+            "default 'luckin-dark', or null for official default theme), "
+            "layout ('card' or 'full', default 'card'), components (non-empty "
+            "flat array of official A2UI v1.0 components with an id='root' "
+            "entry using only components in a2ui_catalog.components), and "
+            "optional dataModel (JSON object)."
+        ),
+        "properties": {
+            "theme": {"type": ["string", "null"]},
+            "layout": {"type": "string", "enum": ["card", "full"]},
+            "components": {"type": "array"},
+            "dataModel": {"type": ["object", "null"]},
+        },
+        "required": ["components"],
+        "additionalProperties": False,
+    },
 }
 _REQUIRED_FIELDS = ["session_id", "run_id", "message"]
 
 
-def _surface_tool_schema(ui_catalog: list[str]) -> dict[str, Any]:
-    """The pinned A2UI v1.0 surface schema the model must answer through.
+def _surface_tool_schema(_ui_catalog: list[str] | None = None) -> dict[str, Any]:
+    """The minimal shell fallback surface schema (``TextPanel`` only).
 
-    Component ``type`` is an enum over the request's catalog; the only
-    props described here are the shell's current text/action/src
-    vocabulary. Catalog validation in ``_validated_decision`` remains the
-    security boundary — this schema just keeps the model on-format.
+    Rich 2D UI uses ``a2ui_surface`` (official A2UI v1.0 18-component basic
+    catalog). Shell ``surface`` only retains ``TextPanel`` for system
+    notices / pure-text fallback.
     """
     return {
         "type": ["object", "null"],
         "description": (
-            "A2UI v1.0 inline surface: flat components adjacency list plus "
-            "dataModel. Null for pure-text answers."
+            "Optional minimal shell notice surface (TextPanel only). Omit "
+            "(null) for pure-text answers or when emitting a2ui_surface / "
+            "card_spec / scene_spec / page_draft."
         ),
         "properties": {
             "surfaceId": {"type": "string"},
@@ -207,18 +234,10 @@ def _surface_tool_schema(ui_catalog: list[str]) -> dict[str, Any]:
                             "properties": {
                                 "type": {
                                     "type": "string",
-                                    "enum": list(ui_catalog),
-                                    "description": "Exactly one of the allowed components.",
-                                },
-                                "child": {"type": "string"},
-                                "children": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "Referenced component ids.",
+                                    "enum": ["TextPanel"],
+                                    "description": "Minimal shell notice panel.",
                                 },
                                 "text": {"type": "string", "maxLength": MAX_PROP_CHARS},
-                                "action": {"type": "string", "enum": ["counter.increment"]},
-                                "src": {"type": "string"},
                             },
                             "additionalProperties": False,
                         },
@@ -241,6 +260,7 @@ def _user_content(
     template: dict[str, Any] | None = None,
     previous_spec: dict[str, Any] | None = None,
     card_templates: list[dict[str, Any]] | None = None,
+    a2ui_catalog: dict[str, Any] | None = None,
 ) -> str:
     """The JSON envelope the model actually reads the IDs from.
 
@@ -257,6 +277,8 @@ def _user_content(
     目录：每个条目含 name/version/spec_schema/example_spec，零 JS、不依
     赖引擎制品，只要页面能力与制品通道可用就下发；模型按请求域选择
     card_spec.template。
+    ``a2ui_catalog``（a2ui_catalog 字段）是官方 A2UI v1.0 18 组件目录与
+    白名单主题 ID（供模型产出 ``a2ui_surface``）。
     ``previous_spec``（scene_spec_previous 字段）是同一 session 上一轮
     已上屏的 scene_spec 基线：修改类请求以它为部件清单做增量修改，
     只在 page_template 同场下发（没有模板就没有 scene_spec 语义）。
@@ -276,6 +298,8 @@ def _user_content(
         envelope["page_template"] = template
     if card_templates:
         envelope["card_template"] = {"templates": card_templates}
+    if a2ui_catalog is not None:
+        envelope["a2ui_catalog"] = a2ui_catalog
     if template is not None and previous_spec is not None:
         envelope["scene_spec_previous"] = previous_spec
     return json.dumps(envelope, ensure_ascii=False)
@@ -404,7 +428,9 @@ class _ModelProvider:
         )
         self._engine_ref: dict[str, Any] | None = None
         self._renderer_ref: dict[str, Any] | None = None
+        self._theme_refs: dict[str, dict[str, Any]] = {}
         self._engine_failed = False
+        self._renderer_failed = False
         # 多轮场景编辑轻路线：同一 session 上一轮成功发布的 scene_spec
         # （normalize 后的）。worker 常驻，同 session 下一轮请求注入
         # envelope，模型基于上一轮部件清单做增量修改。容量有界：超限
@@ -456,36 +482,59 @@ class _ModelProvider:
         return self._engine_ref
 
     async def _renderer_import(self) -> dict[str, Any] | None:
-        """发布锁定的 A2UI 渲染器制品并返回页面 import 引用（3D 页必需）。
+        """发布锁定的 A2UI 渲染器制品并返回页面 import 引用（2D/3D 共用）。
 
-        与引擎制品同模式：独立版本化制品 + 相对版本 URL；发布失败关闭
-        本次渲染器能力（scene_spec 路径降级为纯文本，引擎不可用同语义）。
+        与引擎制品独立缓存失败状态：即使无 3D 引擎或引擎发布失败，官方
+        A2UI v1.0 2D 页面仍可正常发布。
         """
-        if self._publisher is None or self._engine_failed:
+        if self._publisher is None or self._renderer_failed:
             return None
         if self._renderer_ref is None:
             ref = await publish_renderer_ref(self._publisher)
             if ref is None:
                 logger.error(
-                    "renderer artifact publish failed; 3D import disabled")
-                self._engine_failed = True
+                    "renderer artifact publish failed; A2UI host import disabled")
+                self._renderer_failed = True
                 return None
             self._renderer_ref = ref
         return self._renderer_ref
 
+    async def _theme_ref(self, theme_id: str) -> dict[str, Any] | None:
+        if self._publisher is None:
+            return None
+        cached = self._theme_refs.get(theme_id)
+        if cached is not None:
+            return cached
+        ref = await publish_theme_ref(self._publisher, theme_id)
+        if ref is not None:
+            self._theme_refs[theme_id] = ref
+        return ref
+
+    async def _a2ui_envelope(self, request: AgentRequest) -> dict[str, Any] | None:
+        if PAGE_RENDER_TOOL not in request.allowed_tools:
+            return None
+        if self._publisher is None:
+            return None
+        renderer = await self._renderer_import()
+        if renderer is None:
+            return None
+        return {
+            "protocol_version": a2ui.PROTOCOL_VERSION,
+            "catalog_id": a2ui.CATALOG_ID,
+            "components": sorted(a2ui.BASIC_CATALOG_COMPONENTS),
+            "themes": sorted(a2ui_theme.THEME_IDS),
+            "default_theme": a2ui_wire.DEFAULT_THEME_ID,
+        }
+
     async def _page_envelope(
         self, request: AgentRequest,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None,
-               list[dict[str, Any]] | None]:
-        """引擎引用 + 受信场景模板 + 2D 卡片模板目录。
-
-        场景模板只在页面能力与引擎可用时下发；2D 卡片零 JS、不依赖
-        引擎/渲染器制品，只要页面能力与制品通道可用就下发，即使引擎
-        发布失败也不影响卡片路由。
-        """
+               list[dict[str, Any]] | None, dict[str, Any] | None]:
+        """引擎引用 + 受信场景模板 + 2D 卡片模板目录 + 官方 A2UI 目录。"""
         engine = await self._engine_envelope(request)
         scene = scene_template.template_envelope() if engine is not None else None
-        return engine, scene, self._card_envelope(request)
+        a2ui_env = await self._a2ui_envelope(request)
+        return engine, scene, self._card_envelope(request), a2ui_env
 
     def _card_envelope(self, request: AgentRequest) -> list[dict[str, Any]] | None:
         if PAGE_RENDER_TOOL not in request.allowed_tools:
@@ -628,6 +677,7 @@ class _ModelProvider:
         scene = payload.get("scene_spec") if isinstance(payload, dict) else None
         draft = None
         card = None
+        a2ui_spec = None
         page_kind = "none"
         degrade_reason: str | None = None
         if scene is not None:
@@ -645,6 +695,16 @@ class _ModelProvider:
                     card, decision, request)
                 if reason is None:
                     page_kind = "card"
+                elif degrade_reason is None:
+                    degrade_reason = reason
+        if page_kind == "none":
+            a2ui_spec = (payload.get("a2ui_surface")
+                         if isinstance(payload, dict) else None)
+            if a2ui_spec is not None:
+                decision, reason = await self._attach_a2ui_artifact(
+                    a2ui_spec, decision, request)
+                if reason is None:
+                    page_kind = "a2ui"
                 elif degrade_reason is None:
                     degrade_reason = reason
         if page_kind == "none":
@@ -670,10 +730,11 @@ class _ModelProvider:
             "page_kind": page_kind,
             "ui_sha256": ui_hash, "http_status": 200,
         }, sort_keys=True))
-        # 只记录生成尝试：已发布、模型给出 scene_spec/card_spec/page_draft 但被降级。
+        # 只记录生成尝试：已发布、模型给出 scene_spec/card_spec/a2ui_surface/page_draft 但被降级。
         # 纯文本回答不占用 provenance 日志（模型失败另由 decide 记录）。
         if (page_kind != "none" or scene is not None
-                or card is not None or draft is not None):
+                or card is not None or a2ui_spec is not None
+                or draft is not None):
             self._record_provenance(
                 request, started,
                 outcome="published" if page_kind != "none" else "text_only",
@@ -819,6 +880,52 @@ class _ModelProvider:
         decision.artifact_request = ArtifactRequest(artifact=ArtifactRef(**ref))
         return decision, None
 
+    async def _attach_a2ui_artifact(
+        self, spec: Any, decision: AgentDecision, request: AgentRequest,
+    ) -> tuple[AgentDecision, str | None]:
+        """把官方 A2UI v1.0 18 组件 ``a2ui_surface`` 编译并发布为 host 页制品。"""
+        if PAGE_RENDER_TOOL not in request.allowed_tools:
+            logger.info("a2ui surface dropped: %s not granted", PAGE_RENDER_TOOL)
+            return decision, "not_granted"
+        if self._publisher is None:
+            logger.info("a2ui surface dropped: no artifact publisher configured")
+            return decision, "no_publisher"
+        renderer = await self._renderer_import()
+        if renderer is None:
+            logger.info("a2ui surface dropped: renderer unavailable")
+            return decision, "renderer_unavailable"
+        try:
+            messages, theme_id, card_max_width = a2ui_wire.compile_a2ui_surface(spec)
+        except ValueError as exc:
+            logger.info("a2ui surface dropped: %s", str(exc)[:160])
+            return decision, "invalid_spec"
+        theme_href = None
+        if theme_id is not None:
+            tref = await self._theme_ref(theme_id)
+            if tref is not None:
+                theme_href = tref["href"]
+        try:
+            html = a2ui_host.host_page_html(
+                renderer["import"],
+                card_max_width=card_max_width,
+                theme_href=theme_href,
+                initial_messages=messages,
+            )
+        except ValueError as exc:
+            logger.info("a2ui surface host build failed: %s", str(exc)[:160])
+            return decision, "invalid_spec"
+        artifact_id = page_artifact_id(request.run_id)
+        try:
+            ref = await self._publisher.publish(artifact_id, html)
+        except ArtifactPublishError as exc:
+            logger.error(
+                "a2ui artifact publish failed (%s); degrading",
+                str(exc),
+            )
+            return decision, "publish_failed"
+        decision.artifact_request = ArtifactRequest(artifact=ArtifactRef(**ref))
+        return decision, None
+
     async def _attach_page_artifact(
         self, draft: Any, decision: AgentDecision, request: AgentRequest,
     ) -> tuple[AgentDecision, str | None]:
@@ -911,7 +1018,7 @@ class AnthropicProvider(_ModelProvider):
     async def _decide(
         self, request: AgentRequest, started: float,
     ) -> AgentDecision:
-        engine, template, card_templates = await self._page_envelope(request)
+        engine, template, card_templates, a2ui_catalog = await self._page_envelope(request)
         previous_spec = self._previous_spec(request)
         system_prompt = self._system_prompt(request)
         payload: dict[str, Any] = {
@@ -922,7 +1029,8 @@ class AnthropicProvider(_ModelProvider):
                 {"role": "user",
                  "content": _user_content(request, engine, template,
                                           previous_spec,
-                                          card_templates=card_templates)}
+                                          card_templates=card_templates,
+                                          a2ui_catalog=a2ui_catalog)}
             ],
             "tools": [_emit_decision_tool(request.ui_catalog)],
             "tool_choice": {
@@ -1038,7 +1146,7 @@ class OpenAICompatibleProvider(_ModelProvider):
     async def _decide(
         self, request: AgentRequest, started: float,
     ) -> AgentDecision:
-        engine, template, card_templates = await self._page_envelope(request)
+        engine, template, card_templates, a2ui_catalog = await self._page_envelope(request)
         previous_spec = self._previous_spec(request)
         system_prompt = self._system_prompt(request)
         payload = {
@@ -1051,7 +1159,8 @@ class OpenAICompatibleProvider(_ModelProvider):
                 {"role": "user",
                  "content": _user_content(request, engine, template,
                                           previous_spec,
-                                          card_templates=card_templates)},
+                                          card_templates=card_templates,
+                                          a2ui_catalog=a2ui_catalog)},
             ],
             "response_format": DECISION_RESPONSE_FORMAT,
             "max_completion_tokens": self.max_tokens,

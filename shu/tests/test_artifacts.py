@@ -114,8 +114,6 @@ def test_device_surface_accepts_pageview_and_rejects_bad_src():
         "surfaceId": "main",
         "catalogId": "xuanji/display@1",
         "components": [
-            {"id": "root", "component": {"type": "Column", "children": ["t", "p"]}},
-            {"id": "t", "component": {"type": "Text", "text": "页面"}},
             {"id": "p", "component": {
                 "type": "PageView", "src": "http://10.0.2.2:8000/artifacts/demo/v1"}},
         ],
@@ -136,7 +134,7 @@ def test_device_surface_accepts_pageview_and_rejects_bad_src():
         {"type": "PageView", "src": "javascript:alert(1)"},
         {"type": "PageView", "src": "data:text/html,<b>x</b>"},
         {"type": "PageView"},
-        {"type": "Text", "src": "https://evil"},
+        {"type": "TextPanel", "src": "https://evil"},
     ]:
         with pytest.raises(ValueError):
             validate_surface(surface_with(bad))
@@ -149,7 +147,7 @@ def test_device_surface_rejects_childless_pageview_with_children():
         "components": [
             {"id": "p", "component": {"type": "PageView", "src": "https://x",
                                       "children": ["t"]}},
-            {"id": "t", "component": {"type": "Text", "text": "in"}},
+            {"id": "t", "component": {"type": "TextPanel", "text": "in"}},
         ],
     }
     with pytest.raises(ValueError):

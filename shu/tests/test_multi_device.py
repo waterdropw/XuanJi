@@ -127,9 +127,9 @@ def test_shared_counter_broadcast_independent_revisions_and_offline_restart(tmp_
         assert "input_seq" not in second and "event_id" not in second
         view = app.state.store.get_surface_view("panel-1", "main")["ui"]
         counter_components = surface_components(view)
+        assert counter_components["value"]["type"] == "TextPanel"
         assert counter_components["value"]["text"] == {"path": "$.dataModel.counter.value"}
         assert view["dataModel"]["counter"]["value"] == 1
-        assert counter_components["inc"]["action"] == "counter.increment"
         assert not fake.requests
         # Same sequence, and same event id at a higher sequence, both no-ops.
         a.send_json(panel_input(text="counter.increment"))
@@ -529,7 +529,8 @@ def test_idle_power_is_device_scoped():
     store.close()
 
 
-def test_button_action_is_preserved_by_ui_catalog():
+def test_shell_catalog_rejects_retired_button_and_action():
+    """壳层不再持有 Button/action：通用 2D 按钮经官方 A2UI SDK PageView 上行。"""
     surface = {
         "surfaceId": "main",
         "catalogId": "xuanji/display@1",
@@ -539,8 +540,105 @@ def test_button_action_is_preserved_by_ui_catalog():
         ],
         "dataModel": {},
     }
-    component = validate_surface(surface)["components"][0]["component"]
-    assert component["text"] == "+1" and component["action"] == "counter.increment"
+    with pytest.raises(ValueError):
+        validate_surface(surface)
+
+
+def test_shared_counter_uses_official_a2ui_sdk_pageview_and_replays_on_sync(tmp_path):
+    """配置 ArtifactStore 时，共享计数器走官方 A2UI SDK host PageView + a2ui:counter.increment。"""
+    from xuanji_shu.artifacts import ArtifactStore
+
+    db_path = str(tmp_path / "shu.db")
+    artifacts = ArtifactStore(tmp_path / "artifacts")
+    app = create_app(
+        database_path=db_path,
+        agent_client=FakeAgentClient(),
+        artifact_store=artifacts,
+        artifact_base_url="http://10.0.2.2:8000",
+    )
+    with TestClient(app) as client, ExitStack() as stack:
+        a = connect(client, stack, "panel-1")
+        b = connect(client, stack, "panel-2")
+        client.post("/v1/shared/counters/demo")
+        assert client.post("/v1/shared/counters/demo/subscribe", json={
+            "device_id": "panel-1", "surface_id": "main", "session_id": "shared-session",
+        }).status_code == 200
+        sub_a = a.receive_json()
+        assert sub_a["type"] == "surface.switch"
+        comp = sub_a["ui"]["components"][0]["component"]
+        assert comp["type"] == "PageView"
+        assert "/artifacts/shared-counter-host/v" in comp["src"]
+        assert sub_a["ui"]["dataModel"] == {"counter": {"value": 0}}
+        # 校验发布的 host 页含官方渲染器、主题与初始 wire
+        page_html = client.get(comp["src"].replace("http://10.0.2.2:8000", "")).text
+        assert "<!-- xuanji-a2ui-host:v1 -->" in page_html
+        assert "counter.increment" in page_html
+        assert "../a2ui-theme-luckin-dark/v" in page_html
+
+        assert client.post("/v1/shared/counters/demo/subscribe", json={
+            "device_id": "panel-2", "surface_id": "main", "session_id": "shared-session",
+        }).status_code == 200
+        a.receive_json()
+        b.receive_json()
+
+        # 官方 SDK Button 经壳上行 "a2ui:counter.increment" → 同一共享计数事务 + surface.patch
+        a.send_json(panel_input(text="a2ui:counter.increment"))
+        pa, pb = a.receive_json(), b.receive_json()
+        assert pa["type"] == pb["type"] == "surface.patch"
+        assert pa["ops"] == pb["ops"] == [{"type": "updateDataModel", "values": {"/counter/value": 1}}]
+
+        # 页面重载触发 page.a2ui.sync → 从 DB 合成最新 updateDataModel（即使进程重启）
+        a.send_json({"type": "page.a2ui.sync", "surface_id": "main"})
+        synced = a.receive_json()
+        assert synced["type"] == "page.a2ui"
+        assert synced["messages"] == [{
+            "version": "1.0",
+            "updateDataModel": {"surfaceId": "main", "path": "/counter/value", "value": 1},
+        }]
+
+    # 枢进程重启后，page.a2ui.sync 依然从 SQLite 恢复最新计数 1
+    restarted = create_app(
+        database_path=db_path,
+        agent_client=FakeAgentClient(),
+        artifact_store=ArtifactStore(tmp_path / "artifacts"),
+        artifact_base_url="http://10.0.2.2:8000",
+    )
+    with TestClient(restarted) as client, ExitStack() as stack:
+        b = connect(client, stack, "panel-2")
+        replayed = b.receive_json()
+        assert replayed["type"] == "surface.switch"
+        assert replayed["ui"]["components"][0]["component"]["type"] == "PageView"
+        b.send_json({"type": "page.a2ui.sync", "surface_id": "main"})
+        synced = b.receive_json()
+        assert synced["type"] == "page.a2ui"
+        assert synced["messages"][0]["updateDataModel"]["value"] == 1
+
+
+def test_management_surface_input_endpoint_delivers_to_online_device():
+    """POST /v1/devices/{id}/surfaces/{sid}/input 注入输入并推送给在线设备。"""
+    fake = FakeAgentClient()
+    app = create_app(agent_client=fake)
+    with TestClient(app) as client, ExitStack() as stack:
+        assert client.post(
+            "/v1/devices/missing/surfaces/main/input", json={"text": "hi"}
+        ).status_code == 404
+        ws = connect(client, stack, "panel-1")
+        resp = client.post(
+            "/v1/devices/panel-1/surfaces/main/input",
+            json={"text": "生成一个面板"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["device_id"] == "panel-1"
+        assert body["input_seq"] == 1
+        assert body["replies"] == ["surface.switch"]
+        pushed = ws.receive_json()
+        assert pushed["type"] == "surface.switch"
+        assert fake.requests[-1].text == "生成一个面板"
+        stack.close()
+        assert client.post(
+            "/v1/devices/panel-1/surfaces/main/input", json={"text": "offline"}
+        ).status_code == 503
 
 
 def selected_body(**kwargs):

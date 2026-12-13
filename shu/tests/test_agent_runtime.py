@@ -75,7 +75,7 @@ async def test_runtime_returns_provider_decision():
             "surfaceId": "main",
             "catalogId": "xuanji/display@1",
             "components": [
-                {"id": "notice", "component": {"type": "Text", "text": "来自模型"}},
+                {"id": "notice", "component": {"type": "TextPanel", "text": "来自模型"}},
             ],
             "dataModel": {},
         },
