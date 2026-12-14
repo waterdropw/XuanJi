@@ -43,7 +43,7 @@ _COMPONENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # (``$.dataModel.counter.value``); internally they map onto RFC 6901
 # JSON Pointers, which is what ``surface.patch`` updateDataModel uses.
 _BINDING_RE = re.compile(r"^\$\.dataModel((?:\.[A-Za-z0-9_-]+)+)$")
-_TEXT_BEARING = frozenset({"TextPanel", "Text", "Button"})
+_TEXT_BEARING = frozenset({"TextPanel"})
 
 # Scene3D is a privileged host component (display-composition.md §6): the
 # shell must never load an arbitrary URL into it, only this hub's trusted
@@ -52,10 +52,10 @@ _TEXT_BEARING = frozenset({"TextPanel", "Text", "Button"})
 _SCENE_ARTIFACT_URL_PATTERN = (
     r"^https?://[^/]+/artifacts/[A-Za-z0-9_-]{1,64}/v[0-9]{1,6}$")
 
-# The device catalog: preinstalled, versioned, shared by hub and shell.
-# ``schema`` is a JSON Schema subset the minimal validator below supports;
-# ``childless`` / ``events`` carry the host safety properties the adjudication
-# requires to survive the migration.
+# The minimal device host catalog: preinstalled, versioned, shared by hub
+# and shell. Rich 2D UIs render via the vendored official A2UI v1.0 SDK
+# inside PageView; the shell itself only hosts TextPanel (system notices /
+# fallback), PageView (sandboxed iframe container), and Scene3D (3D viewport).
 CATALOG: dict[str, Any] = {
     "catalogId": CATALOG_ID,
     "components": {
@@ -65,30 +65,7 @@ CATALOG: dict[str, Any] = {
                 "properties": {"text": {"type": "string", "maxLength": MAX_PROP_CHARS}},
                 "additionalProperties": False,
             },
-        },
-        "Text": {
-            "schema": {
-                "type": "object",
-                "properties": {"text": {"type": "string", "maxLength": MAX_PROP_CHARS}},
-                "additionalProperties": False,
-            },
-        },
-        "Column": {
-            "schema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            },
-        },
-        "Button": {
-            "schema": {
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "maxLength": MAX_PROP_CHARS},
-                    "action": {"type": "string", "maxLength": MAX_PROP_CHARS},
-                },
-                "additionalProperties": False,
-            },
+            "childless": True,
         },
         "PageView": {
             "schema": {
@@ -131,7 +108,7 @@ CATALOG: dict[str, Any] = {
             "childless": True,
         },
     },
-    "events": {"counter.increment": True},
+    "events": {},
 }
 
 COMPONENT_NAMES = frozenset(CATALOG["components"])
@@ -331,11 +308,6 @@ def validate_surface(payload: Any) -> dict:
                 text_bytes += len(rendered.encode())
                 if text_bytes > MAX_TEXT_BYTES:
                     _fail(f"surface text exceeds byte limit {MAX_TEXT_BYTES}")
-            if key == "action":
-                if type_name != "Button":
-                    _fail("action is only valid on Button")
-                if is_binding or not isinstance(resolved, str) or resolved not in DECLARED_EVENTS:
-                    _fail(f"action {resolved!r} is not declared in the device catalog")
             checked_props[key] = value  # bindings stay intact on the wire
 
         child = component.get("child")
@@ -422,12 +394,4 @@ def build_snapshot(surface: Any, message: str) -> dict:
         if root["component"].get("text") is None:
             root["component"]["text"] = message
         return payload
-    if root_type == "Column":
-        notice = {"id": "notice", "component": {"type": "Text", "text": message}}
-        children = root["component"].get("children", [])
-        root["component"]["children"] = ["notice", *children]
-        return {
-            **payload,
-            "components": [notice, *payload["components"]],
-        }
     return payload

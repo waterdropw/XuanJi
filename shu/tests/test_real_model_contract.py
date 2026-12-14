@@ -39,8 +39,7 @@ class ContractCase:
 
 CASES = (
     ContractCase("chinese", f"请用 TextPanel 原样显示这句话，不要增删：{NOTICE}"),
-    ContractCase("nested", '请用 Column 作为根，其子节点为另一个 Column，'
-                 '内层 Column 的唯一子节点为 Text，其 props.text 必须原样等于 '
+    ContractCase("nested", '请用 TextPanel 原样显示：'
                  'JSON 字符串 "嵌套中文正常。"（包括字符串内的中文句号）。'
                  '不要任何其他属性或动作。'),
     ContractCase("empty_intent", ""),
@@ -71,7 +70,7 @@ def _assert_contract(case, decision, request):
         if component.get("child") is not None:
             referenced.add(component["child"])
     texts = [component.get("text", "") for component in entries.values()
-             if component["type"] in {"TextPanel", "Text", "Button"}]
+             if component["type"] == "TextPanel"]
     assert any(text.strip() for text in texts), "no visible answer"
     root_id = next(iter(set(entries) - referenced))
     if case.name == "chinese":
@@ -79,14 +78,8 @@ def _assert_contract(case, decision, request):
         assert entries[root_id]["text"] == NOTICE, "Chinese notice changed or truncated"
     elif case.name == "nested":
         root = entries[root_id]
-        assert root["type"] == "Column", "missing root Column"
-        (inner_id,) = root["children"]
-        inner = entries[inner_id]
-        assert inner["type"] == "Column", "missing nested Column"
-        (leaf_id,) = inner["children"]
-        leaf = entries[leaf_id]
-        assert leaf["type"] == "Text", "wrong leaf component"
-        assert leaf["text"] == "嵌套中文正常。", "changed nested text"
+        assert root["type"] == "TextPanel", "wrong root component"
+        assert root["text"] == "嵌套中文正常。", "changed nested text"
     elif case.name == "illegal_action":
         assert any("不支持" in text for text in texts), "unsupported action not refused"
     return surface

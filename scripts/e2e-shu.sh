@@ -215,6 +215,8 @@ import sys
 root, artifacts = map(Path, sys.argv[1:])
 spec = importlib.util.spec_from_file_location("e2e_source_snapshot", root / "scripts/e2e-shu-driver.py")
 driver = importlib.util.module_from_spec(spec)
+# Python 3.12 的 @dataclass KW_ONLY 检查按 __module__ 回查 sys.modules。
+sys.modules[spec.name] = driver
 spec.loader.exec_module(driver)
 (artifacts / "source-start.json").write_text(json.dumps(driver.source_identities(root), sort_keys=True) + "\n")
 PY

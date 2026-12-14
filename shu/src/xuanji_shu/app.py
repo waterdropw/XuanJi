@@ -36,7 +36,7 @@ import re
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.websockets import WebSocketDisconnect, WebSocketState
@@ -61,28 +61,41 @@ DEFAULT_HEARTBEAT_TIMEOUT_SECONDS = 75  # ≈ 3 × 20s 设备心跳周期
 DEFAULT_DB_VACUUM_INTERVAL_SECONDS = 3600  # 1 hour
 DEFAULT_ARTIFACT_CLEANUP_INTERVAL_SECONDS = 600  # 10 minutes
 DEFAULT_ARTIFACT_MAX_BYTES = 500 * 1024 * 1024  # 500 MB
-# 页面引用的锁定引擎版本不参与配额驱逐；逗号分隔可覆盖。
-DEFAULT_ARTIFACT_PROTECTED_IDS = "threejs-engine"
+# 页面引用的锁定引擎/A2UI 渲染器/主题版本不参与配额驱逐；逗号分隔可覆盖。
+DEFAULT_ARTIFACT_PROTECTED_IDS = "threejs-engine,a2ui-renderer,a2ui-theme-luckin-dark"
 # 制品页外链资源 CSP（§8.3 已知缝隙收口）：提示词的 "no external
 # network resources" 是纪律，这里是校验。default-src 'none' 显式白名单；
-# 'self' 覆盖枢同源资源（引擎 ES module import()、后续 page.data 同源
-# WS）；'unsafe-inline' 承载 page_draft/卡片模板的单文件内联代码；
-# data:/blob: 承载程序化纹理与内联资产。不设 frame-ancestors——设备壳
-# 是跨源 iframe 合法加载方。sandbox opaque origin 下 CSP 匹配仍以文档
-# URL（枢源）为准，故 'self' 生效而公网源全部被拒。
-ARTIFACT_CONTENT_SECURITY_POLICY = (
+# 'unsafe-inline' 承载 page_draft/卡片模板的单文件内联代码；data:/blob:
+# 承载程序化纹理与内联资产。不设 frame-ancestors——设备壳是跨源 iframe
+# 合法加载方。
+# 注意：PageView iframe 是 sandbox opaque origin——按 CSP 规范，'self' 在
+# 无同源概念的文档里不匹配任何 URL（设备端实测 WPE WebKit 2.50 会预网络
+# 拦截），因此 PageView 内的模块 import()/fetch 必须显式列出枢自身 origin
+# 才能放行；每次响应按请求 Host 动态生成，白名单语义不变（枢以外源全部
+# 被拒）。
+_ARTIFACT_CSP_TEMPLATE = (
     "default-src 'none'; "
-    "script-src 'self' 'unsafe-inline'; "
-    "style-src 'self' 'unsafe-inline' data:; "
-    "img-src 'self' data: blob:; "
-    "media-src 'self' data: blob:; "
-    "font-src 'self' data:; "
-    "connect-src 'self'; "
-    "worker-src 'self' blob:; "
+    "script-src 'self' {origin} 'unsafe-inline'; "
+    "style-src 'self' {origin} 'unsafe-inline' data:; "
+    "img-src 'self' {origin} data: blob:; "
+    "media-src 'self' {origin} data: blob:; "
+    "font-src 'self' {origin} data:; "
+    "connect-src 'self' {origin}; "
+    "worker-src 'self' {origin} blob:; "
+    # Scene3D 宿主组件在 A2UI 页内创建嵌套场景 iframe（同枢制品路由）。
+    "frame-src 'self' {origin}; "
     "object-src 'none'; "
     "base-uri 'self'; "
     "form-action 'none'"
 )
+
+
+def artifact_content_security_policy(origin: str) -> str:
+    """Build the artifact-page CSP; ``origin`` is the hub's scheme://authority."""
+    # 防御：origin 仅接受 http(s) authority 形态，避免策略注入。
+    if not re.fullmatch(r"https?://[A-Za-z0-9.\-_~:\[\]]+", origin):
+        raise ValueError(f"invalid csp origin {origin!r}")
+    return _ARTIFACT_CSP_TEMPLATE.format(origin=origin)
 
 # 页数据 feed（page-data-feed v1：卡片绑定同源轮询）。feed 名 2–3 段小写；
 # 值只允许标量（§6 数据型：数字/布尔/短字符串），文案同源展示不入库 HTML。
@@ -301,6 +314,12 @@ class ArtifactPublishRequest(BaseModel):
     artifact_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")
     content: str = Field(min_length=1)
     content_type: str = Field(default="text/html; charset=utf-8", max_length=128)
+
+
+class SurfaceInputRequest(BaseModel):
+    """管理面输入注入：代替无键盘设备提交一次自然语言/动作输入。"""
+
+    text: str = Field(min_length=1)
 
 
 class DemoInputRequest(BaseModel):
@@ -607,7 +626,9 @@ def create_app(
         return meta
 
     @app.get("/artifacts/{artifact_id}/v{version}")
-    async def artifact_content(artifact_id: str, version: int) -> Response:
+    async def artifact_content(
+        artifact_id: str, version: int, request: Request,
+    ) -> Response:
         """端侧展示容器加载的制品内容（重算完整性后原样返回）。"""
         if artifact_store is None:
             raise HTTPException(status_code=503, detail="artifact store disabled")
@@ -621,8 +642,11 @@ def create_app(
             headers={
                 "X-Artifact-Integrity": resolved["integrity"],
                 "X-Artifact-Version": str(resolved["version"]),
-                # 外链资源 CSP：阻断制品页访问枢以外的任何网络源（§8.3）
-                "Content-Security-Policy": ARTIFACT_CONTENT_SECURITY_POLICY,
+                # 外链资源 CSP：阻断制品页访问枢以外的任何网络源（§8.3）。
+                # origin 按请求 Host 动态生成：opaque origin iframe 里
+                # 'self' 不匹配任何 URL，模块 import()/fetch 需显式枢源。
+                "Content-Security-Policy": artifact_content_security_policy(
+                    f"{request.url.scheme}://{request.url.netloc}"),
                 # PageView 是 sandbox opaque origin 的 iframe：页面制品动态
                 # import() 引擎制品属于跨源模块加载，需要放行（制品是公开
                 # 页面内容，无凭据语义）
@@ -867,6 +891,48 @@ def create_app(
     async def legacy_a2ui_push(surface_id: str, body: A2uiPushRequest) -> dict:
         return await a2ui_push_surface(resolve_surface(surface_id), surface_id, body)
 
+    async def _inject_surface_input(
+        device: dict, surface_id: str, text: str,
+    ) -> dict:
+        websocket = online_socket(device)
+        if websocket is None:
+            raise HTTPException(status_code=503, detail="device not online")
+        if surface_id not in store.list_surfaces(device["device_id"]):
+            raise HTTPException(status_code=404, detail="device surface not found")
+        # 水位之上取下一个序号：与端侧重放/去重语义共存，注入事件
+        # 不会被 accept_input 判为 stale_input_seq。
+        seq = store.input_watermark(device["device_id"], device["boot_id"]) + 1
+        event = InputEvent(
+            event_id=uuid4().hex,
+            input_seq=seq,
+            device_id=device["device_id"],
+            boot_id=device["boot_id"],
+            surface_id=surface_id,
+            text=text,
+        )
+        policy.mark_activity(device["device_id"], surface_id)
+        replies = await orchestrator.handle_input(
+            event, connection_id=device["connection_id"]
+        )
+        for reply in replies:
+            await pusher.send(websocket, reply)
+        return {
+            "device_id": device["device_id"],
+            "surface_id": surface_id,
+            "input_seq": seq,
+            "replies": [reply.get("type") for reply in replies],
+        }
+
+    @app.post("/v1/devices/{device_id}/surfaces/{surface_id}/input")
+    async def surface_input(
+        device_id: str, surface_id: str, body: SurfaceInputRequest,
+    ) -> dict:
+        require_surface(device_id, surface_id)
+        device = store.get_device(device_id)
+        if device is None:
+            raise HTTPException(status_code=404, detail="device not found")
+        return await _inject_surface_input(device, surface_id, body.text)
+
     @app.post("/v1/shared/counters/{key}")
     async def create_counter(key: str) -> dict:
         return store.create_counter(key)
@@ -937,34 +1003,7 @@ def create_app(
                 if not online:
                     raise HTTPException(status_code=503, detail="no online device")
                 device = store.get_device(choose_device([d["device_id"] for d in online]))
-            websocket = online_socket(device)
-            if websocket is None:
-                raise HTTPException(status_code=503, detail="device not online")
-            if body.surface_id not in store.list_surfaces(device["device_id"]):
-                raise HTTPException(status_code=404, detail="device surface not found")
-            # 水位之上取下一个序号：与端侧重放/去重语义共存，注入事件
-            # 不会被 accept_input 判为 stale_input_seq。
-            seq = store.input_watermark(device["device_id"], device["boot_id"]) + 1
-            event = InputEvent(
-                event_id=uuid4().hex,
-                input_seq=seq,
-                device_id=device["device_id"],
-                boot_id=device["boot_id"],
-                surface_id=body.surface_id,
-                text=body.text,
-            )
-            policy.mark_activity(device["device_id"], body.surface_id)
-            replies = await orchestrator.handle_input(
-                event, connection_id=device["connection_id"]
-            )
-            for reply in replies:
-                await pusher.send(websocket, reply)
-            return {
-                "device_id": device["device_id"],
-                "surface_id": body.surface_id,
-                "input_seq": seq,
-                "replies": [reply.get("type") for reply in replies],
-            }
+            return await _inject_surface_input(device, body.surface_id, body.text)
 
     @app.websocket("/ws/v1")
     async def ws_v1(websocket: WebSocket) -> None:
@@ -1282,6 +1321,10 @@ async def _handle_message(
             raise ValueError("page.a2ui.sync requires a surface_id")
         device_id = orchestrator.authorize_surface(connection_id, surface_id)
         replay = orchestrator.page_a2ui_sync(device_id, surface_id)
+        if replay is not None:
+            # 标记为重放：壳页收到时若本页实例已收到过推送（sync 响应与
+            # 推送在下行队列中竞速），丢弃以防重复 createSurface。
+            replay["replayed"] = True
         return [replay] if replay is not None else []
     logger.warning("unknown message type %r", kind)
     return [_error("unknown_type")]

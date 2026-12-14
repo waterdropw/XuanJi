@@ -114,8 +114,6 @@ def test_device_surface_accepts_pageview_and_rejects_bad_src():
         "surfaceId": "main",
         "catalogId": "xuanji/display@1",
         "components": [
-            {"id": "root", "component": {"type": "Column", "children": ["t", "p"]}},
-            {"id": "t", "component": {"type": "Text", "text": "页面"}},
             {"id": "p", "component": {
                 "type": "PageView", "src": "http://10.0.2.2:8000/artifacts/demo/v1"}},
         ],
@@ -136,7 +134,7 @@ def test_device_surface_accepts_pageview_and_rejects_bad_src():
         {"type": "PageView", "src": "javascript:alert(1)"},
         {"type": "PageView", "src": "data:text/html,<b>x</b>"},
         {"type": "PageView"},
-        {"type": "Text", "src": "https://evil"},
+        {"type": "TextPanel", "src": "https://evil"},
     ]:
         with pytest.raises(ValueError):
             validate_surface(surface_with(bad))
@@ -149,7 +147,7 @@ def test_device_surface_rejects_childless_pageview_with_children():
         "components": [
             {"id": "p", "component": {"type": "PageView", "src": "https://x",
                                       "children": ["t"]}},
-            {"id": "t", "component": {"type": "Text", "text": "in"}},
+            {"id": "t", "component": {"type": "TextPanel", "text": "in"}},
         ],
     }
     with pytest.raises(ValueError):
@@ -240,11 +238,13 @@ def test_artifact_content_endpoint_serves_page_with_integrity_header(tmp_path: P
         # PageView 是 sandbox opaque origin：页面制品跨源 import() 引擎制品
         # 依赖该 CORS 头（e2e three 步骤实测此加载方式）
         assert response.headers["access-control-allow-origin"] == "*"
-        # 外链资源 CSP：提示词纪律之外的第二道校验（§8.3 缝隙收口）
+        # 外链资源 CSP：提示词纪律之外的第二道校验（§8.3 缝隙收口）。
+        # opaque origin iframe 里 'self' 不匹配任何 URL：CSP 必须显式列出
+        # 枢自身 origin（按请求 Host 动态生成）才能放行模块 import()/fetch。
         csp = response.headers["content-security-policy"]
         assert csp.startswith("default-src 'none'")
-        assert "script-src 'self' 'unsafe-inline'" in csp
-        assert "connect-src 'self'" in csp
+        assert "script-src 'self' http://testserver 'unsafe-inline'" in csp
+        assert "connect-src 'self' http://testserver" in csp
         assert "object-src 'none'" in csp
         # 未知版本 404；重复发布同内容不追加版本
         assert client.get("/artifacts/demo-page/v9").status_code == 404

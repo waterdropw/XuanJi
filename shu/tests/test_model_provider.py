@@ -507,11 +507,13 @@ async def test_requests_omit_empty_optionals(provider_factory):
     payload = json.loads(captured[0].content)
     user_message = [m for m in payload["messages"] if m["role"] == "user"][-1]
     envelope = json.loads(user_message["content"])
+    from xuanji_shu.web_runtime.a2ui import BASIC_CATALOG_COMPONENTS
+
     assert envelope == {
         "session_id": "s1",
         "run_id": "r1",
         "text": "你好",
-        "ui_catalog": ["TextPanel", "Column", "Text", "Button", "Scene3D"],
+        "ui_catalog": sorted(BASIC_CATALOG_COMPONENTS),
     }
     await provider.aclose()
 
@@ -558,8 +560,11 @@ async def test_anthropic_surface_schema_pins_structure():
     entry = surface["properties"]["components"]["items"]
     assert entry["required"] == ["id", "component"]
     component = entry["properties"]["component"]
-    assert component["properties"]["type"]["enum"] == ["TextPanel", "Button"]
-    assert component["properties"]["action"]["enum"] == ["counter.increment"]
+    assert component["properties"]["type"]["enum"] == ["TextPanel"]
+    assert "action" not in component["properties"]
+    a2ui_schema = schema["properties"]["a2ui_surface"]
+    assert a2ui_schema["required"] == ["components"]
+    assert a2ui_schema["properties"]["layout"]["enum"] == ["card", "full"]
     await provider.aclose()
 
 
@@ -974,7 +979,9 @@ async def test_provider_system_prompt_override_reaches_payload(provider_factory)
         system = next(
             m["content"] for m in payload["messages"] if m["role"] == "system"
         )
-    assert system == "CUSTOM TextPanel, Column, Text, Button, Scene3D PROMPT {braces}"
+    from xuanji_shu.web_runtime.a2ui import BASIC_CATALOG_COMPONENTS
+
+    assert system == f"CUSTOM {', '.join(sorted(BASIC_CATALOG_COMPONENTS))} PROMPT {{braces}}"
     await provider.aclose()
 
 

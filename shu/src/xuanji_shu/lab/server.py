@@ -54,7 +54,7 @@ from .ui import HTML_PAGE
 logger = logging.getLogger(__name__)
 
 DEFAULT_ARTIFACT_DIR = "xuanji-artifacts-lab"
-DEFAULT_UI_CATALOG = ["TextPanel", "Column", "Text", "Button"]
+DEFAULT_UI_CATALOG = sorted(a2ui.BASIC_CATALOG_COMPONENTS)
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 ProviderFactory = Callable[[Any, profiles.GenerationProfile], Any]

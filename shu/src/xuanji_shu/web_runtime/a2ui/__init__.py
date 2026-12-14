@@ -23,10 +23,9 @@
   （与 three.js r170 同模式）。PageView iframe 是 sandbox opaque origin，
   跨源导入依赖枢制品路由的 ``Access-Control-Allow-Origin: *``。渲染器不进
   rootfs——SDK 升级走制品通道，不需要重新刷机。
-* **组件版本兼容性锚**：模型侧 ``emit_decision`` 下发的 ``ui_catalog`` 必须
-  与渲染端 basicCatalog v1 同源（``BASIC_CATALOG_COMPONENTS`` 是单一事实源
-  指纹）；协议版本必须 1.x。两端不一致时枢侧受信适配（a2ui_compat）仍是
-  低配壳页 fallback，SDK 渲染器用于完全兼容路径。
+* **组件版本兼容性锚**：模型侧 ``emit_decision`` 下发的 ``ui_catalog`` 与
+  ``a2ui_catalog`` 均以 ``BASIC_CATALOG_COMPONENTS`` 为单一事实源指纹；协议
+  版本必须 1.x，所有 2D 结构化 UI 经官方 SDK 渲染器在 PageView 内直渲。
 
 许可证：Apache-2.0（上游 a2ui-project/a2ui，见 provenance.json）。
 """

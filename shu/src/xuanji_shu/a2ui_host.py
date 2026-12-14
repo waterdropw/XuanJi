@@ -33,7 +33,9 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
+from . import a2ui_wire
 from .web_runtime import a2ui
 
 A2UI_HOST_MARKER_RE = re.compile(r"^XUANJI_PAGE_READY$")
@@ -50,9 +52,20 @@ def validate_action_name(name: str) -> str:
     return name
 
 
+def _json_for_script(value: Any) -> str:
+    """安全内联进 ``<script>`` 的 JSON：转义 ``<`` 与行分隔符，防脚本逃逸。"""
+    return (
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def host_page_html(renderer_import: str, probe_label: str | None = None,
                    card_max_width: int | None = None,
-                   theme_href: str | None = None) -> str:
+                   theme_href: str | None = None,
+                   initial_messages: list[dict[str, Any]] | None = None) -> str:
     """A2UI 官方渲染器 host 页面。
 
     ``renderer_import`` 必须是渲染器制品的相对版本 URL（页面制品动态
@@ -77,12 +90,18 @@ def host_page_html(renderer_import: str, probe_label: str | None = None,
         raise ValueError("theme_href must be a relative versioned URL")
     label_js = "null"
     if probe_label is not None:
-        if not re.match(r"^[A-Za-z][A-Za-z0-9 .,-]{0,63}$", probe_label):
+        if not re.match(r"^[A-Za-z0-9+][A-Za-z0-9 .,+_-]{0,63}$", probe_label):
             raise ValueError("probe_label")
         label_js = json.dumps(probe_label)
     theme_js = "null"
     if theme_href is not None:
         theme_js = json.dumps(theme_href)
+    initial_js = "null"
+    if initial_messages is not None:
+        validated = a2ui_wire.validate_wire_messages(
+            initial_messages, allow_host_components=True
+        )
+        initial_js = _json_for_script(validated)
     center_js = ""
     if card_max_width is not None:
         if not 120 <= card_max_width <= 4096:
@@ -91,7 +110,8 @@ def host_page_html(renderer_import: str, probe_label: str | None = None,
                      f"  a2ui-surface {{ width: 100%; max-width: {card_max_width}px; }}")
     return (_HOST_TEMPLATE.replace("__RENDERER_IMPORT__", renderer_import).replace(
         "__PROBE_LABEL__", label_js).replace("__CENTER_STYLE__", center_js)
-        .replace("__THEME_HREF__", theme_js))
+        .replace("__THEME_HREF__", theme_js)
+        .replace("__INITIAL_MESSAGES__", initial_js))
 
 
 def renderer_import_url(version: int) -> str:
@@ -107,6 +127,7 @@ _HOST_TEMPLATE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>璇玑 · A2UI 官方渲染器</title>
+<!-- xuanji-a2ui-host:v1 -->
 <style>
   html, body { margin: 0; height: 100%;
     /* 基底走官方 token（§8.4.1 第 1 层）：无主题时回退原白底（默认 token
@@ -133,6 +154,7 @@ function emitMarker(marker) {
 }
 const ready = (info) => { boot.textContent = ''; emitMarker('XUANJI_PAGE_READY'); };
 const PROBE_LABEL = __PROBE_LABEL__;
+const INITIAL_MESSAGES = __INITIAL_MESSAGES__;
 // Design Token 主题（§8.4.1 第 1 层）：官方默认主题是 :where() 零特异性
 // token 表，页面样式可覆盖。主题 CSS 是 hub 署名的版本化制品（sha256
 // 锚定），这里只 fetch + 注入 <style>，不执行任何主题内容。在渲染器
@@ -215,7 +237,35 @@ try {
       } catch (e) { /* 上行失败不阻断渲染 */ }
     },
   });
-  // 下行（P1）：壳中继推送的官方 A2UI wire 消息。
+  function applyMessages(messages) {
+    try {
+      const errors = host.processMessagesWithErrors(messages);
+      // 渲染结果证据：错误数经白名单 marker 上报（0 表示官方消息全通过）。
+      emitMarker('XUANJI_A2UI_ERRORS:' + (errors && errors.length ? errors.length : 0));
+      if (errors && errors.length) {
+        console.log('A2UI_RENDER_ERRORS:' + errors.length);
+        // 错误摘要经白名单 PAGE_ERROR 通道上行（e2e 失败取证）。
+        const first = errors[0];
+        const detail = first && (first.message || first.error || first);
+        emitMarker('XUANJI_A2UI_PAGE_ERROR:render '
+          + String(detail && detail.message !== undefined ? detail.message : detail)
+            .replace(/[^A-Za-z0-9_ .:/-]/g, '').slice(0, 60));
+        return;
+      }
+      if (PROBE_LABEL) setTimeout(reportProbe, 400);
+    } catch (e) {
+      // 处理器内部异常也要上报（否则链路断点无法定位）。
+      const msg = String(e && e.message || e).slice(0, 80);
+      emitMarker('XUANJI_A2UI_PAGE_ERROR:' + msg);
+      console.log('A2UI_PAGE_EXCEPTION:' + msg);
+    }
+  }
+  // 首屏内嵌官方 wire（在线生成 / 共享计数器）：无需等 WS 往返即可渲染，
+  // 浏览器镜像页（demo_viewer）也能直接显示完整官方组件树。
+  if (Array.isArray(INITIAL_MESSAGES) && INITIAL_MESSAGES.length) {
+    applyMessages(INITIAL_MESSAGES);
+  }
+  // 下行（P1）：壳中继推送的官方 A2UI wire 消息（含运行期 updateDataModel 增量）。
   addEventListener('message', (ev) => {
     if (ev.source !== window.parent || !ev.data) return;
     const data = ev.data;
@@ -227,21 +277,7 @@ try {
       return;
     }
     if (data.type !== 'xuanji-page-a2ui' || !Array.isArray(data.messages)) return;
-    try {
-      const errors = host.processMessagesWithErrors(data.messages);
-      // 渲染结果证据：错误数经白名单 marker 上报（0 表示官方消息全通过）。
-      emitMarker('XUANJI_A2UI_ERRORS:' + (errors && errors.length ? errors.length : 0));
-      if (errors && errors.length) {
-        console.log('A2UI_RENDER_ERRORS:' + errors.length);
-        return;
-      }
-      if (PROBE_LABEL) setTimeout(reportProbe, 400);
-    } catch (e) {
-      // 处理器内部异常也要上报（否则链路断点无法定位）。
-      const msg = String(e && e.message || e).slice(0, 80);
-      emitMarker('XUANJI_A2UI_PAGE_ERROR:' + msg);
-      console.log('A2UI_PAGE_EXCEPTION:' + msg);
-    }
+    applyMessages(data.messages);
   });
   ready();
   // 事件到达性诊断：真实触控多级监听（捕获阶段），定位 tap→click 断点在

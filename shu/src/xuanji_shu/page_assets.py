@@ -12,6 +12,7 @@ from typing import Any
 
 from .artifact_publisher import ArtifactPublishError, ArtifactPublisher
 from .web_runtime import a2ui, threejs
+from .web_runtime.a2ui import theme as a2ui_theme
 
 
 async def publish_engine_ref(publisher: ArtifactPublisher) -> dict[str, Any] | None:
@@ -53,6 +54,24 @@ async def publish_renderer_ref(publisher: ArtifactPublisher) -> dict[str, Any] |
     return {
         "name": "a2ui-renderer",
         "import": f"../{ref['artifact_id']}/v{ref['version']}",
+    }
+
+
+async def publish_theme_ref(
+    publisher: ArtifactPublisher, theme_id: str,
+) -> dict[str, Any] | None:
+    """Publish a vendored A2UI Design Token theme artifact and return its href."""
+    try:
+        ref = await publisher.publish(
+            a2ui_theme.theme_artifact_id(theme_id),
+            a2ui_theme.theme_bytes(theme_id).decode("utf-8"),
+            content_type=a2ui_theme.THEME_CONTENT_TYPE,
+        )
+    except (ArtifactPublishError, ValueError):
+        return None
+    return {
+        "name": theme_id,
+        "href": a2ui_theme.theme_artifact_ref(theme_id, ref["version"]),
     }
 
 

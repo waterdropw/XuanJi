@@ -39,21 +39,23 @@ def test_agent_decision_surface_defaults_to_text_only():
     assert decision.surface is None
 
 
-def test_surface_supports_flat_adjacency_children():
+def test_surface_supports_data_model_binding():
     decision = AgentDecision(
         session_id="s1", run_id="r1", message="hello",
         surface={
             "surfaceId": "main",
             "catalogId": "xuanji/display@1",
             "components": [
-                {"id": "root", "component": {"type": "Column", "children": ["t"]}},
-                {"id": "t", "component": {"type": "Text", "text": "hello"}},
+                {"id": "notice", "component": {
+                    "type": "TextPanel", "text": {"path": "$.dataModel.notice.text"}}},
             ],
-            "dataModel": {},
+            "dataModel": {"notice": {"text": "hello"}},
         },
     )
-    assert decision.surface["components"][0]["component"]["children"] == ["t"]
-    assert decision.surface["components"][1]["component"]["text"] == "hello"
+    assert decision.surface["components"][0]["component"]["text"] == {
+        "path": "$.dataModel.notice.text"
+    }
+    assert decision.surface["dataModel"]["notice"]["text"] == "hello"
 
 
 def test_surface_switch_is_valid_and_optional_fields_default():

@@ -26,7 +26,7 @@ def text_surface(text: str, *, surface_id: str = "main") -> dict:
         "catalogId": CATALOG_ID,
         "components": [
             {"id": "notice", "component": {
-                "type": "Text", "text": {"path": "$.dataModel.notice.text"}}},
+                "type": "TextPanel", "text": {"path": "$.dataModel.notice.text"}}},
         ],
         "dataModel": {"notice": {"text": text}},
     }

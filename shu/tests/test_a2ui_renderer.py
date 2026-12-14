@@ -179,3 +179,85 @@ def test_provenance_rejects_tampered_lockfile():
     assert hashlib.sha256(backup).hexdigest() == RENDERER_LOCKFILE_SHA256
     assert a2ui_module.provenance()["files"]["renderer.esm.min.js"][
         "sha256"] == RENDERER_SHA256
+
+
+def test_vendored_fixtures_match_provenance_and_pass_wire_validation():
+    """官方载荷必须逐字保存且全部通过官方 A2UI v1.0 wire 校验器。"""
+    import hashlib
+
+    from xuanji_shu.a2ui_wire import validate_wire_messages
+
+    fixtures_dir = A2UI_DIR.parents[1] / "fixtures" / "a2ui"
+    prov = json.loads((fixtures_dir / "provenance.json").read_text(encoding="utf-8"))
+    for name, meta in prov["files"].items():
+        raw = (fixtures_dir / name).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == meta["sha256"]
+        messages = json.loads(raw)
+        assert messages[0]["createSurface"]["surfaceId"]
+        assert all(m.get("version") == "1.0" for m in messages)
+        validated = validate_wire_messages(messages, allow_host_components=False)
+        assert validated == messages
+
+
+def test_a2ui_wire_compile_and_counter_builder():
+    """a2ui_wire 编译模型 a2ui_surface 并拒绝非法组件/ID/URL/主题/环路。"""
+    from xuanji_shu.a2ui_wire import (
+        compile_a2ui_surface,
+        counter_wire_messages,
+        validate_wire_messages,
+    )
+
+    msgs, theme_id, max_width = compile_a2ui_surface({
+        "components": [
+            {"id": "root", "component": "Card", "child": "col"},
+            {"id": "col", "component": "Column", "children": ["title", "btn"]},
+            {"id": "title", "component": "Text", "variant": "caption", "text": {"@path": "/title"}},
+            {
+                "id": "btn",
+                "component": "Button",
+                "variant": "primary",
+                "child": "btn_t",
+                "action": {"event": {"name": "order.confirm"}},
+            },
+            {"id": "btn_t", "component": "Text", "text": "确认"},
+        ],
+        "dataModel": {"title": "测试卡片"},
+    })
+    assert theme_id == "luckin-dark"
+    assert max_width == 640
+    assert len(msgs) == 3
+    assert msgs[0]["createSurface"]["catalogId"] == CATALOG_ID
+    assert msgs[2]["updateDataModel"]["value"] == {"title": "测试卡片"}
+
+    # 显式 theme=None 与 layout="full"
+    msgs_full, theme_none, width_none = compile_a2ui_surface({
+        "theme": None,
+        "layout": "full",
+        "components": [{"id": "root", "component": "Text", "text": "hello"}],
+    })
+    assert theme_none is None
+    assert width_none is None
+    assert len(msgs_full) == 2
+
+    # 共享计数器官方 wire
+    counter_msgs = counter_wire_messages(3)
+    assert counter_msgs[2]["updateDataModel"]["value"] == {"counter": {"value": 3}}
+    assert validate_wire_messages(counter_msgs) == counter_msgs
+
+    # 拒绝用例：未知组件 / 含连字符 ID / 缺 root / 未知主题 / 危险 URL / 非法动作 / 环路 / 缺引用
+    bad_specs = [
+        {"components": [{"id": "root", "component": "ScriptTag"}]},
+        {"components": [{"id": "bad-id", "component": "Text", "text": "x"}, {"id": "root", "component": "Column", "children": ["bad-id"]}]},
+        {"components": [{"id": "only", "component": "Text", "text": "no root"}]},
+        {"theme": "evil-theme", "components": [{"id": "root", "component": "Text", "text": "x"}]},
+        {"layout": "giant", "components": [{"id": "root", "component": "Text", "text": "x"}]},
+        {"components": [{"id": "root", "component": "Image", "url": "javascript:alert(1)"}]},
+        {"components": [{"id": "root", "component": "Button", "child": "t", "action": {"event": {"name": "bad name!"}}}, {"id": "t", "component": "Text", "text": "ok"}]},
+        {"components": [{"id": "root", "component": "Column", "children": ["a"]}, {"id": "a", "component": "Column", "children": ["root"]}]},
+        {"components": [{"id": "root", "component": "Column", "children": ["missing"]}]},
+        {"components": [{"id": "root", "component": "Scene3D", "src": "http://127.0.0.1/artifacts/s/v1"}]},
+    ]
+    for bad in bad_specs:
+        with pytest.raises(ValueError):
+            compile_a2ui_surface(bad)
+

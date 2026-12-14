@@ -42,7 +42,7 @@ def binding_surface(text: str, *, surface_id: str = "main") -> dict:
         "catalogId": CATALOG_ID,
         "components": [
             {"id": "notice", "component": {
-                "type": "Text", "text": {"path": "$.dataModel.notice.text"}}},
+                "type": "TextPanel", "text": {"path": "$.dataModel.notice.text"}}},
         ],
         "dataModel": {"notice": {"text": text}},
     }
@@ -291,7 +291,7 @@ def test_scene3d_rejects_non_artifact_and_non_composed_props():
                 {"id": "root", "component": {"type": "Scene3D",
                     "src": "http://hub:8000/artifacts/scene-x/v1", "mode": "composed",
                     "children": ["t"]}},
-                {"id": "t", "component": {"type": "Text", "text": "in"}},
+                {"id": "t", "component": {"type": "TextPanel", "text": "in"}},
             ],
             "dataModel": {},
         }, "hi")
@@ -303,40 +303,29 @@ def test_build_snapshot_renders_message_and_normalizes_surface():
         {"id": "notice", "component": {"type": "TextPanel", "text": "你好"}},
     ]
 
-    nested = build_snapshot(
-        {
-            "surfaceId": "main",
-            "catalogId": CATALOG_ID,
-            "components": [
-                {"id": "root", "component": {"type": "Column", "children": ["kept"]}},
-                {"id": "kept", "component": {"type": "Text", "text": "kept"}},
-            ],
-            "dataModel": {},
-        },
-        "fallback",
-    )
-    by_id = {entry["id"]: entry["component"] for entry in nested["components"]}
-    assert by_id["kept"]["text"] == "kept"
-    assert "fallback" not in by_id["kept"]
+    kept = build_snapshot(notice_surface("kept"), "fallback")
+    assert kept["components"] == [
+        {"id": "notice", "component": {"type": "TextPanel", "text": "kept"}},
+    ]
 
 
-def test_build_snapshot_prepends_message_when_surface_has_no_text():
-    snapshot = build_snapshot(
-        {
-            "surfaceId": "main",
-            "catalogId": CATALOG_ID,
-            "components": [
-                {"id": "root", "component": {"type": "Column", "children": ["go"]}},
-                {"id": "go", "component": {"type": "Button"}},
-            ],
-            "dataModel": {},
-        },
-        "notice",
-    )
-    assert snapshot["components"][0] == {
-        "id": "notice",
-        "component": {"type": "Text", "text": "notice"},
-    }
+def test_shell_catalog_rejects_retired_2d_components():
+    """壳层极简 catalog 只保留 TextPanel/PageView/Scene3D；旧 2D 组件一律拒绝。"""
+    for retired in (
+        {"id": "t", "component": {"type": "Text", "text": "x"}},
+        {"id": "b", "component": {"type": "Button", "text": "+1", "action": "counter.increment"}},
+        {"id": "c", "component": {"type": "Column"}},
+    ):
+        with pytest.raises(ValueError):
+            build_snapshot(
+                {
+                    "surfaceId": "main",
+                    "catalogId": CATALOG_ID,
+                    "components": [retired],
+                    "dataModel": {},
+                },
+                "notice",
+            )
 
 
 def test_switch_rejects_non_catalog_surface_without_versioning(tmp_path):
@@ -619,6 +608,58 @@ def test_host_page_html_locks_renderer_import_and_diag_channel():
         host_page_html(renderer_import_url(1), probe_label="bad label\u0000")
     with pytest.raises(ValueError):
         host_page_html(renderer_import_url(1), probe_label="x" * 65)
+
+
+def test_host_page_html_embeds_initial_messages_safely():
+    """首屏内嵌官方 wire 经校验并防 </script> 逃逸；非法 wire 拒绝。"""
+    from xuanji_shu.a2ui_host import host_page_html, renderer_import_url
+    from xuanji_shu.a2ui_wire import compile_a2ui_surface
+
+    msgs, _, _ = compile_a2ui_surface({
+        "components": [{"id": "root", "component": "Text", "text": "</script><img onerror=1>"}],
+    })
+    page = host_page_html(
+        renderer_import_url(1),
+        probe_label="+1",
+        initial_messages=msgs,
+    )
+    assert "<!-- xuanji-a2ui-host:v1 -->" in page
+    assert "__INITIAL_MESSAGES__" not in page
+    assert "</script><img" not in page
+    assert "\u003c/script>" in page
+    assert '"+1"' in page
+
+    with pytest.raises(ValueError):
+        host_page_html(
+            renderer_import_url(1),
+            initial_messages=[{"version": "0.9", "createSurface": {"surfaceId": "main"}}],
+        )
+
+
+def test_host_page_html_embeds_initial_messages_safely():
+    """首屏内嵌官方 wire 经校验并防 </script> 逃逸；非法 wire 拒绝。"""
+    from xuanji_shu.a2ui_host import host_page_html, renderer_import_url
+    from xuanji_shu.a2ui_wire import compile_a2ui_surface
+
+    msgs, _, _ = compile_a2ui_surface({
+        "components": [{"id": "root", "component": "Text", "text": "</script><img onerror=1>"}],
+    })
+    page = host_page_html(
+        renderer_import_url(1),
+        probe_label="+1",
+        initial_messages=msgs,
+    )
+    assert "<!-- xuanji-a2ui-host:v1 -->" in page
+    assert "__INITIAL_MESSAGES__" not in page
+    assert "</script><img" not in page
+    assert "\\u003c/script>" in page
+    assert '"+1"' in page
+
+    with pytest.raises(ValueError):
+        host_page_html(
+            renderer_import_url(1),
+            initial_messages=[{"version": "0.9", "createSurface": {"surfaceId": "main"}}],
+        )
 
 
 def test_a2ui_theme_artifact_is_anchored_and_pure_css():

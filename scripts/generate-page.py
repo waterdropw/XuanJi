@@ -72,7 +72,6 @@ async def generate(provider, request_text: str, *, round_no: int):
         device_id="local-browser",
         text=request_text,
         allowed_tools=[PAGE_RENDER_TOOL],
-        ui_catalog=["TextPanel", "Column", "Text", "Button"],
     )
     started = time.monotonic()
     decision = await provider.decide(request)

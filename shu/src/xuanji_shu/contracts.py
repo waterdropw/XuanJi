@@ -15,6 +15,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .web_runtime import a2ui
+
+# 模型可见的 A2UI v1.0 官方 basic catalog 18 组件（与渲染器单一事实源同源）。
+DEFAULT_UI_CATALOG: tuple[str, ...] = tuple(sorted(a2ui.BASIC_CATALOG_COMPONENTS))
+
 # 决策产物类型。枢只消费它声明过能力的产物；能力协商是产物集合的
 # 唯一扩展机制，不引入第二套消息形态。
 DECISION_PRODUCTS = {
@@ -119,7 +124,7 @@ class AgentRequest(BaseModel):
     # 提示，不承担约束语义）。
     device_capabilities: list[str] = []
     allowed_tools: list[str] = []
-    ui_catalog: list[str] = ["TextPanel", "Column", "Text", "Button", "Scene3D"]
+    ui_catalog: list[str] = Field(default_factory=lambda: list(DEFAULT_UI_CATALOG))
     # 多轮场景编辑轻路线：同一 session 上一轮已上屏的 scene_spec 基线
     # （可选）。枢侧/调用方显式传入时优先生效；未传入时 provider 用
     # 自己按 session 记住的上一轮已发布 spec 兑现同一语义。spec 原文
